@@ -19,7 +19,13 @@ from goals.git_ops import (
     require_clean_repo,
     slugify,
 )
-from goals.gates import proof_targets, review_phase, revision_blocks
+from goals.gates import (
+    proof_targets,
+    review_phase,
+    revision_blocks,
+    unattended_confirmation_blocks,
+    unattended_run,
+)
 from goals.models import (
     Evidence,
     EvidenceArtifact,
@@ -364,6 +370,10 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
                 "here. Add an automated check covering each, run "
                 f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
             )
+        if unattended_run():
+            unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
+            if unconfirmed:
+                raise GoalsError(unconfirmed)
         event_type = EventType.PHASE_ACCEPTED
     else:
         raise GoalsError(f"Unsupported phase transition: {action}")
@@ -410,6 +420,7 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         desired=desired,
         attempt=attempt,
         max_attempts=max_attempts,
+        unattended=unattended_run(),
     )
     append_event(
         cwd,
