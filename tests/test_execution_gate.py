@@ -48,6 +48,17 @@ def _repo_with_goal(tmp_path: Path) -> Path:
 
 
 def _record_evidence(repo: Path, goal_id: str, verifications: list[dict]) -> None:
+    append_event(
+        repo,
+        Event(
+            goal_id=goal_id,
+            event_type=EventType.PHASE_EVIDENCE,
+            payload={"phase_id": "P1", "evidence": _evidence(repo, verifications).model_dump()},
+        ),
+    )
+
+
+def _evidence(repo: Path, verifications: list[dict]) -> Evidence:
     # Build through the model (as the CLI does) so verification ids are baked into
     # the stored payload and stay stable across event replay.
     phase = load_active_snapshot(repo).phases[0]
@@ -60,17 +71,9 @@ def _record_evidence(repo: Path, goal_id: str, verifications: list[dict]) -> Non
                 expanded.append(copy)
         else:
             expanded.append(verification)
-    evidence = Evidence(
+    return Evidence(
         acceptance_met=["done"],
         verifications=[Verification(**v) for v in expanded],
-    )
-    append_event(
-        repo,
-        Event(
-            goal_id=goal_id,
-            event_type=EventType.PHASE_EVIDENCE,
-            payload={"phase_id": "P1", "evidence": evidence.model_dump()},
-        ),
     )
 
 
@@ -249,6 +252,9 @@ def test_failing_command_blocks(tmp_path: Path) -> None:
 
 
 def test_review_cap_blocks_at_default_after_three_attempts(tmp_path: Path) -> None:
+    # Three reviews of the same evidence in a row. The real fix loop records new
+    # evidence and re-verifies between reviews; that loop is covered by
+    # test_review_cap_counts_failures_across_evidence_and_verify_rounds.
     repo = _repo_with_goal(tmp_path)
     goal_id = load_active_snapshot(repo).goal_id
     _record_evidence(repo, goal_id, [{"covers": "done", "kind": "auto", "command": "false"}])
@@ -269,6 +275,65 @@ def test_review_cap_honors_raised_env(tmp_path: Path, monkeypatch) -> None:
     verify_phase(repo, "P1")
     verdicts = [run_gate(repo, "P1").verdict for _ in range(5)]
     assert verdicts == [GateVerdict.FAIL] * 4 + [GateVerdict.BLOCKED]
+
+
+def _review_round(repo: Path, command: str):
+    # One real fix round, through the functions the CLI commands call:
+    # `phase evidence` -> `phase verify` -> `phase review`. Both evidence and
+    # verify clear the phase's stored reviews, so the cap can't count those.
+    from goals.phase_workflows import (
+        record_phase_evidence,
+        review_phase_workflow,
+        verify_phase_workflow,
+    )
+
+    evidence = _evidence(repo, [{"covers": "done", "kind": "auto", "command": command}])
+    record_phase_evidence(repo, "P1", evidence)
+    verify_phase_workflow(repo, "P1")
+    return review_phase_workflow(repo, "P1")
+
+
+def _stop_released(repo: Path) -> bool:
+    from goals.agent_hooks import stop_payload
+
+    return stop_payload(repo, enforce=True) == ""
+
+
+def test_review_cap_counts_failures_across_evidence_and_verify_rounds(tmp_path: Path) -> None:
+    repo = _repo_with_goal(tmp_path)
+    seen = []
+    for _ in range(4):
+        result = _review_round(repo, "false")
+        seen.append((result.attempts, result.verdict, _stop_released(repo)))
+    assert seen == [
+        (1, GateVerdict.FAIL, False),
+        (2, GateVerdict.FAIL, False),
+        (3, GateVerdict.BLOCKED, True),  # default cap of 3: the Stop hook lets go
+        (3, GateVerdict.BLOCKED, True),  # stays tripped; attempts are capped
+    ]
+
+
+def test_review_cap_across_rounds_honors_raised_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_MAX_PHASE_ATTEMPTS", "5")
+    repo = _repo_with_goal(tmp_path)
+    seen = [_review_round(repo, "false") for _ in range(5)]
+    assert [r.attempts for r in seen] == [1, 2, 3, 4, 5]
+    assert [r.verdict for r in seen] == [GateVerdict.FAIL] * 4 + [GateVerdict.BLOCKED]
+
+
+def test_review_cap_resets_only_when_the_phase_is_accepted(tmp_path: Path) -> None:
+    from goals.phase_workflows import accept_phase, start_phase
+
+    repo = _repo_with_goal(tmp_path)
+    assert _review_round(repo, "false").attempts == 1
+    # Starting the phase again is not a way around the cap.
+    start_phase(repo, "P1")
+    assert _review_round(repo, "false").attempts == 2
+    # A pass followed by accept closes the phase; reopening it starts fresh.
+    assert _review_round(repo, "true").verdict == GateVerdict.PASS
+    accept_phase(repo, "P1")
+    start_phase(repo, "P1")
+    assert _review_round(repo, "false").attempts == 1
 
 
 # --- load-bearing assumptions must have an executed falsifier ------------- #
