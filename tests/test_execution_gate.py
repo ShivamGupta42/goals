@@ -329,10 +329,31 @@ def test_review_cap_resets_only_when_the_phase_is_accepted(tmp_path: Path) -> No
     # Starting the phase again is not a way around the cap.
     start_phase(repo, "P1")
     assert _review_round(repo, "false").attempts == 2
+    # A pass on its own neither counts nor resets.
+    assert _review_round(repo, "true").verdict == GateVerdict.PASS
+    assert _review_round(repo, "false").attempts == 3
     # A pass followed by accept closes the phase; reopening it starts fresh.
     assert _review_round(repo, "true").verdict == GateVerdict.PASS
     accept_phase(repo, "P1")
     start_phase(repo, "P1")
+    assert _review_round(repo, "false").attempts == 1
+
+
+def test_review_cap_does_not_count_reviews_waiting_on_the_user(tmp_path: Path) -> None:
+    from goals.models import GateResult
+
+    repo = _repo_with_goal(tmp_path)
+    goal_id = load_active_snapshot(repo).goal_id
+    waiting = GateResult(gate_id="phase-review", verdict=GateVerdict.NEEDS_HUMAN, summary="x")
+    for _ in range(3):
+        append_event(
+            repo,
+            Event(
+                goal_id=goal_id,
+                event_type=EventType.PHASE_REVIEWED,
+                payload={"phase_id": "P1", "gate_result": waiting.model_dump()},
+            ),
+        )
     assert _review_round(repo, "false").attempts == 1
 
 
