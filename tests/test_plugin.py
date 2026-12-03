@@ -571,6 +571,122 @@ def test_the_redirect_points_at_the_live_goals_own_file(tmp_path: Path) -> None:
     assert f"{live}/.goals/GOAL.md" in _context(session_start_payload(base))
 
 
+# --- the Stop gate finds the goal session start named ---------------------- #
+def test_stop_from_base_checkout_blocks_on_the_goal_in_a_worktree(tmp_path: Path) -> None:
+    # Goals started on main/master live in their own worktree while the session stays in the
+    # base checkout. The gate must find that goal, as the session-start block does.
+    base = _base_repo(tmp_path / "base")
+    live = _goal_in_worktree(base, "build the real thing")
+    raw = stop_payload(base, enforce=True)
+    assert raw, "the Stop gate allowed the stop: it did not find the goal in the worktree"
+    payload = json.loads(raw)
+    assert payload["decision"] == "block"
+    assert "build the real thing" in payload["reason"]
+    assert str(live) in payload["reason"]  # says where to run `goals check`
+
+
+def test_stop_with_two_live_goals_elsewhere_does_not_block(tmp_path: Path) -> None:
+    # Session start asks the user which one; the gate cannot know, so it allows the stop.
+    base = _base_repo(tmp_path / "base")
+    _goal_in_worktree(base, "alpha job")
+    _goal_in_worktree(base, "beta job")
+    assert stop_payload(base, enforce=True) == ""
+
+
+def test_stop_counts_a_goal_waiting_on_the_user_as_a_second_goal(tmp_path: Path) -> None:
+    # One goal waits on the agent, one on the user: still two goals, so still ambiguous.
+    base = _base_repo(tmp_path / "base")
+    asking = _goal_in_worktree(base, "asking job")
+    _goal_in_worktree(base, "quiet job")
+    _ask_user(asking, "Does this match what you want?")
+    assert stop_payload(base, enforce=True) == ""
+
+
+def test_stop_does_not_block_on_a_finished_goal_elsewhere(tmp_path: Path) -> None:
+    base = _base_repo(tmp_path / "base")
+    done = _goal_in_worktree(base, "done job")
+    _finish(done)
+    assert stop_payload(base, enforce=True) == ""
+
+
+def test_stop_does_not_block_on_a_lone_goal_elsewhere_waiting_on_the_user(tmp_path: Path) -> None:
+    base = _base_repo(tmp_path / "base")
+    asking = _goal_in_worktree(base, "asking job")
+    _ask_user(asking, "Does this match what you want?")
+    assert stop_payload(base, enforce=True) == ""
+
+
+def test_stop_in_a_goals_own_folder_is_unchanged(tmp_path: Path) -> None:
+    # The session's own goal wins; a live goal next door is ignored, and the reason is the
+    # same text as before the gate looked past the session's own folder.
+    base = _base_repo(tmp_path / "base")
+    alpha = _goal_in_worktree(base, "alpha job")
+    _goal_in_worktree(base, "beta job")
+    payload = json.loads(stop_payload(alpha, enforce=True))
+    assert payload == {
+        "decision": "block",
+        "reason": (
+            "Goal 'alpha job' still has agent work on P1 (Confirm outcome and plan). Run "
+            "`goals check`, "
+            "record evidence, and accept the phase before stopping."
+        ),
+    }
+
+
+def test_stop_never_blocks_when_not_enforced_even_with_a_goal_elsewhere(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from goals.agent_hooks import ENFORCE_ENV
+
+    base = _base_repo(tmp_path / "base")
+    _goal_in_worktree(base, "build the real thing")
+    monkeypatch.delenv(ENFORCE_ENV, raising=False)
+    assert stop_payload(base, enforce=False) == ""
+    assert stop_payload(base) == ""  # the env var is unset, so the default is off
+
+
+def _record_reply(folder: Path, session_id: str) -> None:
+    snapshot = load_active_snapshot(folder)
+    EventStore(folder / ".agent-workflow" / "goals" / snapshot.goal_id).append(
+        Event(
+            goal_id=snapshot.goal_id,
+            event_type=EventType.USER_MESSAGE_RECORDED,
+            actor="user-prompt-hook",
+            payload={"message": {"text": "yes", "session_id": session_id}},
+        )
+    )
+
+
+def test_stop_does_not_block_on_a_goal_another_session_is_running(tmp_path: Path) -> None:
+    base = _base_repo(tmp_path / "base")
+    live = _goal_in_worktree(base, "their job")
+    _record_reply(live, "other-session")
+    assert stop_payload(base, enforce=True, session_id="this-session") == ""
+    assert stop_payload(base, enforce=True) == ""  # no session id: can't claim it either
+
+
+def test_stop_blocks_on_a_goal_this_session_has_worked_on(tmp_path: Path) -> None:
+    base = _base_repo(tmp_path / "base")
+    live = _goal_in_worktree(base, "our job")
+    _record_reply(live, "other-session")
+    _record_reply(live, "this-session")
+    payload = json.loads(stop_payload(base, enforce=True, session_id="this-session"))
+    assert payload["decision"] == "block" and "our job" in payload["reason"]
+
+
+def test_stop_fails_open_when_the_search_elsewhere_breaks(tmp_path: Path, monkeypatch) -> None:
+    from goals import agent_hooks
+
+    base = _base_repo(tmp_path / "base")
+    _goal_in_worktree(base, "build the real thing")
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(agent_hooks, "_live_goals_elsewhere", boom)
+    assert stop_payload(base, enforce=True) == ""
+
+
 # --- hooks CLI ------------------------------------------------------------- #
 def test_hooks_session_start_names_the_worktree_goal(tmp_path: Path, monkeypatch) -> None:
     base = _base_repo(tmp_path / "base")
@@ -621,6 +737,25 @@ def test_hooks_stop_command_blocks_without_transcript(tmp_path: Path, monkeypatc
     result = runner.invoke(app, ["hooks", "stop"], input="")
     assert result.exit_code == 0
     assert json.loads(result.stdout)["decision"] == "block"
+
+
+def test_hooks_stop_command_from_base_checkout_blocks_on_the_worktree_goal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    base = _base_repo(tmp_path / "base")
+    live = _goal_in_worktree(base, "build the real thing")
+    _record_reply(live, "this-session")
+    monkeypatch.chdir(base)
+    monkeypatch.setenv("GOALS_ENFORCE", "1")
+    # The session id arrives on stdin with the rest of the Stop payload.
+    stdin = json.dumps({"hook_event_name": "Stop", "session_id": "this-session"})
+    result = runner.invoke(app, ["hooks", "stop"], input=stdin)
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["decision"] == "block"
+    stdin = json.dumps({"hook_event_name": "Stop", "session_id": "other-session"})
+    result = runner.invoke(app, ["hooks", "stop"], input=stdin)
+    assert result.exit_code == 0
+    assert result.stdout == ""
 
 
 def test_hooks_stop_command_tolerates_malformed_stdin(tmp_path: Path, monkeypatch) -> None:
