@@ -585,6 +585,17 @@ def test_stop_from_base_checkout_blocks_on_the_goal_in_a_worktree(tmp_path: Path
     assert str(live) in payload["reason"]  # says where to run `goals check`
 
 
+def test_stop_from_a_finished_goals_folder_blocks_on_the_live_one(tmp_path: Path) -> None:
+    # Session start redirects a session whose own goal is finished; the gate follows it.
+    base = _base_repo(tmp_path / "base")
+    done = _goal_in_worktree(base, "done job")
+    live = _goal_in_worktree(base, "live job")
+    _finish(done)
+    payload = json.loads(stop_payload(done, enforce=True))
+    assert payload["decision"] == "block"
+    assert "live job" in payload["reason"] and str(live) in payload["reason"]
+
+
 def test_stop_with_two_live_goals_elsewhere_does_not_block(tmp_path: Path) -> None:
     # Session start asks the user which one; the gate cannot know, so it allows the stop.
     base = _base_repo(tmp_path / "base")
