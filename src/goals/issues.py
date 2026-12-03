@@ -7,7 +7,7 @@ from goals.architecture import analyze_code_architecture
 from goals.capabilities import analyze_capabilities
 from goals.checkpoints import checkpoint_is_asked, checkpoint_waits_on_user, is_future_phase
 from goals.decisions import should_surface_decision
-from goals.gates import proof_targets, review_phase, revision_blocks
+from goals.gates import proof_targets, review_phase, revision_blocks, unattended_run
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
     ArchitectureCheckReport,
@@ -195,7 +195,9 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         if phase.evidence is not None:
             issues.extend(_evidence_issues(phase.phase_id, phase.evidence, refs))
             load_bearing, desired = proof_targets(snapshot, phase.phase_id)
-            synthetic_review = review_phase(phase, load_bearing=load_bearing, desired=desired)
+            synthetic_review = review_phase(
+                phase, load_bearing=load_bearing, desired=desired, unattended=unattended_run()
+            )
             if synthetic_review.verdict != GateVerdict.PASS and not phase.reviews:
                 issues.append(
                     GoalIssue(

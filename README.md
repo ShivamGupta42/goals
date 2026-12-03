@@ -256,6 +256,13 @@ It never traps a finished, paused, or waiting-on-you goal, and fails open if
 anything goes wrong (a stuck hook never blocks you). Details:
 [docs/subsystems.md](docs/subsystems.md#enforced-stop-gate).
 
+For a run with nobody watching, set `GOALS_UNATTENDED=1`. A phase then passes
+review only when every acceptance criterion has an automated check that Goals ran
+and that passed (a manual, production or waived check no longer counts), and the
+first phase can't be accepted until you have said yes in a reply Goals recorded
+(a checkpoint closed with `--unverified` doesn't count). One gap remains: an
+automated check whose command always succeeds still passes.
+
 ## For developers
 
 Under the hood, Goals is a small CLI + Claude Code / Codex plugin. It keeps goal state,

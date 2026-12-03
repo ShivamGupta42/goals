@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 
-from goals.checkpoints import checkpoint_waits_on_user, phase_checkpoint_blockers
+from goals.checkpoints import (
+    COMPLETE_CHECKPOINT_STATUSES,
+    checkpoint_waits_on_user,
+    is_user_checkpoint,
+    phase_checkpoint_blockers,
+    user_message_by_id,
+)
 from goals.criteria import criterion_cover_aliases, criterion_refs
 from goals.models import (
     Evidence,
@@ -14,6 +21,16 @@ from goals.models import (
     Phase,
     Verification,
 )
+
+#: Env var for a run with nobody watching. Like ``GOALS_ENFORCE``, any non-empty
+#: value turns it on. When on, only an engine-run, passing ``auto`` check covers
+#: an acceptance criterion, and the first phase needs the person's recorded yes.
+UNATTENDED_ENV = "GOALS_UNATTENDED"
+
+
+def unattended_run() -> bool:
+    """Whether this run is unattended — the one place that reads the setting."""
+    return bool(os.environ.get(UNATTENDED_ENV))
 
 
 def proof_targets(
@@ -55,6 +72,35 @@ def revision_blocks(snapshot: GoalSnapshot, phase_id: str) -> str | None:
     )
 
 
+def unattended_confirmation_blocks(snapshot: GoalSnapshot, phase_id: str) -> str | None:
+    """Why an unattended run can't accept the first phase yet, or None.
+
+    The first phase is where the person says "yes, this is what I want". It needs
+    a user checkpoint closed on a reply the Goals hook recorded; one closed with
+    ``--unverified`` or by the agent alone does not count. "First" is the first
+    phase of whatever design is active: a custom loop design replaces the default
+    phases, so this keys on ``snapshot.phases[0]``, never on the id ``P1``.
+    """
+    if not snapshot.phases or phase_id != snapshot.phases[0].phase_id:
+        return None
+    if any(
+        is_user_checkpoint(checkpoint)
+        and checkpoint.status in COMPLETE_CHECKPOINT_STATUSES
+        and not checkpoint.unverified
+        and checkpoint.user_message_id
+        and user_message_by_id(snapshot, checkpoint.user_message_id) is not None
+        for checkpoint in snapshot.phases[0].checkpoints
+    ):
+        return None
+    return (
+        f"{UNATTENDED_ENV} is set, so {phase_id} can't be accepted without the person's yes "
+        "on record. Ask them with a user checkpoint (`goals checkpoint record "
+        f"{phase_id} alignment --kind understanding --status needs_user`), wait for their "
+        "reply, and close it on that recorded reply. A checkpoint closed with --unverified "
+        "does not count."
+    )
+
+
 def review_phase(
     phase: Phase,
     *,
@@ -62,6 +108,7 @@ def review_phase(
     desired: Sequence[tuple[str, str]] = (),
     attempt: int = 1,
     max_attempts: int = 3,
+    unattended: bool = False,
 ) -> GateResult:
     """Gate a phase on *executed* proof, not narrated proof.
 
@@ -69,7 +116,9 @@ def review_phase(
     auto-proof desired properties as ``(id, statement)`` pairs (from
     ``proof_targets``). A phase passes only when its acceptance criteria and each
     of those are backed by a verification the engine actually ran and that
-    passed — see ``_evidence_findings``.
+    passed — see ``_evidence_findings``. With ``unattended`` (see
+    ``unattended_run``), a manual, production or waived check no longer covers a
+    criterion; only an engine-run, passing ``auto`` check does.
     """
     capped_attempt = max(1, min(attempt, max_attempts))
     checkpoint_issues = phase_checkpoint_blockers(phase)
@@ -102,7 +151,7 @@ def review_phase(
             findings=[no_evidence],
             attempts=capped_attempt,
         )
-    findings = _evidence_findings(phase, evidence, load_bearing, desired)
+    findings = _evidence_findings(phase, evidence, load_bearing, desired, unattended=unattended)
     if findings:
         return GateResult(
             gate_id="phase-review",
@@ -127,6 +176,8 @@ def _evidence_findings(
     evidence: Evidence,
     load_bearing: Sequence[tuple[str, str]],
     desired: Sequence[tuple[str, str]] = (),
+    *,
+    unattended: bool = False,
 ) -> list[GateFinding]:
     """Block unless the claims are backed by checks the engine ran and passed.
 
@@ -188,7 +239,7 @@ def _evidence_findings(
             )
         )
 
-    if not any(_verification_counts_as_coverage(v) for v in verifications):
+    if not any(_verification_counts_as_coverage(v, unattended) for v in verifications):
         # A check that ran and failed already carries the signal via CHECK_FAILED;
         # suppress the generic line so the CLI and the memory friction note do not
         # double-report. The no-check-ran case still emits it (preserving the gate's
@@ -204,7 +255,7 @@ def _evidence_findings(
                 )
             )
 
-    findings.extend(_criterion_coverage_findings(evidence, phase))
+    findings.extend(_criterion_coverage_findings(evidence, phase, unattended=unattended))
 
     for assumption_id, statement in load_bearing:
         if not any(
@@ -247,29 +298,48 @@ def _evidence_findings(
     return findings
 
 
-def _criterion_coverage_findings(evidence: Evidence, phase: Phase) -> list[GateFinding]:
+def _criterion_coverage_findings(
+    evidence: Evidence, phase: Phase, *, unattended: bool = False
+) -> list[GateFinding]:
     findings: list[GateFinding] = []
     verifications = evidence.verifications
     for ref in criterion_refs(phase):
         aliases = criterion_cover_aliases(phase, ref)
-        if any(_verification_counts_as_coverage(v) and v.covers.strip() in aliases for v in verifications):
+        if any(
+            _verification_counts_as_coverage(v, unattended) and v.covers.strip() in aliases
+            for v in verifications
+        ):
             continue
+        if unattended:
+            message = (
+                f"Acceptance criterion {ref.criterion_id} has no automated check that ran and "
+                f"passed: {ref.text}. {UNATTENDED_ENV} is set, so a manual, production or "
+                f"waived check does not count. Add an auto check whose `covers` is "
+                f"{ref.criterion_id} and run `goals phase verify {phase.phase_id}`. If it can't "
+                f"be checked automatically, ask the person with a user checkpoint "
+                f"(`goals checkpoint record {phase.phase_id} <id> --status needs_user`) and "
+                f"wait for their answer."
+            )
+        else:
+            message = (
+                f"Acceptance criterion {ref.criterion_id} has no valid verification: "
+                f"{ref.text}"
+            )
         findings.append(
             GateFinding(
                 fact_type=GateFactType.CRITERION_UNVERIFIED,
-                message=(
-                    f"Acceptance criterion {ref.criterion_id} has no valid verification: "
-                    f"{ref.text}"
-                ),
+                message=message,
                 ref=ref.criterion_id,
             )
         )
     return findings
 
 
-def _verification_counts_as_coverage(v: Verification) -> bool:
+def _verification_counts_as_coverage(v: Verification, unattended: bool = False) -> bool:
     if v.kind == "auto":
         return v.ran and v.passed
+    if unattended:
+        return False
     return bool(v.rationale.strip())
 
 
