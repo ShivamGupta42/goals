@@ -85,7 +85,12 @@ deterministically from durable gate state instead. It is **off by default**; set
 
 When enforced, the Stop hook blocks the agent from stopping while the current
 phase still has agent work, and never traps it otherwise — a finished, failed,
-paused, or blocked goal, or one waiting on the user, is always free to stop. Two
+paused, or blocked goal, or one waiting on the user, is always free to stop.
+It guards the goal the session-start block names: the session folder's own goal
+while it is in progress, otherwise the one goal in progress in the repo's other
+working folders (where goals started on `main`/`master` live). With several
+such goals, or one that records only other host sessions, it allows the stop
+rather than block a session over a goal that may not be its own. Two
 deterministic circuit breakers also hand control back instead of looping forever:
 
 - **Review-attempt cap** — once the current phase's latest review is `BLOCKED`,
