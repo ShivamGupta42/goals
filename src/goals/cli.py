@@ -2693,8 +2693,17 @@ def hooks_session_start() -> None:
 @hooks_app.command("stop")
 def hooks_stop() -> None:
     """Emit the Stop payload (opt-in phase gate via GOALS_ENFORCE)."""
-    transcript_path = _hook_stdin_value("transcript_path")
-    typer.echo(stop_payload(Path.cwd(), transcript_path=transcript_path), nl=False)
+    payload = _hook_stdin_payload()
+    transcript_path = payload.get("transcript_path")
+    session_id = payload.get("session_id")
+    typer.echo(
+        stop_payload(
+            Path.cwd(),
+            transcript_path=transcript_path if isinstance(transcript_path, str) else None,
+            session_id=session_id if isinstance(session_id, str) else "",
+        ),
+        nl=False,
+    )
 
 
 @hooks_app.command("user-prompt", hidden=True)
@@ -2743,12 +2752,6 @@ def _hook_stdin_payload() -> dict:
     except (ValueError, TypeError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def _hook_stdin_value(key: str) -> str | None:
-    """Pull one string field from the hook's JSON stdin payload, fail-open."""
-    value = _hook_stdin_payload().get(key)
-    return value if isinstance(value, str) else None
 
 
 @app.command(rich_help_panel="Portability")

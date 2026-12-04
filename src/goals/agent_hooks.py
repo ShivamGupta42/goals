@@ -10,6 +10,8 @@ second code path.
   the repo's working folders (several are listed). Silent no-op if none.
 - **Stop** (opt-in) → block stopping while the current phase still needs the
   agent, so the loop doesn't end mid-phase. Off unless ``GOALS_ENFORCE`` is set.
+  Guards the goal the session-start block names, including one in another working
+  folder; when that is ambiguous, it allows the stop.
 - **UserPromptSubmit** → record the user's own typed words in every goal that is
   waiting on them, so a user checkpoint can cite the actual reply instead of the
   agent's claim that they agreed. Silent; never blocks the prompt.
@@ -222,12 +224,18 @@ def _one_line(text: str) -> str:
 
 
 def stop_payload(
-    cwd: Path, *, enforce: bool | None = None, transcript_path: str | None = None
+    cwd: Path,
+    *,
+    enforce: bool | None = None,
+    transcript_path: str | None = None,
+    session_id: str = "",
 ) -> str:
     """JSON that blocks Stop while the current phase needs the agent, or "".
 
     Opt-in: returns "" (allow stop) unless ``enforce`` is true (defaults to the
-    ``GOALS_ENFORCE`` env var). Never blocks a finished/failed/paused/blocked
+    ``GOALS_ENFORCE`` env var). The goal guarded is the one the session-start block
+    names (see ``_goal_to_guard``); when that is ambiguous or nothing matches, the
+    stop is allowed. Never blocks a finished/failed/paused/blocked
     goal, nor one waiting on the user. Two circuit breakers also force a stop even
     when agent work remains: the review-attempt cap, and — when ``transcript_path``
     is supplied and ``GOALS_MAX_TOKENS`` is set — a token budget ceiling. Both
@@ -240,7 +248,9 @@ def stop_payload(
     if not enforce:
         return ""
     try:
-        snapshot = load_active_snapshot(cwd)
+        snapshot, folder = _goal_to_guard(cwd, session_id)
+        if snapshot is None:
+            return ""
         if snapshot.status in _NON_BLOCKING_STATUSES:
             return ""
         brief = build_goal_brief(snapshot)
@@ -261,18 +271,53 @@ def stop_payload(
             # gate results and surfaces via `goals check`/`goals issues`.
             return ""
         where = f"{phase.phase_id} ({phase.title})" if phase else "the current phase"
-        return json.dumps(
-            {
-                "decision": "block",
-                "reason": (
-                    f"Goal '{snapshot.objective}' still has agent work on {where}. "
-                    "Run `goals check`, record evidence, and accept the phase before "
-                    "stopping."
-                ),
-            }
+        reason = (
+            f"Goal '{snapshot.objective}' still has agent work on {where}. "
+            "Run `goals check`, record evidence, and accept the phase before "
+            "stopping."
         )
+        if folder is not None:
+            reason += f" Goal folder: {folder} — run `goals` commands from it."
+        return json.dumps({"decision": "block", "reason": reason})
     except Exception:  # noqa: BLE001 - fail open: allow stop rather than trap the agent
         return ""
+
+
+def _goal_to_guard(cwd: Path, session_id: str) -> tuple[GoalSnapshot | None, Path | None]:
+    """The goal the Stop gate may block for, and its folder when it is not the session's own.
+
+    The same pick as the session-start block: the session's own folder's goal while it is in
+    progress; otherwise the one goal in progress in the repo's other working folders. Several
+    such goals are ambiguous and none is guarded, because blocking a session over another
+    session's goal is worse than not blocking. A goal elsewhere that carries host-session
+    stamps (asked checkpoints, recorded user replies) from other sessions and none from this
+    one is someone else's, so it is not guarded either. (None, None) means allow the stop.
+    """
+    try:
+        own = load_active_snapshot(cwd)
+    except Exception:  # noqa: BLE001 - no goal here, or an unreadable one: look elsewhere
+        own = None
+    if own is not None and own.status in _RECORDING_STATUSES:
+        return own, None
+    live = _live_goals_elsewhere(cwd)
+    if len(live) != 1:
+        return None, None
+    folder, snapshot = live[0]
+    if _stamped_by_other_sessions_only(snapshot, session_id):
+        return None, None
+    return snapshot, folder
+
+
+def _stamped_by_other_sessions_only(snapshot: GoalSnapshot, session_id: str) -> bool:
+    """True when the goal records host sessions and this session is not among them."""
+    stamps = {
+        checkpoint.asked_session
+        for phase in snapshot.phases
+        for checkpoint in phase.checkpoints
+        if checkpoint.asked_session
+    }
+    stamps.update(message.session_id for message in snapshot.user_messages if message.session_id)
+    return bool(stamps) and session_id not in stamps
 
 
 def _circuit_breaker_tripped(phase: Phase, *, max_attempts: int | None = None) -> bool:
