@@ -61,8 +61,9 @@ NOT_SOURCE = {".git", ".agent-workflow", ".goals", ".venv", "__pycache__", ".pyt
 SKIP_COPY = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "goals-home")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
 #: `goals` run as a command: at the start of the command or after `;`, `&&`, `||`,
-#: `|`, `(` or a new line. `echo goals` and `cat goals.md` do not run it.
-GOALS_COMMAND = re.compile(r"(?:^|[;&|(\n])\s*goals(?=[\s;&|)]|$)")
+#: `|`, `(` or a new line, optionally after settings such as `GOALS_HOME=/x `.
+#: `echo goals`, `cat goals.md` and `FOO=goals echo` do not run it.
+GOALS_COMMAND = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*goals(?=[\s;&|)]|$)")
 
 
 # ---------------------------------------------------------------- running
