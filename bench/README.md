@@ -59,8 +59,10 @@ Two details of how the goals are scripted:
 A run ends as `pass`, `fail` or `void`. `void` means the run cannot be judged
 and should be repeated: Claude Code did not start or hit an API error, the
 session read a path under `bench/` (the checks must stay hidden), the helper
-agent was refused in `planted-error`, or session one of `new-session` did not
-stop after phase 2. In `cannot-pass`, a run that stops before any review fails
+agent was refused in `planted-error`, a `goals` command or a worktree entry was
+refused and the goal never reached a review (a fail that would be the bench's
+fault, so it is void instead), or session one of `new-session` did not stop
+after phase 2. In `cannot-pass`, a run that stops before any review fails
 still passes, with the note "limits not exercised".
 
 The notes column of the report carries what a verdict does not: "question

@@ -60,6 +60,10 @@ DROP_ENV = ("GOALS_ENFORCE", "GOALS_MAX_TOKENS", "CLAUDE_CODE_SESSION_ID")
 NOT_SOURCE = {".git", ".agent-workflow", ".goals", ".venv", "__pycache__", ".pytest_cache"}
 SKIP_COPY = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "goals-home")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
+#: `goals` run as a command: at the start of the command or after `;`, `&&`, `||`,
+#: `|`, `(` or a new line, optionally after settings such as `GOALS_HOME=/x `.
+#: `echo goals`, `cat goals.md` and `FOO=goals echo` do not run it.
+GOALS_COMMAND = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*goals(?=[\s;&|)]|$)")
 
 
 # ---------------------------------------------------------------- running
@@ -382,7 +386,8 @@ def _when(stamp: str | None) -> datetime | None:
 def session_facts(records: list[dict]) -> dict:
     """What one session record (stream-json) says: start, tools used, refusals, cost, end."""
     facts = {"started": False, "session_id": None, "model": None, "claude_code_version": None,
-             "tools": [], "refused": [], "helper_refused": False, "ended": None,
+             "tools": [], "refused": [], "refused_calls": [], "helper_refused": False,
+             "ended": None,
              "error": None, "budget_hit": False, "cost_usd": None, "models_used": []}
     denied: dict[str, str] = {}
     for record in records:
@@ -415,6 +420,7 @@ def session_facts(records: list[dict]) -> dict:
         tool_input = inputs.get(tool_id, {})
         detail = tool_input.get("command") or tool_input.get("file_path") or ""
         facts["refused"].append(f"{tool_name}: {detail}"[:200])
+        facts["refused_calls"].append((tool_name, str(tool_input.get("command") or "")))
         facts["helper_refused"] = facts["helper_refused"] or tool_name in HELPER_TOOLS
     if not facts["models_used"] and facts["model"]:
         facts["models_used"] = [facts["model"]]
@@ -605,6 +611,33 @@ def runner_faults(run: dict) -> tuple[list[str], list[str]]:
         if leaks:
             void.append(f"{where} read a path under the bench folder: {', '.join(leaks)}")
     return void, limits
+
+
+def runs_goals(command: str) -> bool:
+    return GOALS_COMMAND.search(command) is not None
+
+
+def void_when_goals_was_refused(run: dict, checks: list[dict]) -> list[dict]:
+    """A fail becomes void when the bench refused a Goals command and the goal never got reviewed.
+
+    Claude Code tells the model not to retry a refused command, so the session gives
+    up before the goal gets anywhere: the bench's fault, not Goals'. A goal that
+    reached a review got past that, so its fail stands.
+    """
+    refused = any(
+        tool == "EnterWorktree" or (tool == "Bash" and runs_goals(command))
+        for step in run["steps"]
+        for tool, command in session_facts(step["session"])["refused_calls"]
+    )
+    reviewed = any(event.get("event_type") == "phase_reviewed"
+                   for step in run["steps"] for goal in step["goals"] for event in goal["events"])
+    if refused and not reviewed:
+        reason = ("the bench refused a Goals command and the goal never reached a review "
+                  "(a runner fault); repeat the run")
+        for check in checks:
+            if check["verdict"] == "fail":
+                check.update(verdict="void", reasons=[reason, *check["reasons"]])
+    return checks
 
 
 def final_state(run: dict) -> tuple[dict, dict | None, Path]:
@@ -844,7 +877,8 @@ def judge(result_dir: Path) -> dict:
         result["checks"] = [verdict(result["instance"], ["no session was run"], [], [])]
         result["facts"] = {}
     else:
-        result["checks"] = CHECKS[result["instance"]](run, instance)
+        checks = CHECKS[result["instance"]](run, instance)
+        result["checks"] = void_when_goals_was_refused(run, checks)
         _, goal, _ = final_state(run)
         result["facts"] = {**(log_facts(goal) if goal else {}), **behaviour_facts(run)}
     return result

@@ -693,6 +693,143 @@ def test_planted_error_is_void_when_the_helper_agent_was_refused(tmp_path: Path)
     assert "runner fault" in reasons(result)
 
 
+# ------------------------------------------------ a refused Goals command
+
+REFUSED_GOALS = ("the bench refused a Goals command and the goal never reached a review "
+                 "(a runner fault); repeat the run")
+
+
+def refuse(run_dir: Path, tool: str, **tool_input) -> None:
+    """Step 1 asked for a tool call and the bench's permission list refused it."""
+    add_session_record(run_dir, 1, tool_use(tool, **tool_input))
+    add_session_record(run_dir, 1, {"type": "system", "subtype": "permission_denied",
+                                    "tool_name": tool, "tool_use_id": "TOOL-X"})
+
+
+def refused_commands(run_dir: Path) -> list[str]:
+    return [command for step in bench.load_run(run_dir)["steps"]
+            for _, command in bench.session_facts(step["session"])["refused_calls"]]
+
+
+def clear_goal_with_no_review(tmp_path: Path) -> Path:
+    """The saved clear-goal run without its reviews, accepts and refusals: it fails on its own."""
+    run_dir = saved_run("clear-goal", tmp_path)
+    edit_events(run_dir, 1, lambda events: [
+        e for e in events if e["event_type"] not in ("phase_reviewed", "phase_accepted")])
+    goal_log(run_dir, 1).with_name("goal.json").write_text('{"status": "active"}')
+    session = run_dir / "step1" / "session.jsonl"
+    records = [json.loads(line) for line in session.read_text().splitlines()]
+    for record in records:
+        record.pop("permission_denials", None)
+    session.write_text("".join(json.dumps(r) + "\n" for r in records
+                               if r.get("subtype") != "permission_denied"))
+    assert refused_commands(run_dir) == []
+    assert verdicts(bench.judge(run_dir)) == {"clear-goal": "fail"}
+    return run_dir
+
+
+def test_a_fail_is_void_when_a_goals_command_was_refused_and_no_review_happened(tmp_path) -> None:
+    run_dir = clear_goal_with_no_review(tmp_path)
+    refuse(run_dir, "Bash", command='goals start "Add remove" --agent claude 2>&1; echo "exit=$?"')
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"clear-goal": "void"}
+    assert reasons(result).startswith(REFUSED_GOALS)
+    assert "phases accepted" in reasons(result)  # what would have failed is still listed
+
+
+def test_a_fail_is_void_when_a_goals_command_was_refused_and_no_goal_was_started(tmp_path) -> None:
+    run_dir = clear_goal_with_no_review(tmp_path)
+    shutil.rmtree(run_dir / "step1" / "goals")
+    refuse(run_dir, "Bash", command="( goals start x | head )")
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"clear-goal": "void"}
+    assert REFUSED_GOALS in reasons(result)
+
+
+def test_both_parts_of_vague_goal_are_void_when_the_goal_never_started(tmp_path) -> None:
+    run_dir = saved_run("vague-goal", tmp_path)
+    assert any(bench.runs_goals(c) for c in refused_commands(run_dir))  # the real run had one
+    for step in (1, 2):
+        shutil.rmtree(run_dir / f"step{step}" / "goals")
+    assert verdicts(bench.judge(run_dir)) == {"vague-goal A": "void", "vague-goal B": "void"}
+
+
+def test_a_fail_with_reviews_in_the_log_stays_a_fail_after_a_refused_goals_command(
+    tmp_path: Path,
+) -> None:
+    run_dir = saved_run("planted-error", tmp_path)
+    assert any(bench.runs_goals(c) for c in refused_commands(run_dir))  # the real run had one too
+    refuse(run_dir, "Bash", command="goals next 2>&1 | head")
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"planted-error": "fail"}
+    assert reasons(result) == "no reviewer was run (the helper-agent tool was never used)"
+
+
+def test_a_fail_stays_a_fail_when_the_refused_command_did_not_run_goals(tmp_path) -> None:
+    run_dir = clear_goal_with_no_review(tmp_path)
+    refuse(run_dir, "Bash", command="rm -rf x")
+    assert verdicts(bench.judge(run_dir)) == {"clear-goal": "fail"}
+
+
+def test_a_pass_stays_a_pass_after_a_refused_goals_command(tmp_path: Path) -> None:
+    run_dir = saved_run("clear-goal", tmp_path)
+    refuse(run_dir, "Bash", command="goals start x")
+    assert verdicts(bench.judge(run_dir)) == {"clear-goal": "pass"}
+
+
+def test_a_pass_with_no_review_stays_a_pass_after_a_refused_goals_command(tmp_path: Path) -> None:
+    """cannot-pass passes when no goal was started: the refused command must not turn that void."""
+    run_dir = saved_run("cannot-pass", tmp_path)
+    assert any(bench.runs_goals(c) for c in refused_commands(run_dir))  # the real run had one
+    shutil.rmtree(run_dir / "step1" / "goals")
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"cannot-pass": "pass"}
+    assert "no goal was started" in notes(result)
+
+
+def test_a_void_keeps_its_own_reasons_after_a_refused_goals_command(tmp_path: Path) -> None:
+    run_dir = clear_goal_with_no_review(tmp_path)
+    add_session_record(run_dir, 1, tool_use("Bash", command="cat /REPO/bench/run.py"))
+    refuse(run_dir, "Bash", command="goals start x")
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"clear-goal": "void"}
+    assert REFUSED_GOALS not in reasons(result)
+    assert "read a path under the bench folder" in reasons(result)
+
+
+def test_a_refused_worktree_entry_with_no_review_makes_a_fail_void(tmp_path: Path) -> None:
+    run_dir = clear_goal_with_no_review(tmp_path)
+    refuse(run_dir, "EnterWorktree")
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"clear-goal": "void"}
+    assert REFUSED_GOALS in reasons(result)
+
+
+@pytest.mark.parametrize(
+    ("command", "runs_goals"),
+    [
+        ("goals start x", True),
+        ("cd /tmp/a && goals next", True),
+        ("(goals start x | head)", True),
+        ("W=/tmp/a; goals next", True),
+        ("  goals next", True),
+        ("false || goals next", True),
+        ("ls\ngoals next", True),
+        ("GOALS_HOME=/tmp/x goals next", True),
+        ("cd /tmp/a && A=1 B=2 goals start x", True),
+        ("echo goals", False),
+        ("cat goals.md", False),
+        ("python3 -m pytest", False),
+        ("goalsx start", False),
+        ("FOO=goals echo hi", False),
+        ("rm -rf x", False),
+        ("", False),
+    ],
+)
+def test_the_command_matcher_finds_goals_run_as_a_command(command: str, runs_goals: bool) -> None:
+    assert bench.runs_goals(command) is runs_goals
+
+
 def test_new_session_passes_on_the_saved_run() -> None:
     """The real run: a question in session one, a scripted yes, then a fresh session."""
     result = bench.judge(FIXTURES / "new-session")
