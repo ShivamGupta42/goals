@@ -708,3 +708,59 @@ def test_a_checkpoint_already_closed_on_a_notice_never_shows_it_as_the_users_wor
         text = (goal_dir / name).read_text()
         assert "closed on an automatic notice" in text, name
         assert "task-notification" not in text, name
+
+
+# --------------------------------------------------------------------------- #
+# Runner steps: a runner sets GOALS_RUNNER_STEP for the sessions it drives.
+# What it sends them is never the person's reply, so nothing is recorded while
+# it is set. The step that delivers the person's real answer runs without it.
+# --------------------------------------------------------------------------- #
+RUNNER_STEP = "GOALS_RUNNER_STEP"
+
+
+def test_a_runner_step_records_no_reply_but_a_reply_step_records_one(
+    repo: Path, monkeypatch
+) -> None:
+    _ask(repo)
+    monkeypatch.setenv(RUNNER_STEP, "1")
+    assert record_user_prompt(repo, "yes") == 0
+    assert load_active_snapshot(repo).user_messages == []
+    with pytest.raises(GoalsError):  # nothing was recorded, so nothing can close it
+        record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED)
+
+    monkeypatch.delenv(RUNNER_STEP)
+    assert record_user_prompt(repo, "yes") == 1
+    assert [m.text for m in load_active_snapshot(repo).user_messages] == ["yes"]
+    closed = CliRunner().invoke(app, [*ASK, "--status", "passed"])
+    assert closed.exit_code == 0 and "Closed on the user's reply: \"yes\"" in closed.stdout
+    assert _checkpoint(repo).status == CheckpointStatus.PASSED
+
+
+@pytest.mark.parametrize("value", ["0", "false"])
+def test_any_non_empty_runner_step_value_records_nothing(
+    repo: Path, monkeypatch, value: str
+) -> None:
+    _ask(repo)
+    monkeypatch.setenv(RUNNER_STEP, value)  # like GOALS_ENFORCE and GOALS_UNATTENDED
+    assert record_user_prompt(repo, "yes") == 0
+    assert load_active_snapshot(repo).user_messages == []
+
+
+def test_an_empty_runner_step_variable_counts_as_unset(repo: Path, monkeypatch) -> None:
+    _ask(repo)
+    monkeypatch.setenv(RUNNER_STEP, "")
+    assert record_user_prompt(repo, "yes") == 1
+    assert [m.text for m in load_active_snapshot(repo).user_messages] == ["yes"]
+
+
+def test_the_hook_command_records_nothing_inside_a_runner_step(repo: Path, monkeypatch) -> None:
+    # An agent that calls `goals hooks user-prompt` itself, from inside a runner
+    # step, still cannot record a reply: the command goes through the same check.
+    _ask(repo)
+    monkeypatch.setenv(RUNNER_STEP, "1")
+    _say(repo, "yes")
+    assert load_active_snapshot(repo).user_messages == []
+
+    monkeypatch.delenv(RUNNER_STEP)
+    _say(repo, "yes")
+    assert [m.text for m in load_active_snapshot(repo).user_messages] == ["yes"]

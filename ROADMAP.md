@@ -239,7 +239,8 @@ refusal, keep the provenance labels, and investigate.
   host also runs it for a background task reporting back (`<task-notification>…`,
   skipped by its opening tag), a message from another session, and a scheduled
   prompt. A scheduled prompt carries no marker in its text, so it is still
-  recorded as a reply. Several open questions: replies
+  recorded as a reply. The hook records nothing while `GOALS_RUNNER_STEP` is
+  set (a runner's steps; any non-empty value). Several open questions: replies
   bind to the asking session; see Decisions.
 - ~~What user-message hook does Codex expose?~~ Codex 0.156 has `UserPromptSubmit`
   in `hooks.json`; its payload fields are still unverified (see Known limitations).
