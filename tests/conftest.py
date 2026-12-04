@@ -16,6 +16,16 @@ def _no_host_session(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _attended_by_default(monkeypatch) -> None:
+    """Run every test attended unless it opts in.
+
+    An unattended runner exports GOALS_UNATTENDED to the agent's shell; tests that
+    exercise the stricter rules set it explicitly.
+    """
+    monkeypatch.delenv("GOALS_UNATTENDED", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _private_goals_home(tmp_path_factory, monkeypatch) -> None:
     """Never write the real ~/.goals user memory from a test.
 
