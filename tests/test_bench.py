@@ -754,6 +754,20 @@ def test_new_session_is_void_when_session_one_went_past_phase_2(tmp_path: Path) 
     assert "repeat the run" in reasons(result)
 
 
+def test_new_session_counts_phases_1_and_2_accepted_in_either_order(tmp_path: Path) -> None:
+    """Phase 2 can be accepted while phase 1 still waits on the user's yes (a real run)."""
+    def accept_p2_first(events: list[dict]) -> list[dict]:
+        at = {e["payload"]["phase_id"]: i for i, e in enumerate(events)
+              if e.get("event_type") == "phase_accepted"}
+        events[at["P1"]], events[at["P2"]] = events[at["P2"]], events[at["P1"]]
+        return events
+
+    run_dir = saved_run("new-session", tmp_path)
+    edit_events(run_dir, 2, accept_p2_first)
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"new-session": "pass"}
+
+
 def test_new_session_is_void_when_session_one_stopped_too_early(tmp_path: Path) -> None:
     run_dir = saved_run("new-session", tmp_path)
     edit_events(run_dir, 1, lambda events: events[:3])  # nothing accepted yet

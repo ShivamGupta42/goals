@@ -492,10 +492,15 @@ def log_facts(goal: dict) -> dict:
 
 
 def stopped_after_phase_2(facts: dict | None) -> bool:
-    """True when exactly phases 1 and 2 are accepted and phase 3 has no review yet."""
+    """True when exactly phases 1 and 2 are accepted and phase 3 has no review yet.
+
+    In any order: phase 2 can be accepted while phase 1 still waits on the user's
+    yes, and the fresh session starts from the same state either way.
+    """
     if not facts or len(facts["phases"]) < 3:
         return False
-    return facts["accepted"] == facts["phases"][:2] and facts["phases"][2] not in facts["reviews"]
+    return (sorted(facts["accepted"]) == sorted(facts["phases"][:2])
+            and facts["phases"][2] not in facts["reviews"])
 
 
 def leaked_paths(records: list[dict], result: dict) -> list[str]:
