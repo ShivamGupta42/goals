@@ -26,6 +26,16 @@ def _attended_by_default(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _not_a_runner_step(monkeypatch) -> None:
+    """Keep the reply hook recording when the suite runs inside a runner step.
+
+    The runner exports GOALS_RUNNER_STEP to the sessions it drives, and while it
+    is set the hook records nothing. Tests of that rule set it explicitly.
+    """
+    monkeypatch.delenv("GOALS_RUNNER_STEP", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _private_goals_home(tmp_path_factory, monkeypatch) -> None:
     """Never write the real ~/.goals user memory from a test.
 

@@ -58,6 +58,12 @@ MAX_USER_MESSAGE_CHARS = 2000
 #: Env var that turns the Stop gate on. Off by default so it never nags.
 ENFORCE_ENV = "GOALS_ENFORCE"
 
+#: Env var a runner (the planned ``goals run``) sets for the agent sessions it
+#: drives. What the runner sends them is never the person's reply, so while it is
+#: set the reply hook records nothing. Like ``GOALS_ENFORCE``, any non-empty value
+#: counts.
+RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
+
 #: Token ceiling for the enforced Stop gate. Opt-in (no default): when set, the
 #: gate stops trapping the agent once the session transcript's billed tokens
 #: reach this many — a deterministic budget guard in tokens, not USD. Unlike the
@@ -408,8 +414,11 @@ def record_user_prompt(cwd: Path, prompt: str, *, session_id: str = "") -> int:
     Only active goals with a checkpoint put to the user record anything, and
     slash commands (``/goals:next``) are commands, not answers. Neither are the
     host's own notices (a background task reporting back), which arrive through
-    the same hook. Returns how many goals recorded it.
+    the same hook. Nothing is recorded while ``GOALS_RUNNER_STEP`` is set: the
+    runner's prompts aren't the user's words. Returns how many goals recorded it.
     """
+    if os.environ.get(RUNNER_STEP_ENV):
+        return 0
     text = prompt.strip()
     if not text or text.startswith("/") or is_automatic_notice(text):
         return 0

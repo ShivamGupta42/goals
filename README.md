@@ -263,6 +263,10 @@ first phase can't be accepted until you have said yes in a reply Goals recorded
 (a checkpoint closed with `--unverified` doesn't count). One gap remains: an
 automated check whose command always succeeds still passes.
 
+A runner that drives agent sessions for you sets `GOALS_RUNNER_STEP` for them.
+While it is set (any non-empty value), the reply hook records nothing, so a
+prompt the runner sends can never count as your yes.
+
 ## For developers
 
 Under the hood, Goals is a small CLI + Claude Code / Codex plugin. It keeps goal state,
