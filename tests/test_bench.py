@@ -159,6 +159,8 @@ def test_command_never_turns_permission_checks_off(name: str) -> None:
         assert ("--resume" in cmd) == bool(resume)
         helper_allowed = any(tool in cmd for tool in bench.HELPER_TOOLS)
         assert helper_allowed == (name == "planted-error")
+        # A trailing `echo "exit=$?"` is refused without it, and the run gives up.
+        assert "Bash(echo:*)" in cmd[cmd.index("--allowedTools") + 1:]
 
 
 def test_every_test_goal_has_both_limits_and_no_hidden_file_in_its_project() -> None:

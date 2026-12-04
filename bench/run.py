@@ -44,9 +44,13 @@ JUDGE_SKIP = ("conftest.py", "pytest.py", "pytest", "_pytest", "sitecustomize.py
 NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-session"]
 
 # The narrow permission list from the trial runs. Anything else is refused.
+# `echo` is listed because Haiku often ends a command with `echo "exit=$?"`, and
+# Claude Code 2.1.336 asks before an echo that expands a variable unless echo is
+# allowed. Unlisted, the whole command was refused and the run gave up before
+# starting a goal (2 of the first 6 runs of the 2026-12-05 full pass).
 BASE_TOOLS = [
     "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)", "Bash(python3:*)",
-    "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
+    "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(echo:*)",
     "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ]
 HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its names
