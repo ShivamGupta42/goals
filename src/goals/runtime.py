@@ -402,7 +402,7 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     blocked = revision_blocks(snapshot, phase_id)
     if blocked:
         raise GoalsError(blocked)
-    attempt = len([review for review in phase.reviews if review.gate_id == "phase-review"]) + 1
+    attempt = _failed_review_count(cwd, phase_id) + 1
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
         phase,
@@ -420,6 +420,35 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         ),
     )
     return result
+
+
+def _failed_review_count(cwd: Path, phase_id: str) -> int:
+    """Failed phase reviews of ``phase_id`` since it was last accepted.
+
+    Counted from the event log, not from ``phase.reviews``: recording evidence or
+    re-running checks clears the stored reviews so a stale pass can't carry over,
+    which would reset the count every fix round and the cap would never trip.
+
+    Only an accept resets the count. Starting a phase or a Discovery revision does
+    not reset it on its own, so an agent can't dodge the cap; a phase that is
+    reopened after being accepted still starts fresh, because the accept already
+    reset it. Reviews that wait on the user (``NEEDS_HUMAN``) are not failures of
+    the agent and are not counted.
+    """
+    count = 0
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.payload.get("phase_id") != phase_id:
+            continue
+        if event.event_type == EventType.PHASE_ACCEPTED:
+            count = 0
+        elif event.event_type == EventType.PHASE_REVIEWED:
+            gate = event.payload.get("gate_result") or {}
+            if gate.get("gate_id") == "phase-review" and gate.get("verdict") not in {
+                GateVerdict.PASS,
+                GateVerdict.NEEDS_HUMAN,
+            }:
+                count += 1
+    return count
 
 
 def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
