@@ -176,7 +176,9 @@ def _with_handoff(
 
         goal_dir = folder / ".agent-workflow" / "goals" / snapshot.goal_id
         room = MAX_SESSION_START_CHARS - len(base) - 3  # the blank lines around the excerpt
-        excerpt = handoff_excerpt(goal_dir, min(MAX_HANDOFF_EXCERPT_CHARS, room))
+        excerpt = handoff_excerpt(
+            goal_dir, min(MAX_HANDOFF_EXCERPT_CHARS, room), event_count=snapshot.event_count
+        )
     except Exception:  # noqa: BLE001 - the handoff is an extra: keep the block without it
         excerpt = ""
     if not excerpt:

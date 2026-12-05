@@ -139,7 +139,11 @@ def atomic_write_text(path: Path, text: str) -> None:
         tmp.flush()
         os.fsync(tmp.fileno())
         tmp_path = Path(tmp.name)
-    os.replace(tmp_path, path)
+    try:
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)  # a failed write leaves no stray temp file
+        raise
 
 
 @contextmanager
