@@ -9,7 +9,8 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    an isolated worktree (it prints the path); on a feature branch it may work
    in place. **Do all work for this goal in the path it printed** — if it created
    a worktree, run commands and edit files there; the user never has to `cd`.
-2. **Understand the goal first — phase one (see `/goals-discovery`).** Before
+2. **Understand the goal first — phase one.** Load the `goals:goals-discovery`
+   skill with the Skill tool and follow it. Before
    framing or building, start from the user's **pain points and friction** (not
    features; `goals assess pain`), draw out the **properties and feel** of a good
    outcome (`goals assess want`, each with how it's proven), and **name
@@ -22,8 +23,9 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    private details out of the breakdown (committed with `.goals/`); pain points
    and desired properties stay local, and Goals writes `DISCOVERY.md` next to the
    goal's dashboard. Skip only if the goal is trivial and unambiguous.
-3. **Pause + Assess the goal** (PACERS — see `/goals-plan`; the old name
-   `goals-problem-solving` now means `goals-plan`).
+3. **Pause + Assess the goal** (PACERS). Load the `goals:goals-plan` skill with
+   the Skill tool and follow it; the old name `goals-problem-solving` now means
+   `goals-plan`.
    Rephrase "$ARGUMENTS" into a specific, testable problem; ask *why* until it
    simplifies to the root. (Phases follow a fixed arc — Confirm → Inspect →
    Execute → Review; your breakdown is the plan *inside* those phases, not the
@@ -31,8 +33,8 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    framing: `goals assess breakdown --file breakdown.json` (problem, whys,
    sub-problems). Skip only if the goal is trivial and unambiguous.
 4. Run `goals next --agent claude` (from that path) and follow the phase loop it
-   prints: work only the current phase (in P2 Inspect, follow `/goals-plan`),
-   then record evidence with
+   prints: work only the current phase, and load the skill it names with the Skill
+   tool first (`goals:goals-plan` in P2 Inspect), then record evidence with
    `goals phase evidence <PHASE> --file <evidence.json>`, run
    `goals phase verify <PHASE>` (the engine runs your checks and records the real
    results — you can't pass a check yourself), then `goals phase review <PHASE>`,

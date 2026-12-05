@@ -75,9 +75,11 @@ Step by step:
    the current phase, lists recommended checks (it adds `uv run pytest -q` when
    the project has a `pyproject.toml` and uses pytest or a `tests/` folder), loads project
    memory suggestions, builds the evidence template with one `auto` check
-   covering `P3.C1`, and renders the short prompt. `goals next --full` gives the
+   covering `P3.C1`, names the phase's skill (`skills_for_phase` in
+   `src/goals/phase_skills.py`), and renders the short prompt. `goals next --full` gives the
    long version with the permission, source, memory and portability steps.
-9. **The CLI prints the prompt.** The agent now knows the phase, its
+9. **The CLI prints the prompt.** The agent now knows the phase, the skill to
+   load (`goals:goals-build` in P3), its
    acceptance criteria with ids (`P3.C1`, `P3.C2`, ...), the evidence file to
    write, and the next six steps.
 

@@ -8,6 +8,7 @@ from goals.adapter_inventory import check_adapter
 from goals.criteria import criterion_refs
 from goals.memory import derive_memory_suggestions, load_memory, render_memory_suggestions
 from goals.models import Evidence, GoalSnapshot, ModeAPlan, Phase, Verification
+from goals.phase_skills import render_skill_line, skills_for_phase
 from goals.sources import render_claim_summary, render_source_summary
 from goals.storage import GoalsError
 from goals.user_memory import (
@@ -69,6 +70,7 @@ def build_mode_a_plan(
         phase_title=phase.title,
         phase_goal=phase.goal,
         acceptance_criteria=phase.acceptance_criteria,
+        skills=skills_for_phase(phase, selected),
         recommended_checks=checks,
         memory_suggestions=memory_suggestions,
         evidence_file=str(evidence_file),
@@ -133,6 +135,8 @@ def render_mode_a_prompt(
     sources = render_source_summary(snapshot)
     claims = render_claim_summary(snapshot)
     reviewer_line = _reviewer_line(snapshot, plan.current_phase)
+    skill_line = render_skill_line(plan.skills, plan.adapter)
+    skill_block = f"\n{skill_line}\n" if skill_line else ""
     # Only claim learnings when this goal holds some: nothing records new ones.
     learnings_owned = "learnings, " if snapshot.learnings else ""
     return f"""/goal Finish this Goals-managed task: {snapshot.objective}
@@ -149,7 +153,7 @@ State files:
 
 Current phase: {plan.current_phase} - {plan.phase_title}
 Phase goal: {plan.phase_goal}
-
+{skill_block}
 Acceptance criteria:
 {criteria}
 
@@ -277,11 +281,13 @@ def _render_short_prompt(
         evidence_rel = plan.evidence_file
     phase = plan.current_phase
     reviewer_line = _reviewer_line(snapshot, phase)
+    skill_line = render_skill_line(plan.skills, plan.adapter)
+    skill_block = f"{skill_line}\n" if skill_line else ""
     return f"""/goal Finish this Goals-managed task: {snapshot.objective}
 
 Current phase: {phase} - {plan.phase_title}
 Phase goal: {plan.phase_goal}
-Acceptance:
+{skill_block}Acceptance:
 {criteria}
 
 (Phases follow a fixed arc — Confirm → Inspect → Execute → Review. Your `goals assess breakdown` is the plan *inside* these phases, not the phases themselves; to drive phases from a custom design use `goals loop build` then `goals loop activate`.)

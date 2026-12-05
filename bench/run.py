@@ -708,13 +708,14 @@ def _when(stamp: str | None) -> datetime | None:
 
 
 def session_facts(records: list[dict]) -> dict:
-    """What one session record (stream-json) says: start, tools used, refusals, cost, end.
+    """What one session record (stream-json) says: start, tools used, skills, refusals, cost, end.
 
     How it started and ended (session id, model, cost, result, budget, error)
     comes from the session starter; the rest is what the checks judge.
     """
     facts = {**claude.session_ending(records),
-             "tools": [], "refused": [], "refused_calls": [], "helper_refused": False}
+             "tools": [], "skills": [], "refused": [], "refused_calls": [],
+             "helper_refused": False}
     denied: dict[str, str] = {}
     for record in records:
         kind, subtype = record.get("type"), record.get("subtype")
@@ -740,6 +741,10 @@ def session_facts(records: list[dict]) -> dict:
         facts["helper_refused"] = facts["helper_refused"] or tool_name in HELPER_TOOLS
     facts["helpers"] = [tool for tool in facts["tools"]
                         if tool["name"] in HELPER_TOOLS and tool["id"] not in denied]
+    # The names a `Skill` call asked for, as written ("goals:goals-plan", "goals:next").
+    facts["skills"] = [tool["input"]["skill"] for tool in facts["tools"]
+                       if tool["name"] == "Skill" and tool["id"] not in denied
+                       and isinstance(tool["input"].get("skill"), str)]
     return facts
 
 
@@ -1633,6 +1638,7 @@ def judge(result_dir: Path) -> dict:
     result["cost_usd"] = round(sum(costs.values()), 6) if costs else None
     result["models_used"] = sorted({m for s in sessions for m in s["models_used"]})
     result["refused"] = [line for s in sessions for line in s["refused"]]
+    result["skills_loaded"] = sorted({name for s in sessions for name in s["skills"]})
     if not run["steps"]:
         why = (result.get("local_remote") or {}).get("error")
         result["checks"] = [verdict(result["instance"],

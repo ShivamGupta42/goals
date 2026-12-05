@@ -1197,6 +1197,22 @@ class GoalIssueReport(BaseModel):
     agent_actions: list[str] = Field(default_factory=list)
 
 
+class PhaseSkill(BaseModel):
+    """A bundled workflow skill the agent should load for the current phase.
+
+    ``invoke`` is the name the agent's host accepts, ``how`` says what to do with it, and
+    ``path`` is the skill's SKILL.md, the fallback when the host does not list it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    when: str
+    invoke: str
+    how: str
+    path: str
+
+
 class ModeAPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1210,6 +1226,7 @@ class ModeAPlan(BaseModel):
     phase_title: str
     phase_goal: str
     acceptance_criteria: list[str] = Field(default_factory=list)
+    skills: list[PhaseSkill] = Field(default_factory=list)
     recommended_checks: list[str] = Field(default_factory=list)
     memory_suggestions: list[SelfEvolutionSuggestion] = Field(default_factory=list)
     evidence_file: str
