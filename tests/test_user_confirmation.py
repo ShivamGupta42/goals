@@ -167,27 +167,69 @@ def test_an_agent_cannot_answer_for_a_user_whose_replies_goals_records(
     assert runner.invoke(app, [*ASK, "--status", "passed"]).exit_code == 0
 
 
-@pytest.mark.parametrize("session", ["", "s-1"])
+@pytest.mark.parametrize(
+    "closer",
+    [
+        "",  # a person's own terminal, or a host that reports no session id
+        "s-2",  # another session: it may have no hook, though an earlier one did
+    ],
+)
 def test_unverified_stays_where_no_reply_can_be_shown_to_arrive(
-    repo: Path, monkeypatch, session: str
+    repo: Path, monkeypatch, closer: str
 ) -> None:
-    """No recorded reply yet, or a shell that reports no session: the flag still works."""
+    """A reply from session s-1 says nothing about whether the closing shell can record one."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
     runner = CliRunner()
-    if session:  # an agent session on a goal that has never had a reply recorded
-        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
-        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
-    else:  # a reply was recorded earlier, and a person's own terminal closes the next one
-        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
-        time.sleep(0.01)
-        _say(repo, "I cannot mark a task as done")
-        time.sleep(0.01)
-        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    time.sleep(0.01)
+    _say(repo, "I cannot mark a task as done")
+    time.sleep(0.01)
+    if closer:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", closer)
+    else:
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
 
     closed = runner.invoke(app, [*ASK, "--status", "passed", "--unverified"])
 
     assert closed.exit_code == 0, closed.output
     assert _checkpoint(repo).unverified
+
+
+def test_an_automatic_notice_does_not_show_that_replies_arrive(repo: Path, monkeypatch) -> None:
+    """An older Goals could store a host notice as a reply; it proves nothing."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+    runner = CliRunner()
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    notice = UserMessage(text="<task-notification>done</task-notification>", session_id="s-1")
+    append_event(
+        repo,
+        Event(
+            goal_id=load_active_snapshot(repo).goal_id,
+            event_type=EventType.USER_MESSAGE_RECORDED,
+            actor="user-prompt-hook",
+            payload={"message": notice.model_dump()},
+        ),
+    )
+
+    assert runner.invoke(app, [*ASK, "--status", "passed", "--unverified"]).exit_code == 0
+
+
+def test_no_refusal_offers_the_flag_where_it_would_be_refused(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+    runner = CliRunner()
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    time.sleep(0.01)
+    _say(repo, "I cannot mark a task as done")
+    other = ["checkpoint", "record", "P1", "second", "--kind", "approval"]
+
+    never_asked = runner.invoke(app, [*other, "--status", "passed", "--unverified"])
+    assert never_asked.exit_code == 1 and "put to them yet" in never_asked.stdout
+    assert "--unverified" not in never_asked.stdout
+
+    optional = runner.invoke(app, [*ASK, "--optional"])
+    assert optional.exit_code == 1 and "can't be made optional" in optional.stdout
+    assert "--unverified" not in optional.stdout
 
 
 def test_one_reply_closes_one_question(repo: Path) -> None:
