@@ -49,7 +49,8 @@ run_dir = Path.cwd().parent
 (log / f"call-{{n}}.json").write_text(json.dumps({{
     "argv": args,
     "cwd": str(Path.cwd()),
-    "env": {{k: os.environ.get(k) for k in ("GOALS_HOME", "GOALS_ENFORCE", "GOALS_MAX_TOKENS")}},
+    "env": {{k: os.environ.get(k) for k in
+             ("GOALS_HOME", "GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP")}},
     "files": sorted(p.name for p in run_dir.rglob("*") if p.is_file() and ".git" not in p.parts),
 }}))
 mode = os.environ.get("FAKE_CLAUDE_MODE", "")
@@ -195,10 +196,12 @@ def test_refuses_to_run_inside_the_repo_p_code_or_documents(tmp_path: Path) -> N
 def test_run_env_is_private_and_leaves_the_opt_in_limits_off(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("GOALS_ENFORCE", "1")
     monkeypatch.setenv("GOALS_MAX_TOKENS", "5")
+    monkeypatch.setenv("GOALS_RUNNER_STEP", "1")  # tests/conftest.py unsets it for every test
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer")
     env = bench.run_env(tmp_path)
     assert env["GOALS_HOME"] == str(tmp_path / "goals-home")
-    assert not {"GOALS_ENFORCE", "GOALS_MAX_TOKENS", "CLAUDE_CODE_SESSION_ID"} & set(env)
+    assert not {"GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP",
+                "CLAUDE_CODE_SESSION_ID"} & set(env)
     assert env["PATH"] == os.environ["PATH"]
 
 
@@ -239,6 +242,7 @@ def test_goals_cli_info_names_the_code_that_would_run(tmp_path: Path) -> None:
 def run_with_fake(name: str, tmp_path: Path, fake_claude: Path, monkeypatch, **kwargs) -> dict:
     monkeypatch.setenv("FAKE_CLAUDE_FIXTURE", str(FIXTURES / name))
     monkeypatch.setenv("GOALS_ENFORCE", "1")  # must not reach the run
+    monkeypatch.setenv("GOALS_RUNNER_STEP", "1")  # nor this one
     tested = {"plugin_dir": str(ROOT), "plugin_commit": "abc1234", "claude_code_version": "fake",
               "goals_cli": {"matches_plugin_dir": True, "source_commit": "abc1234"}}
     folder = bench.run_instance(name, claude_bin=str(fake_claude), results_dir=tmp_path / "results",
@@ -257,7 +261,7 @@ def test_a_whole_run_with_a_fake_claude(tmp_path, fake_claude, monkeypatch) -> N
     run_dir = Path(result["run_dir"])
     assert Path(call["cwd"]) == run_dir / "todo-app"
     assert call["env"] == {"GOALS_HOME": str(run_dir / "goals-home"), "GOALS_ENFORCE": None,
-                           "GOALS_MAX_TOKENS": None}
+                           "GOALS_MAX_TOKENS": None, "GOALS_RUNNER_STEP": None}
     # Only the starting project was copied in: no check, no instance.json.
     assert set(call["files"]) == {"README.md", "todo.py", "test_todo.py"}
     assert call["argv"][:2] == ["-p", "/goals:create " + bench.load_instance("clear-goal")["goal"]]
