@@ -34,7 +34,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from goals.git_ops import slugify
 from goals.models import GoalSnapshot, Phase, PhaseProtocol, WorktreeLease, utc_now
 from goals.portability import build_portable_state, render_goal_markdown
-from goals.skill_discovery import DiscoveredSkill, discover_skills
+from goals.skill_discovery import (
+    RETIRED_SKILL_NAMES,
+    DiscoveredSkill,
+    discover_skills,
+    find_skill_by_name,
+)
 from goals.storage import GoalsError, atomic_write_text
 
 #: Bumped independently of the portable spec: this is the builder's own design
@@ -433,6 +438,8 @@ def _cmd_attach(session: BuilderSession, rest: str) -> BuilderResponse:
         )
     note = _install_hint(skill)
     message = f"Attached {rest} to {phase.phase_id} [{_agents_label(skill)}]."
+    if rest in RETIRED_SKILL_NAMES:
+        message += f" Note: {rest} is now {skill.name}."
     return BuilderResponse(f"{message}\n{note}" if note else message)
 
 
@@ -678,7 +685,7 @@ def _phase_html(phase: LoopPhase, by_name: dict[str, DiscoveredSkill]) -> str:
     if phase.skills:
         parts.append('<p class="label">Skills</p>')
         for name in phase.skills:
-            parts.append(_attached_skill_html(name, by_name.get(name)))
+            parts.append(_attached_skill_html(name, find_skill_by_name(by_name, name)))
     parts.append("</section>")
     return "".join(parts)
 
@@ -744,7 +751,7 @@ def _search_skills(skills: list[DiscoveredSkill], query: str) -> list[Discovered
 
 
 def _find_skill(skills: list[DiscoveredSkill], name: str) -> DiscoveredSkill | None:
-    return next((skill for skill in skills if skill.name == name), None)
+    return find_skill_by_name({skill.name: skill for skill in skills}, name)
 
 
 def _agents_label(skill: DiscoveredSkill) -> str:

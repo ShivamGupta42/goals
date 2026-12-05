@@ -17,7 +17,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from goals.loop_builder import LoopDesign, LoopPhase
-from goals.skill_discovery import DiscoveredSkill, discover_skills
+from goals.skill_discovery import DiscoveredSkill, discover_skills, find_skill_by_name
 from goals.validation_profiles import (
     ValidationProfile,
     apply_validation_profiles,
@@ -252,7 +252,7 @@ def _check_skill_refs(
     findings: list[LoopCheckFinding] = []
     for phase in design.phases:
         for name in phase.skills:
-            skill = by_name.get(name)
+            skill = find_skill_by_name(by_name, name)
             if skill is None:
                 findings.append(
                     LoopCheckFinding(
