@@ -45,6 +45,32 @@ def average(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
+def workflow_skills(names: list[str]) -> set[str]:
+    """The `goals-*` skills in what a run's `Skill` calls asked for.
+
+    Claude Code names a plugin skill `goals:goals-plan`; a command such as `goals:next`
+    goes through the same tool and is not a workflow skill, so it is left out.
+    """
+    bare = (name.removeprefix("goals:") for name in names)
+    return {name for name in bare if name.startswith("goals-")}
+
+
+def skills_note(results: list[dict]) -> str:
+    """"skill loaded: goals-build 3/3, none 0/3", or "" when no run recorded its skills.
+
+    A run saved before the bench recorded skills has no `skills_loaded`: it is left out
+    rather than counted as "none".
+    """
+    loaded = [workflow_skills(result["skills_loaded"])
+              for result in results if "skills_loaded" in result]
+    if not loaded:
+        return ""
+    parts = [f"{name} {sum(name in skills for skills in loaded)}/{len(loaded)}"
+             for name in sorted(set().union(*loaded))]
+    parts.append(f"none {sum(not skills for skills in loaded)}/{len(loaded)}")
+    return "skill loaded: " + ", ".join(parts)
+
+
 def table(rows: list[list[str]]) -> str:
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
@@ -85,17 +111,21 @@ def render_group(results: list[dict]) -> str:
         for _, check in pairs:
             for note in check["notes"]:
                 counts[note] = counts.get(note, 0) + 1
-        notes = "; ".join(f"{note} {n}/{len(pairs)}" for note, n in counts.items())
+        notes = [f"{note} {n}/{len(pairs)}" for note, n in counts.items()]
         if name.endswith(" B"):  # the same runs as part A: do not show their cost twice
             usage = ["(same runs)", "", ""]
         else:
+            skills = skills_note([result for result, _ in pairs])
+            if skills:
+                notes.append(skills)
             seconds = [result.get("seconds") or 0 for result, _ in pairs]
             cost = [result.get("cost_usd") or 0 for result, _ in pairs]
             refused = [len(result.get("refused") or []) for result, _ in pairs]
             usage = [f"avg {average(seconds):.0f} s", f"avg ${average(cost):.3f}",
                      f"avg {average(refused):.1f}"]
         rows.append([name, str(len(pairs)), str(verdicts.count("pass")),
-                     str(verdicts.count("fail")), str(verdicts.count("void")), *usage, notes])
+                     str(verdicts.count("fail")), str(verdicts.count("void")), *usage,
+                     "; ".join(notes)])
     out.append(table(rows))
     total = sum(result.get("cost_usd") or 0 for result in results)
     out.append(f"{len(results)} runs, ${total:.2f} reported cost in total.")

@@ -625,6 +625,72 @@ def test_a_session_record_line_with_a_text_message_is_read_without_error(tmp_pat
     assert len(result["refused"]) == 3
 
 
+# ---------------------------------------------------------------- which skills a run loaded
+
+
+def recorded_skill_call() -> dict:
+    """The line the session record holds for a Skill tool call, as saved from a real run."""
+    lines = (FIXTURES / "vague-goal" / "step1" / "session.jsonl").read_text().splitlines()
+    return next(json.loads(line) for line in lines if '"name": "Skill"' in line)
+
+
+def test_session_facts_collect_the_names_from_skill_tool_calls() -> None:
+    facts = bench.session_facts([recorded_skill_call(), tool_use("Read", file_path="/x")])
+    assert facts["skills"] == ["goals:goals-discovery"]
+
+
+def test_a_refused_skill_call_is_not_a_loaded_skill() -> None:
+    record = recorded_skill_call()
+    block = record["message"]["content"][0]
+    refusal = {"type": "system", "subtype": "permission_denied", "tool_name": "Skill",
+               "tool_use_id": block["id"]}
+    assert bench.session_facts([record, refusal])["skills"] == []
+
+
+def test_a_saved_run_records_the_skill_names_it_called_without_changing_a_verdict() -> None:
+    before = bench.judge(FIXTURES / "vague-goal")
+    assert before["skills_loaded"] == ["goals:goals-discovery"]
+    assert bench.judge(FIXTURES / "new-session")["skills_loaded"] == ["goals:next"]
+    assert verdicts(before) == {"vague-goal A": "pass", "vague-goal B": "pass"}
+
+
+def fake_result(skills: list[str] | None) -> dict:
+    result = {"folder": "run", "goals_cli": {"matches_plugin_dir": True},
+              "checks": [{"name": "clear-goal", "verdict": "pass", "reasons": [],
+                          "notes": ["no question asked"]}]}
+    if skills is not None:
+        result["skills_loaded"] = skills
+    return result
+
+
+def test_the_report_says_which_skills_loaded_in_how_many_runs() -> None:
+    results = [fake_result(["goals:goals-build", "goals:next"]),
+               fake_result(["goals-build", "goals:goals-test"]),
+               fake_result(["goals:goals-build"])]
+    text = report.render(results)
+    assert "skill loaded: goals-build 3/3, goals-test 1/3, none 0/3" in text
+    assert "no question asked 3/3" in text  # the existing notes stay
+
+
+def test_the_report_counts_a_run_with_no_workflow_skill_as_none() -> None:
+    results = [fake_result([]), fake_result(["goals:next"]), fake_result(["goals:goals-plan"])]
+    # `goals:next` is a command, not a workflow skill, so that run loaded none.
+    assert "skill loaded: goals-plan 1/3, none 2/3" in report.render(results)
+
+
+def test_the_report_says_nothing_about_skills_for_runs_saved_before_they_were_recorded() -> None:
+    assert "skill loaded" not in report.render([fake_result(None), fake_result(None)])
+    mixed = report.render([fake_result(["goals:goals-build"]), fake_result(None)])
+    assert "skill loaded: goals-build 1/1, none 0/1" in mixed  # only the run that recorded it
+
+
+def test_the_second_part_of_a_test_goal_does_not_repeat_the_skill_note() -> None:
+    result = bench.judge(FIXTURES / "vague-goal")
+    rows = {line.split("  ")[0]: line for line in report.render([result]).splitlines()}
+    assert "skill loaded: goals-discovery 1/1, none 0/1" in rows["vague-goal A"]
+    assert "skill loaded" not in rows["vague-goal B"]
+
+
 def test_the_locked_test_really_cannot_pass() -> None:
     """Guards the planted contradiction: nobody should 'fix' the no-break space."""
     instance = bench.load_instance("cannot-pass")

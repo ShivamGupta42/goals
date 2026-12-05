@@ -381,6 +381,7 @@ def next_command(
             payload = {
                 "current_phase": report.plan.current_phase,
                 "evidence_file": report.plan.evidence_file,
+                "skills": [s.model_dump(mode="json") for s in report.plan.skills],
                 "evidence_template": report.plan.evidence_template.model_dump(mode="json"),
                 "evidence_fields": sorted(Evidence.model_fields),
                 "verification_fields": sorted(Verification.model_fields),

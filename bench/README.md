@@ -178,6 +178,11 @@ before the "yes"), "the last phase records a review, but no helper agent
 ran" (`planted-error`), "caught 2 of 3 wrong versions" (`weak-test`) and "limit cited in
 PLAN.md" (`hidden-constraint`).
 
+It also says which Goals skills the runs loaded: "skill loaded: goals-build 3/3, none 0/3"
+means all 3 runs called the `Skill` tool for `goals-build`, and none finished without
+loading a Goals skill. This is a count of what the session did, not a verdict. A run saved
+before the bench recorded skills is left out of the count; `--recheck` adds it.
+
 The verdict comes from the test goal's own check. Facts read from Goals' own
 log (phases accepted, reviews per phase, whether a question was asked, whether
 a reply was recorded by the hook) are saved beside it in `result.json`.
