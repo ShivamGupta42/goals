@@ -30,9 +30,40 @@ what happened once.
 - Do not add README, install guide, changelog, or other auxiliary docs inside an
   individual skill folder.
 
+## Workflow Skills
+
+These skills carry an agent through a goal's phases. Each one names its phase
+in its `description`.
+
+| Skill | Phase | Job |
+|---|---|---|
+| `goals-build` | P3 Execute | Make the smallest complete change and back each criterion with a check Goals runs itself. |
+
+## Shared Unattended Block
+
+Every workflow skill ends with a section headed `## When nobody is watching`
+that holds the text below, word for word. It covers runs where nobody is around
+to reply: the question is stored as a checkpoint first, unblocked work carries
+on, and the agent then stops. Edit it here first, then copy the same
+text into every workflow skill. `tests/test_workflow_skills.py` fails if a
+workflow skill's copy drifts from this one.
+
+<!-- unattended-block:start -->
+- An open question must never just sit in chat. Find facts on your own.
+- For a routine choice, take the safe default that can be undone and log it:
+  `goals decision record "<question>" --choice "<what you chose>" --by agent`.
+- If the decision belongs to the user, write the question down before you ask:
+  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --title "<the question>" --summary "<your recommended answer; what it blocks>"`.
+  Use `--kind understanding` for questions about meaning.
+- Next, complete everything the answer cannot change, then hand the turn back.
+- Only the user's reply closes that checkpoint. Silence never counts as agreement.
+- Reach for `--unverified` only on the user's instruction, such as when the
+  host has no way to record their answer.
+<!-- unattended-block:end -->
+
 ## Validation
 
-- Run `uv run pytest tests/test_skill_hygiene.py tests/test_skill_discovery.py -q`
+- Run `uv run pytest tests/test_skill_hygiene.py tests/test_skill_discovery.py tests/test_workflow_skills.py -q`
   after changing bundled skills.
 - Command references such as `goals loop improve` must resolve to real CLI
   commands.
