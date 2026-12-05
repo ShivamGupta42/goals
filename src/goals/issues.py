@@ -440,15 +440,31 @@ def _evidence_issues(phase_id: str, evidence, refs: list[str]) -> list[GoalIssue
                 evidence_refs=refs,
             )
         )
-    for check in empty_checks(evidence.verifications):
+    empty = empty_checks(evidence.verifications)
+    if empty:
+        # One issue per phase: `goals check` shows only the first few issues.
+        names = ", ".join(check.verification_id for check in empty[:3])
+        names += f" and {len(empty) - 3} more" if len(empty) > 3 else ""
+        summary = (
+            f"{phase_id} check {names} always succeeds, so it proves nothing."
+            if len(empty) == 1
+            else f"{phase_id} has {len(empty)} checks that always succeed, so they prove nothing "
+            f"({names})."
+        )
         issues.append(
             GoalIssue(
                 severity="p2",
                 area="evidence",
-                summary=f"{phase_id} check {check.verification_id} always succeeds, so it proves nothing.",
-                detail=f"It runs `{shown_command(check.command)}` and covers {check.covers}.",
+                summary=summary,
+                detail="; ".join(
+                    f"{check.verification_id} runs `{shown_command(check.command)}` and covers "
+                    f"{check.covers}"
+                    for check in empty[:3]
+                )
+                + ".",
                 suggested_action=(
-                    "Replace it with a command that fails when the work is wrong (run the tests, "
+                    f"Replace {'it' if len(empty) == 1 else 'them'} with a command that fails when "
+                    "the work is wrong (run the tests, "
                     f"or assert the output you expect), then run `goals phase verify {phase_id}`."
                 ),
                 evidence_refs=refs,

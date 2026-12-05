@@ -17,7 +17,8 @@ The rule is deliberately narrow. It flags only commands built from:
 - a test of a plain constant: ``test 1``, ``[ 1 ]``;
 - any of those joined with ``;``, ``&&`` or ``||``;
 - or anything at all that ends in ``|| true`` (or ``|| :``, ``|| exit 0``), which
-  makes every check before it always pass.
+  makes every check before it always pass, unless an earlier part could end the
+  command first (``set -e``, ``exit 1``).
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
 flagged, unless it ends in ``|| true``. Unknown commands, scripts and test
@@ -47,6 +48,8 @@ _PRINTERS = frozenset(
 #: The one-argument form of ``test`` and ``[`` is true for any non-empty word.
 _CONSTANT = re.compile(r"[\w.+-]+")
 _CLOSERS = {"[": "]", "[[": "]]"}
+#: Words that can end the shell early, so a later `|| true` does not decide the exit status.
+_STOPPERS = frozenset({"set", "exit", "return", "trap"})
 _SHOWN_COMMAND = 60
 _WARNINGS_SHOWN = 3
 
@@ -62,7 +65,12 @@ def is_empty_check(command: str) -> bool:
     if not parts:
         return False
     last_separator, last_text, last_opaque = parts[-1]
-    if last_separator == "||" and not last_opaque and _exits_zero(last_text):
+    if (
+        last_separator == "||"
+        and not last_opaque
+        and _exits_zero(last_text)
+        and not any(_may_stop_early(text) for _, text, _ in parts[:-1])
+    ):
         return True
     return all(not opaque and _is_trivial(text) for _, text, opaque in parts)
 
@@ -97,6 +105,15 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
             f"Warning: {len(checks) - limit} more check(s) always succeed too, so they prove nothing."
         )
     return lines
+
+
+def _may_stop_early(text: str) -> bool:
+    """True when this part could end the whole command before a later `|| true` runs.
+
+    `set -e; pytest; lint || true` stops at a failing `pytest`, and `pytest || exit 1; x || true`
+    exits 1 on purpose, so neither can be called empty.
+    """
+    return any(token in _STOPPERS for token in _tokens(text))
 
 
 def _exits_zero(text: str) -> bool:

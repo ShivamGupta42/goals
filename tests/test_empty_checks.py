@@ -102,6 +102,9 @@ MUST_NOT_FLAG = [
     "FOO=1 true",
     "echo 'unterminated",
     "true &&",
+    "set -e; pytest; ruff check . || true",
+    "pytest || exit 1; echo done || true",
+    "set -e\npytest -q\nrm -rf build || true",
     "",
     "   ",
 ]
@@ -410,13 +413,27 @@ def test_watched_goal_check_lists_the_check_as_an_advisory_issue(repo: Path) -> 
     check_id = _check_ids(repo)["true"]
 
     report = analyze_goal_issues(load_active_snapshot(repo))
-    ours = [i for i in report.issues if "always succeeds" in i.summary]
+    ours = [i for i in report.issues if "prove" in i.summary]
 
-    assert len(ours) == len(_criteria(repo))
-    assert {i.severity for i in ours} == {"p2"} and {i.area for i in ours} == {"evidence"}
+    n = len(_criteria(repo))
+    assert [(i.severity, i.area) for i in ours] == [("p2", "evidence")]  # one per phase
+    assert ours[0].summary.startswith(f"P1 has {n} checks that always succeed")
     shown = runner.invoke(app, ["check"]).stdout
-    assert f"P1 check {check_id} always succeeds, so it proves nothing." in shown
-    assert "Next: Replace it with a command that fails when the work is wrong" in shown
+    assert f"P1 has {n} checks that always succeed, so they prove nothing (" in shown
+    assert check_id in shown
+    assert "Next: Replace them with a command that fails when the work is wrong" in shown
+
+
+def test_watched_goal_check_names_a_single_empty_check_by_itself(repo: Path) -> None:
+    first, *rest = _criteria(repo)
+    _record(repo, {first: ["true"], **{covers: [REAL_CHECK] for covers in rest}})
+    check_id = _check_ids(repo)["true"]
+
+    ours = [i for i in analyze_goal_issues(load_active_snapshot(repo)).issues if "proves nothing" in i.summary]
+
+    assert [i.summary for i in ours] == [f"P1 check {check_id} always succeeds, so it proves nothing."]
+    assert ours[0].detail == f"{check_id} runs `true` and covers {first}."
+    assert ours[0].suggested_action.startswith("Replace it with a command")
 
 
 def test_watched_brief_shows_the_warning_under_progress_and_proof(repo: Path) -> None:
@@ -437,6 +454,8 @@ def test_the_brief_keeps_warning_after_the_phase_is_accepted(repo: Path) -> None
     assert runner.invoke(app, ["phase", "accept", "P1"]).exit_code == 0
 
     assert "proves nothing" in runner.invoke(app, ["brief"]).stdout
+    # `goals check` only lists a phase that is still open; the accept output already warned.
+    assert "proves nothing" not in runner.invoke(app, ["check"]).stdout
 
 
 def test_the_flag_is_computed_when_read_and_never_saved(repo: Path) -> None:
