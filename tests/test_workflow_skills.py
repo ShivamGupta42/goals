@@ -14,7 +14,14 @@ BLOCK_RE = re.compile(
 )
 
 # Workflow skills that must carry the shared unattended block from skills/README.md.
-WORKFLOW_SKILLS = ("goals-build", "goals-plan", "goals-test", "goals-ship", "goals-reflect")
+WORKFLOW_SKILLS = (
+    "goals-build",
+    "goals-plan",
+    "goals-test",
+    "goals-review",
+    "goals-ship",
+    "goals-reflect",
+)
 
 
 def _normalise(text: str) -> str:
@@ -88,6 +95,18 @@ def test_goals_test_keeps_its_guard_lines() -> None:
     assert "A syntax error, import error or setup crash does not count as caught." in text
     assert "Fix the matches within this goal's scope; list the rest in `known_gaps`." in text
 
+
+def test_goals_review_keeps_its_guard_lines() -> None:
+    text = _normalise((SKILLS / "goals-review" / "SKILL.md").read_text(encoding="utf-8"))
+
+    assert "Give it the diff, the criteria and the evidence, nothing else" in text
+    assert "Never skip this for a small or prose change." in text
+    assert "Stop at a round with none or after round 3." in text
+    assert "On BLOCKED in any phase, stop and go to step 7; never retry." in text
+    assert "never call a self-review independent" in text
+    assert "Rejecting or downgrading one needs a written reason." in text
+    assert "pose 3 questions" in text
+    assert "goals phase review P4" in text
 
 def test_goals_ship_keeps_its_guard_lines() -> None:
     text = _normalise((SKILLS / "goals-ship" / "SKILL.md").read_text(encoding="utf-8"))
