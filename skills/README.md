@@ -37,6 +37,7 @@ in its `description`.
 
 | Skill | Phase | Job |
 |---|---|---|
+| `goals-plan` | P2 Inspect | Map the project, pick a path from real options, and turn each measurable criterion into something the P3 gate checks. Replaces `goals-problem-solving`. |
 | `goals-build` | P3 Execute | Make the smallest complete change and back each criterion with a check Goals runs itself. |
 | `goals-test` | P1 criteria, P3/P4 checks | Write criteria a check could fail, and plant bugs to prove each check catches them. |
 | `goals-ship` | After P4 | Commit only the goal's files, open a pull request from the evidence, record the link. Never merges. |

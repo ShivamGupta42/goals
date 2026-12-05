@@ -4,7 +4,7 @@ description: Phase one — understand what the user really wants (pain, desired 
 
 Run the **goals-discovery** skill on the active goal. This is the *first* step of
 a goal — do it right after `goals start` and **before** Assess
-(`goals-problem-solving`). It exists so the rest of the run is aligned: it's
+(`goals-plan`). It exists so the rest of the run is aligned: it's
 cheaper to fix a misunderstanding now than after it's built.
 
 1. Confirm there's an active goal: `goals check`. If the goal is trivial and

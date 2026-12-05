@@ -985,7 +985,7 @@ def test_loop_check_target_agent_reports_bundled_skill_not_installed(tmp_path: P
                 "add Plan",
                 "accept Plan has a passing test.",
                 "terminate Plan accepted.",
-                "attach goals-problem-solving",
+                "attach goals-plan",
                 "save",
             ]
         )
@@ -1028,7 +1028,7 @@ def test_loop_activate_creates_runtime_phases_with_protocol(tmp_path: Path) -> N
                 "add Plan :: Make the plan",
                 "accept Plan is clear",
                 "terminate Plan accepted",
-                "attach goals-problem-solving",
+                "attach goals-plan",
                 "profile product-ux-review",
                 "save",
             ]
@@ -1045,7 +1045,7 @@ def test_loop_activate_creates_runtime_phases_with_protocol(tmp_path: Path) -> N
     assert "Plan is clear" in phase["acceptance_criteria"]
     assert any("user-visible review" in item for item in phase["acceptance_criteria"])
     assert phase["protocol"]["termination_conditions"] == ["Plan accepted"]
-    assert phase["protocol"]["skills"] == ["goals-problem-solving"]
+    assert phase["protocol"]["skills"] == ["goals-plan"]
     assert phase["protocol"]["validation_profiles"] == ["product-ux-review"]
 
 

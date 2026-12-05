@@ -116,8 +116,8 @@ def test_available_skill_satisfies_need(tmp_path: Path) -> None:
     report = analyze_capabilities(
         snapshot,
         adapter="codex",
-        explicit_needs=["skill:goals-problem-solving"],
-        skills=[_skill("goals-problem-solving", sources=["codex"], agents=["codex"])],
+        explicit_needs=["skill:goals-plan"],
+        skills=[_skill("goals-plan", sources=["codex"], agents=["codex"])],
     )
 
     assert report.passed is True
