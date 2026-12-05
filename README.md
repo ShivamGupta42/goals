@@ -140,6 +140,7 @@ That's it. Now just talk to it in Claude Code:
 | `/goals:import https://signals.forwardfuture.ai/loop-library/` | Import an external loop/catalog, ask for missing details, and validate it for Claude |
 | `/goals:next` | Do the next step; Goals saves the proof and checks it off |
 | `/goals:check` | See where things stand and what (if anything) needs *you* |
+| `/goals:critique` | Look back once a goal ends or stalls: record 1 to 5 lessons for next time (runs the `goals-reflect` skill) |
 
 ### Import a loop
 
