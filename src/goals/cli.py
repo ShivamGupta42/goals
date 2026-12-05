@@ -358,7 +358,7 @@ def next_command(
         False, "--full", help="Print the complete protocol (gates, permissions, sources, memory)."
     ),
     json_output: bool = typer.Option(
-        False, "--json", help="Print machine-readable JSON (evidence template + allowed fields)."
+        False, "--json", help="Print machine-readable JSON (evidence template, allowed fields, skills)."
     ),
 ) -> None:
     """Refresh goal files and print the next paste-ready agent handoff.
@@ -366,7 +366,7 @@ def next_command(
     Prints a short, act-now handoff by default; add ``--full`` for the complete
     protocol with every gate, permission, source, and memory step. Use ``--json``
     to get the exact evidence schema (field names + which keys are allowed)
-    before authoring an evidence file.
+    before authoring an evidence file, and the skills to load for the current phase.
     """
 
     def run():
