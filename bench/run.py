@@ -15,12 +15,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -69,6 +69,25 @@ EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
 GOALS_COMMAND = re.compile(r"(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*goals(?=[\s;&|)]|$)")
 
 
+def _own_session_starter():
+    """This checkout's src/goals/runner/claude.py, loaded from its file.
+
+    The Python that runs the bench may have `goals` installed from another
+    checkout, and `import goals` would then run that checkout's code. Loading
+    the file by its path always runs the code beside this bench.
+    """
+    path = REPO / "src" / "goals" / "runner" / "claude.py"
+    spec = importlib.util.spec_from_file_location("goals_bench_session_starter", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses look their module up here
+    spec.loader.exec_module(module)
+    return module
+
+
+claude = _own_session_starter()
+read_jsonl = claude.read_jsonl
+
+
 # ---------------------------------------------------------------- running
 
 
@@ -97,7 +116,7 @@ def run_env(run_dir: Path) -> dict[str, str]:
     return env
 
 
-def build_command(
+def session_request(
     claude_bin: str,
     prompt: str,
     *,
@@ -105,65 +124,21 @@ def build_command(
     plugin_dir: Path,
     run_dir: Path,
     budget_usd: float,
+    cwd: Path,
+    env: dict[str, str],
+    log_path: Path,
+    timeout: float,
     extra_tools: list[str] | tuple[str, ...] = (),
     resume: str | None = None,
     system_note: str | None = None,
-) -> list[str]:
-    """The argument list for one headless session. Run without a shell, so no alias applies."""
-    cmd = [
-        str(claude_bin), "-p", prompt,
-        "--model", model,
-        "--setting-sources", "project,local",
-        "--plugin-dir", str(plugin_dir),
-        "--add-dir", str(run_dir),
-        "--permission-mode", "acceptEdits",
-        "--permission-prompts", "none",
-        "--max-budget-usd", f"{budget_usd:.2f}",
-    ]
-    if resume:
-        cmd += ["--resume", resume]
-    if system_note:
-        cmd += ["--append-system-prompt", system_note]
-    cmd += ["--allowedTools", *BASE_TOOLS, *extra_tools]
-    cmd += ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
-    return cmd
-
-
-def stop_group(proc: subprocess.Popen) -> None:
-    """Stop a session and every process it started: they all share its process group."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        try:
-            os.killpg(proc.pid, sig)
-        except (ProcessLookupError, PermissionError):  # nothing left that can be signalled
-            break
-        try:
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            continue
-    proc.wait()
-
-
-def run_step(cmd: list[str], *, cwd: Path, env: dict[str, str], log_path: Path, timeout: float):
-    """Run one session, saving its record as it goes. Kill its whole process group on timeout."""
-    started = time.monotonic()
-    timed_out = False
-    with open(log_path, "wb") as out, open(log_path.with_suffix(".stderr"), "wb") as err:
-        proc = subprocess.Popen(
-            cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-            start_new_session=True,  # its own process group, so every child can be stopped
-        )
-        try:
-            proc.wait(timeout=max(timeout, 0.1))
-        except subprocess.TimeoutExpired:
-            timed_out = True
-        finally:  # the clock ran out, or the runner itself was interrupted
-            if proc.poll() is None:
-                stop_group(proc)
-    return {
-        "exit_code": proc.returncode,
-        "timed_out": timed_out,
-        "seconds": round(time.monotonic() - started, 1),
-    }
+):
+    """One bench session: the narrow tool list, with the run folder as the extra folder."""
+    return claude.SessionRequest(
+        prompt=prompt, cwd=cwd, model=model, plugin_dir=plugin_dir, add_dir=run_dir,
+        allowed_tools=[*BASE_TOOLS, *extra_tools], budget_usd=budget_usd,
+        timeout_seconds=timeout, log_path=log_path, env=env, resume_id=resume,
+        note=system_note, claude_bin=str(claude_bin),
+    )
 
 
 def _output(cmd: list[str], cwd: Path | None = None) -> str:
@@ -351,25 +326,27 @@ def run_instance(
                         break
             fresh = bool(prompt.get("fresh_session"))
             first_session = first_session and (n == 1 or not fresh)
-            cmd = build_command(
+            step_dir = result_dir / f"step{n}"
+            step_dir.mkdir()
+            ended = claude.run_session(session_request(
                 claude_bin, prompt["text"], model=model, plugin_dir=plugin_dir, run_dir=run_dir,
                 budget_usd=max(limits["budget_usd"] - sum(costs.values()), 0.01),
                 extra_tools=instance.get("extra_allowed_tools", ()),
                 resume=None if fresh else session_id,
                 system_note=instance.get("first_session_note") if first_session else None,
-            )
-            step_dir = result_dir / f"step{n}"
-            step_dir.mkdir()
-            meta = run_step(cmd, cwd=project, env=env, log_path=step_dir / "session.jsonl",
-                            timeout=deadline - time.monotonic())
+                cwd=project, env=env, log_path=step_dir / "session.jsonl",
+                timeout=deadline - time.monotonic(),
+            ))
             save_tree(run_dir, step_dir)
-            session = session_facts(read_jsonl(step_dir / "session.jsonl"))
-            session_id = session["session_id"] or session_id
-            if session["cost_usd"] is not None:
-                costs[session["session_id"]] = session["cost_usd"]
+            session_id = ended.session_id or session_id
+            if ended.cost_usd is not None:
+                costs[ended.session_id] = ended.cost_usd
             result["steps"].append({"n": n, "prompt": prompt["text"], "fresh_session": fresh,
-                                    "session_id": session["session_id"], **meta})
-            if meta["timed_out"] or not session["started"]:
+                                    "session_id": ended.session_id,
+                                    "exit_code": ended.exit_code,
+                                    "timed_out": ended.state == "timed_out",
+                                    "seconds": ended.seconds})
+            if ended.state in ("timed_out", "didnt_start"):
                 break
         commit = result.get("mid_phase_commit")
         if commit and "hash" in commit:  # the live folder is gone once the run folder is removed
@@ -385,20 +362,6 @@ def run_instance(
 
 
 # ---------------------------------------------------------------- reading a saved run
-
-
-def read_jsonl(path: Path) -> list[dict]:
-    rows = []
-    if path.is_file():
-        # Split on "\n" only: a log line may hold other line-separator characters.
-        for line in path.read_text(errors="replace").split("\n"):
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
 
 
 def save_tree(run_dir: Path, step_dir: Path) -> None:
@@ -444,19 +407,17 @@ def _when(stamp: str | None) -> datetime | None:
 
 
 def session_facts(records: list[dict]) -> dict:
-    """What one session record (stream-json) says: start, tools used, refusals, cost, end."""
-    facts = {"started": False, "session_id": None, "model": None, "claude_code_version": None,
-             "tools": [], "refused": [], "refused_calls": [], "helper_refused": False,
-             "ended": None,
-             "error": None, "budget_hit": False, "cost_usd": None, "models_used": []}
+    """What one session record (stream-json) says: start, tools used, refusals, cost, end.
+
+    How it started and ended (session id, model, cost, result, budget, error)
+    comes from the session starter; the rest is what the checks judge.
+    """
+    facts = {**claude.session_ending(records),
+             "tools": [], "refused": [], "refused_calls": [], "helper_refused": False}
     denied: dict[str, str] = {}
     for record in records:
         kind, subtype = record.get("type"), record.get("subtype")
-        if kind == "system" and subtype == "init":
-            facts.update(started=True, session_id=record.get("session_id"),
-                         model=record.get("model"),
-                         claude_code_version=record.get("claude_code_version"))
-        elif kind == "system" and subtype == "permission_denied":
+        if kind == "system" and subtype == "permission_denied":
             denied[record.get("tool_use_id") or f"n{len(denied)}"] = record.get("tool_name") or "?"
         elif kind == "assistant":
             for block in (record.get("message") or {}).get("content") or []:
@@ -465,12 +426,6 @@ def session_facts(records: list[dict]) -> dict:
                                            "input": block.get("input") or {},
                                            "at": record.get("timestamp")})
         elif kind == "result":
-            facts["ended"] = subtype
-            facts["cost_usd"] = record.get("total_cost_usd")
-            facts["models_used"] = sorted(record.get("modelUsage") or {})
-            facts["budget_hit"] = subtype == "error_max_budget_usd"
-            if record.get("is_error") and not facts["budget_hit"]:
-                facts["error"] = f"{subtype} (API status {record.get('api_error_status')})"
             for denial in record.get("permission_denials") or []:
                 denied.setdefault(denial.get("tool_use_id") or "?", denial.get("tool_name") or "?")
             refused_helpers = (record.get("subagent_stats") or {}).get("refused") or {}
@@ -482,8 +437,6 @@ def session_facts(records: list[dict]) -> dict:
         facts["refused"].append(f"{tool_name}: {detail}"[:200])
         facts["refused_calls"].append((tool_name, str(tool_input.get("command") or "")))
         facts["helper_refused"] = facts["helper_refused"] or tool_name in HELPER_TOOLS
-    if not facts["models_used"] and facts["model"]:
-        facts["models_used"] = [facts["model"]]
     facts["helpers"] = [tool for tool in facts["tools"]
                         if tool["name"] in HELPER_TOOLS and tool["id"] not in denied]
     return facts
