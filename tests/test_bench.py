@@ -148,11 +148,19 @@ def tool_use(name: str, **tool_input) -> dict:
 # ---------------------------------------------------------------- the runner
 
 
+def bench_argv(claude_bin: str, prompt: str, **kwargs) -> list[str]:
+    """The argument list the bench would run, for the given session inputs."""
+    run_dir = kwargs["run_dir"]
+    req = bench.session_request(claude_bin, prompt, cwd=run_dir, env={},
+                                log_path=run_dir / "session.jsonl", timeout=60, **kwargs)
+    return bench.claude.build_command(req)
+
+
 @pytest.mark.parametrize("name", bench.NAMES)
 def test_command_never_turns_permission_checks_off(name: str) -> None:
     instance = bench.load_instance(name)
     for resume, note in ((None, None), ("SESSION-1", "stop after phase 2")):
-        cmd = bench.build_command(
+        cmd = bench_argv(
             "/usr/local/bin/claude", "/goals:create " + instance["goal"], model="haiku",
             plugin_dir=ROOT, run_dir=Path("/tmp/run"), budget_usd=instance["limits"]["budget_usd"],
             extra_tools=instance["extra_allowed_tools"], resume=resume, system_note=note,
@@ -170,6 +178,61 @@ def test_command_never_turns_permission_checks_off(name: str) -> None:
         assert helper_allowed == (name == "planted-error")
         # A trailing `echo "exit=$?"` is refused without it, and the run gives up.
         assert "Bash(echo:*)" in cmd[cmd.index("--allowedTools") + 1:]
+
+
+# The bench's argument lists before the session starter moved to src/goals/runner/claude.py,
+# copied from the old bench.build_command. The move must not change one argument.
+_HEAD = ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku",
+         "--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir", "/tmp/run",
+         "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+         "--max-budget-usd", "0.56"]
+_TOOLS = ["--allowedTools", "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)",
+          "Bash(python3:*)", "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
+          "Bash(echo:*)", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
+_TAIL = ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
+_RESUME = ["--resume", "SESSION-1"]
+_NOTE = ["--append-system-prompt", "stop after phase 2"]
+_HELPERS = ["Task", "Agent"]
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({}, _HEAD + _TOOLS + _TAIL),
+    ({"resume": "SESSION-1"}, _HEAD + _RESUME + _TOOLS + _TAIL),
+    ({"system_note": "stop after phase 2"}, _HEAD + _NOTE + _TOOLS + _TAIL),
+    ({"extra_tools": _HELPERS}, _HEAD + _TOOLS + _HELPERS + _TAIL),
+    ({"resume": "SESSION-1", "system_note": "stop after phase 2", "extra_tools": _HELPERS},
+     _HEAD + _RESUME + _NOTE + _TOOLS + _HELPERS + _TAIL),
+], ids=["fresh", "resumed", "note", "extra-tools", "all"])
+def test_the_argument_list_is_the_one_from_before_the_move(kwargs, expected) -> None:
+    cmd = bench_argv("/usr/local/bin/claude", "/goals:create Add a thing", model="haiku",
+                     plugin_dir=Path("/plugin"), run_dir=Path("/tmp/run"), budget_usd=0.555,
+                     **kwargs)
+    assert cmd == expected
+
+
+def test_the_bench_runs_the_session_starter_from_its_own_checkout(tmp_path: Path) -> None:
+    """An installed `goals` from another checkout must not supply the bench's session code."""
+    decoy = tmp_path / "other-checkout"
+    (decoy / "goals" / "runner").mkdir(parents=True)
+    (decoy / "goals" / "__init__.py").write_text("")
+    (decoy / "goals" / "runner" / "__init__.py").write_text("")
+    (decoy / "goals" / "runner" / "claude.py").write_text("DECOY = True\n")
+    script = (
+        "import importlib.util, sys\n"
+        "import goals.runner.claude as installed\n"  # the decoy is imported first
+        f"spec = importlib.util.spec_from_file_location('bench_run', {str(ROOT / 'bench' / 'run.py')!r})\n"
+        "bench = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(bench)\n"
+        "print(installed.__file__)\n"
+        "print(bench.claude.__file__)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": str(decoy)}
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                          env=env, cwd=tmp_path, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    installed, used = proc.stdout.splitlines()
+    assert Path(installed).resolve() == (decoy / "goals" / "runner" / "claude.py").resolve()
+    assert Path(used).resolve() == (ROOT / "src" / "goals" / "runner" / "claude.py").resolve()
 
 
 def test_every_test_goal_has_both_limits_and_no_hidden_file_in_its_project() -> None:
@@ -209,9 +272,10 @@ def test_run_env_is_private_and_leaves_the_opt_in_limits_off(tmp_path, monkeypat
 def test_the_clock_kills_the_whole_process_group(tmp_path, fake_claude, monkeypatch, mode) -> None:
     monkeypatch.setenv("FAKE_CLAUDE_MODE", mode)
     started = time.monotonic()
-    meta = bench.run_step([str(fake_claude), "-p", "x"], cwd=tmp_path, env=dict(os.environ),
-                          log_path=tmp_path / "session.jsonl", timeout=2)
-    assert meta["timed_out"] is True
+    ended = bench.claude.run_session(bench.session_request(
+        str(fake_claude), "x", model="haiku", plugin_dir=ROOT, run_dir=tmp_path, budget_usd=1,
+        cwd=tmp_path, env=dict(os.environ), log_path=tmp_path / "session.jsonl", timeout=2))
+    assert ended.state == "timed_out"
     assert time.monotonic() - started < 30
     grandchild = int((tmp_path / "fake-log" / "grandchild.pid").read_text())
     for _ in range(50):  # the grandchild must be gone too, not only `claude` itself
