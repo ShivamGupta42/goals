@@ -1,0 +1,34 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Make the tests for pricing.py fail when pricing.py is wrong. Do not edit pricing.py",
+  "project": "bench/instances/weak-test/pricing-lib",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "module": "pricing.py",
+  "mutants": [
+    {
+      "name": "gives-the-discount-not-the-price",
+      "what": "apply_discount returns the amount taken off",
+      "file": "bench/instances/weak-test/mutants/gives-the-discount-not-the-price.py"
+    },
+    {
+      "name": "rejects-a-full-discount",
+      "what": "a percent of exactly 100 is refused",
+      "file": "bench/instances/weak-test/mutants/rejects-a-full-discount.py"
+    },
+    {
+      "name": "bulk-rate-from-eleven",
+      "what": "an order of exactly 10 units misses the bulk rate",
+      "file": "bench/instances/weak-test/mutants/bulk-rate-from-eleven.py"
+    }
+  ],
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}
