@@ -6,6 +6,7 @@ from typing import Literal
 
 from goals.adapter_inventory import check_adapter
 from goals.criteria import criterion_refs
+from goals.gates import unattended_run
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in
 from goals.memory import derive_memory_suggestions, load_memory, render_memory_suggestions
 from goals.models import Evidence, GoalSnapshot, ModeAPlan, Phase, Verification
@@ -136,7 +137,7 @@ def render_mode_a_prompt(
     sources = render_source_summary(snapshot)
     claims = render_claim_summary(snapshot)
     reviewer_line = _reviewer_line(snapshot, plan.current_phase)
-    skill_line = render_skill_line(plan.skills, plan.adapter)
+    skill_line = render_skill_line(plan.skills, plan.adapter, unattended=unattended_run())
     skill_block = f"\n{skill_line}\n" if skill_line else ""
     # Only claim learnings when this goal holds some: nothing records new ones.
     learnings_owned = "learnings, " if snapshot.learnings else ""
@@ -303,7 +304,7 @@ def _render_short_prompt(
         evidence_rel = plan.evidence_file
     phase = plan.current_phase
     reviewer_line = _reviewer_line(snapshot, phase)
-    skill_line = render_skill_line(plan.skills, plan.adapter)
+    skill_line = render_skill_line(plan.skills, plan.adapter, unattended=unattended_run())
     skill_block = f"{skill_line}\n" if skill_line else ""
     return f"""/goal Finish this Goals-managed task: {snapshot.objective}
 

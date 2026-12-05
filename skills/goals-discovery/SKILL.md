@@ -1,6 +1,6 @@
 ---
 name: goals-discovery
-description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-plan`, when the goal is open-ended or vague. Skip it for a trivial, unambiguous task such as a typo fix, or when no Goals goal is active.
+description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-plan`, when the goal is open-ended or vague. Skip it when the goal already says what to change and what the result should do, or when no Goals goal is active.
 ---
 
 # Goals Discovery: understand before you build
@@ -14,8 +14,9 @@ it should feel. Start there, not with features.
 
 1. **Build nothing until the alignment checkpoint is `passed`**: no code, edits
    or prototypes.
-2. **Ask one thing at a time**, then stop. Offer your suggested answer and the
-   choices with their costs. What you suggest stays a suggestion until the user
+2. **Ask one thing at a time**, then stop. Record the question before you ask
+   it (step 1): one that is only in chat does not tell Goals it is waiting.
+   Offer your suggested answer and the choices with their costs. What you suggest stays a suggestion until the user
    says yes to it, and no reply means "not yet". If one reply answers several
    steps, record all of it and move on; do not re-ask.
 3. **Check the project for facts yourself**; ask the user only what only they
@@ -34,6 +35,18 @@ the alignment checkpoint, waiting on the user):
 ```bash
 goals assess pain "<what's hard or annoying today, and when it bites>"
 ```
+
+If you do not know the pain yet, your first move is a question. Record it, then
+ask it in chat and stop:
+
+```bash
+goals checkpoint record P1 question-1 --kind custom --status needs_user \
+  --needs-user --title "<your question>" --summary "<your suggested answer>"
+```
+
+When they answer, close it with `--status passed` and carry on. A later question
+gets `question-2`. These never replace the final yes (step 6), which is the
+`alignment` checkpoint.
 
 **2. Draw out the feel of a good result.** How will they know it worked, and what
 would make them not trust it? Collect properties like "fast enough that I never

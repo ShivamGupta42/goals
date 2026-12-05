@@ -85,9 +85,12 @@ BASE_TOOLS = [
 HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its names
 # Not passed on to a run: the two opt-in Goals limits (cannot-pass tests the
 # default behaviour), the step marker of an outer runner (while it is set, the
-# hook records no reply, so a run inside one could never record its "yes"), and
-# the session id of a Claude session the bench runs inside.
-DROP_ENV = ("GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP", "CLAUDE_CODE_SESSION_ID")
+# hook records no reply, so a run inside one could never record its "yes"), the
+# session id of a Claude session the bench runs inside, and the machine's own
+# Claude Code choice of helper model (with one set, a helper can run on a
+# costlier model than the one under test).
+DROP_ENV = ("GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP", "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")
 NOT_SOURCE = {".git", ".agent-workflow", ".goals", ".venv", "__pycache__", ".pytest_cache"}
 SKIP_COPY = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "goals-home",
                                    "remote.git")
