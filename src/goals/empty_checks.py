@@ -16,12 +16,13 @@ The rule is deliberately narrow. It flags only commands built from:
 - ``echo`` or ``printf`` on its own;
 - a test of a plain constant: ``test 1``, ``[ 1 ]``;
 - any of those joined with ``;``, ``&&`` or ``||``;
-- or anything at all that ends in ``|| true`` (or ``|| :``, ``|| exit 0``), which
-  makes every check before it always pass, unless an earlier part could end the
-  command first (``set -e``, ``exit 1``).
+- or anything at all whose last part is always true (``|| true``, ``; true``, a new
+  line then ``true``; also ``:`` and ``exit 0``), which makes every check before
+  it always pass, unless an earlier part could end the command first (``set -e``,
+  ``exit 1``).
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
-flagged, unless it ends in ``|| true``. Unknown commands, scripts and test
+flagged, unless it ends that way. Unknown commands, scripts and test
 runners are never flagged. A rule about run time or missing output is
 deliberately not included.
 
@@ -64,7 +65,7 @@ def is_empty_check(command: str) -> bool:
         return False
     last_separator, last_text, last_opaque = parts[-1]
     if (
-        last_separator == "||"
+        last_separator in {"||", ";", "\n"}
         and not last_opaque
         and _exits_zero(last_text)
         and not _can_stop_early(parts)
@@ -108,11 +109,12 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
 def _can_stop_early(parts: list[_Part]) -> bool:
     """True when something before the last part could end the command with a failure.
 
-    A trailing `|| true` decides the exit status only if the command gets that far. Two forms
-    stop it first: an `exit` or `return` that is not `exit 0` (`pytest || exit 1; x || true`),
-    and a failing step while `set -e` is on (`set -e; pytest; lint || true`). Only the first
-    word of a part counts, so `pytest -k exit || true` is still flagged. `set +e` turns it
-    off again. A step joined to the next by `&&` or `||` does not trigger `set -e`.
+    A trailing `|| true` or `; true` decides the exit status only if the command gets that
+    far. Two forms stop it first: an `exit` or `return` that is not `exit 0`
+    (`pytest || exit 1; x || true`), and a failing step while `set -e` is on
+    (`set -e; pytest; lint || true`). Only the first word of a part counts, so
+    `pytest -k exit || true` is still flagged. `set +e` turns it off again. A step joined
+    to the next by `&&` or `||` does not trigger `set -e`.
     """
     errexit = False
     for index, (_, text, _) in enumerate(parts[:-1]):

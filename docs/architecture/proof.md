@@ -87,7 +87,7 @@ The phase passes only when the list is empty.
 | `check_failed` | a check of kind `auto` was run and exited non-zero |
 | `no_passing_check` | no check counts as proof at all (and none failed) |
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
-| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed |
+| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
 
 ## When does a check count as proof?
 
@@ -115,17 +115,20 @@ flowchart TB
 ```
 
 For a load-bearing assumption or a `--proof auto` desired property only the
-`auto` branch ever counts. `covers` must equal the criterion id, or the exact
+`auto` branch ever counts, and under `GOALS_UNATTENDED` the same "always succeeds"
+test applies to it (`auto_check_proves` in `src/goals/gates.py`). `covers` must equal the criterion id, or the exact
 criterion text (an older form still accepted by `criterion_cover_aliases` in
 `src/goals/criteria.py`).
 
 What the engine does not judge: whether a check is a good test. It does read the
 command text for a check that can never fail: `true`, `:`, `exit 0`, `echo` or
 `printf` alone, `test 1`, `[ 1 ]`, any of these joined with `;`, `&&` or `||`, or
-any command that ends in `|| true` (`is_empty_check` in
-`src/goals/empty_checks.py`). It is computed when read and never stored. Under
-`GOALS_UNATTENDED` such a check does not cover a criterion, and the finding names
-it. In a normal run it still counts, and the review and accept output, `goals
+any command whose last part is always true (`pytest || true`, `pytest; true`;
+`is_empty_check` in `src/goals/empty_checks.py`). An earlier `exit 1`, or a
+failing step under `set -e`, keeps it from being flagged. It is computed when read
+and never stored. Under `GOALS_UNATTENDED` such a check does not cover a
+criterion, a load-bearing assumption or a `--proof auto` property, and the finding
+names it. In a normal run it still counts, and the review and accept output, `goals
 check` and `goals brief` warn about it. A pipe, a redirect or `$(...)` keeps a
 command from being flagged, and nothing here looks at run time or empty output.
 The `goals-test` skill exists to make agents write checks that fail when the work
@@ -157,5 +160,5 @@ is wrong (see [skills](skills.md)).
 | Plain categories | `src/goals/rubric.py` | `category_for` |
 | Accept | `src/goals/runtime.py` | `transition_phase` |
 | Proof line | `src/goals/proof_summary.py` | `render_proof_line` |
-| Check that always succeeds | `src/goals/empty_checks.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings` |
+| Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 | Evidence template in the prompt | `src/goals/mode_a.py` | `build_mode_a_plan` |

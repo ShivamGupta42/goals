@@ -26,6 +26,7 @@ from goals.models import (
     PhaseCheckpoint,
     utc_now,
 )
+from goals.gates import auto_check_proves, unattended_run
 from goals.runtime import append_event, load_active_snapshot
 from goals.storage import GoalsError
 
@@ -94,8 +95,7 @@ def property_state(snapshot: GoalSnapshot, wanted: DesiredProperty) -> str:
     if wanted.proof == "auto":
         verifications = phase.evidence.verifications if phase.evidence is not None else []
         proven = any(
-            v.covers.strip() == wanted.property_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
+            auto_check_proves(v, wanted.property_id, unattended_run()) for v in verifications
         )
         return (
             f"proven by an automated check in {step}"

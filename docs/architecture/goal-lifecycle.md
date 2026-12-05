@@ -179,7 +179,7 @@ Set `GOALS_UNATTENDED` to any non-empty value (read only by `unattended_run` in
 | Rule | Normal run | With `GOALS_UNATTENDED` |
 |---|---|---|
 | What covers an acceptance criterion at review | an `auto` check that ran and passed, or any `manual`, `production` or `waived` entry that states why | only an `auto` check that ran and passed (`_verification_counts_as_coverage`) |
-| An `auto` check whose command always succeeds (`true`, `echo ok`, `cmd \|\| true`; see `is_empty_check` in `src/goals/empty_checks.py`) | counts like any other `auto` check that ran and passed; `goals phase review`, `goals check` and `goals brief` only warn | never covers a criterion, and the finding names the check |
+| An `auto` check whose command always succeeds (`true`, `echo ok`, `cmd \|\| true`; see `is_empty_check` in `src/goals/empty_checks.py`) | counts like any other `auto` check that ran and passed; `goals phase review`, `goals check` and `goals brief` only warn | never covers a criterion, a load-bearing assumption or a `--proof auto` property (`auto_check_proves`), and the finding names the check |
 | Accepting the first phase | the usual accept rules | also needs a user checkpoint whose closing cites a reply the hook saved; one closed with `--unverified` does not count (`unattended_confirmation_blocks`) |
 
 `goals check` uses the same flag when it previews review findings
@@ -202,7 +202,7 @@ it says nothing about run time or empty output.
 | Alignment checkpoint | `src/goals/cli.py`, `src/goals/checkpoint_workflows.py` | `_ensure_alignment_check`, `record_checkpoint`, `_closing_provenance` |
 | Checkpoint rules | `src/goals/checkpoints.py` | `phase_checkpoint_blockers`, `checkpoint_waits_on_user` |
 | Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
-| Check that always succeeds | `src/goals/empty_checks.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings` |
+| Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 
 ## Terms
 

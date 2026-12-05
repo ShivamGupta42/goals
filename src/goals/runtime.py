@@ -20,6 +20,8 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    auto_check_proves,
+    empty_check_note,
     proof_targets,
     review_phase,
     revision_blocks,
@@ -380,16 +382,14 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
         unproven = [
             target_id
             for target_id, _ in [*load_bearing, *desired]
-            if not any(
-                v.covers.strip() == target_id and v.kind == "auto" and v.ran and v.passed
-                for v in verifications
-            )
+            if not any(auto_check_proves(v, target_id, unattended_run()) for v in verifications)
         ]
         if unproven:
             raise GoalsError(
                 f"{phase_id}'s last review passed before {', '.join(unproven)} had to be proven "
                 "here. Add an automated check covering each, run "
                 f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
+                + (empty_check_note(verifications) if unattended_run() else "")
             )
         if unattended_run():
             unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)

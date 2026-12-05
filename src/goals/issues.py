@@ -8,7 +8,13 @@ from goals.capabilities import analyze_capabilities
 from goals.checkpoints import checkpoint_is_asked, checkpoint_waits_on_user, is_future_phase
 from goals.decisions import should_surface_decision
 from goals.empty_checks import empty_checks, shown_command
-from goals.gates import proof_targets, review_phase, revision_blocks, unattended_run
+from goals.gates import (
+    auto_check_proves,
+    proof_targets,
+    review_phase,
+    revision_blocks,
+    unattended_run,
+)
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
     ArchitectureCheckReport,
@@ -314,10 +320,7 @@ def _unproven_property_issues(snapshot: GoalSnapshot, phase, refs: list[str]) ->
     verifications = phase.evidence.verifications if phase.evidence is not None else []
     issues: list[GoalIssue] = []
     for property_id, statement in desired:
-        if any(
-            v.covers.strip() == property_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if any(auto_check_proves(v, property_id, unattended_run()) for v in verifications):
             continue
         issues.append(
             GoalIssue(

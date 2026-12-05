@@ -255,7 +255,7 @@ def _evidence_findings(
                     message=(
                         "No automated check has been executed and passed. Add a runnable check "
                         "and run `goals phase verify` (recorded notes are not proof)."
-                        + (_empty_check_note(verifications) if unattended else "")
+                        + (empty_check_note(verifications) if unattended else "")
                     ),
                 )
             )
@@ -263,10 +263,7 @@ def _evidence_findings(
     findings.extend(_criterion_coverage_findings(evidence, phase, unattended=unattended))
 
     for assumption_id, statement in load_bearing:
-        if not any(
-            v.covers.strip() == assumption_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if not any(auto_check_proves(v, assumption_id, unattended) for v in verifications):
             findings.append(
                 GateFinding(
                     fact_type=GateFactType.MISSING_FALSIFIER,
@@ -277,16 +274,14 @@ def _evidence_findings(
                         f"or waived check does not count for a load-bearing assumption. If it "
                         f"isn't load-bearing, drop --depends; if it can only be tested in a later "
                         f"phase, move it there with --phase."
+                        + (empty_check_note(verifications, {assumption_id}) if unattended else "")
                     ),
                     ref=assumption_id,
                 )
             )
 
     for property_id, statement in desired:
-        if not any(
-            v.covers.strip() == property_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if not any(auto_check_proves(v, property_id, unattended) for v in verifications):
             findings.append(
                 GateFinding(
                     fact_type=GateFactType.MISSING_FALSIFIER,
@@ -295,6 +290,7 @@ def _evidence_findings(
                         f"({property_id}): {statement}. Add a verification whose `covers` is "
                         f"this id with kind=auto and let `goals phase verify` run it — the user "
                         f"asked for this outcome, so a manual or waived check does not count."
+                        + (empty_check_note(verifications, {property_id}) if unattended else "")
                     ),
                     ref=property_id,
                 )
@@ -320,7 +316,7 @@ def _criterion_coverage_findings(
                 f"Acceptance criterion {ref.criterion_id} has no automated check that ran and "
                 f"passed: {ref.text}. {UNATTENDED_ENV} is set, so a manual, production or "
                 f"waived check does not count."
-                f"{_empty_check_note(verifications, aliases)} Add an auto check whose `covers` is "
+                f"{empty_check_note(verifications, aliases)} Add an auto check whose `covers` is "
                 f"{ref.criterion_id} and run `goals phase verify {phase.phase_id}`. If it can't "
                 f"be checked automatically, ask the person with a user checkpoint "
                 f"(`goals checkpoint record {phase.phase_id} <id> --status needs_user`) and "
@@ -341,7 +337,7 @@ def _criterion_coverage_findings(
     return findings
 
 
-def _empty_check_note(
+def empty_check_note(
     verifications: Sequence[Verification], covers: Collection[str] | None = None
 ) -> str:
     """A sentence naming each ``auto`` check that can never fail, for an unattended run.
@@ -359,6 +355,19 @@ def _empty_check_note(
     return (
         f" {UNATTENDED_ENV} is set, so {', '.join(named)} does not count either: its command "
         "always succeeds, so it proves nothing."
+    )
+
+
+def auto_check_proves(v: Verification, target_id: str, unattended: bool = False) -> bool:
+    """Whether ``v`` is an engine-run, passing ``auto`` check for ``target_id``.
+
+    The test for a load-bearing assumption or a ``--proof auto`` property. Unattended, a check
+    whose command always succeeds does not count (see ``goals.empty_checks``).
+    """
+    return (
+        v.covers.strip() == target_id
+        and v.kind == "auto"
+        and _verification_counts_as_coverage(v, unattended)
     )
 
 

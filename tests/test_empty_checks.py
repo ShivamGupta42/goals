@@ -17,14 +17,23 @@ from goals.brief import build_goal_brief
 from goals.cli import app
 from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check, shown_command
 from goals.issues import analyze_goal_issues
-from goals.models import Evidence, GateFactType, GateVerdict, PhaseStatus, Verification
+from goals.models import (
+    CheckpointKind,
+    CheckpointStatus,
+    Evidence,
+    GateFactType,
+    GateVerdict,
+    PhaseStatus,
+    Verification,
+)
 from goals.phase_workflows import (
     accept_phase,
     record_phase_evidence,
     review_phase_workflow,
     verify_phase_workflow,
 )
-from goals.runtime import active_goal_dir, create_goal, load_active_snapshot
+from goals.checkpoint_workflows import property_state, record_checkpoint
+from goals.runtime import active_goal_dir, create_goal, load_active_snapshot, transition_phase
 from goals.storage import GoalsError
 
 ENV = "GOALS_UNATTENDED"
@@ -73,6 +82,14 @@ MUST_FLAG = [
     "grep -r trap src || true",
     "pytest || exit 0; make lint || true",
     "pytest || return 0; make lint || true",
+    "pytest; true",
+    "pytest\ntrue",
+    "pytest -q;true",
+    "make test; exit 0",
+    "cd app; pytest -q; :",
+    "pytest && ruff check .; /bin/true",
+    "pytest || exit 0; make lint; true",
+    "set +e; pytest; true",
 ]
 
 MUST_NOT_FLAG = [
@@ -119,6 +136,11 @@ MUST_NOT_FLAG = [
     "set -o errexit; pytest; ruff check . || true",
     "pytest || exit; x || true",
     "pytest || return 2; x || true",
+    "set -e; pytest; true",
+    "set -e\npytest -q\ntrue",
+    "pytest || exit 1; true",
+    "pytest; exit 1",
+    "true; pytest",
     "",
     "   ",
 ]
@@ -141,7 +163,7 @@ def test_the_tables_are_big_enough_to_mean_something() -> None:
 
 def test_judging_a_command_never_runs_it(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
-    assert is_empty_check(f"touch {marker}; true") is False
+    assert is_empty_check(f"touch {marker}; true") is True  # ends in `true`; still not run
     assert is_empty_check(f"echo ok > {marker}") is False
     assert is_empty_check(f"true || touch {marker}") is False
     assert not marker.exists()
@@ -500,3 +522,119 @@ def test_the_flag_is_computed_when_read_and_never_saved(repo: Path) -> None:
         "exit_code",
         "output_sha256",
     }
+
+
+# --------------------------------------------------------------------------- #
+# Unattended: the same flag where an `auto` check proves an assumption or a property
+# --------------------------------------------------------------------------- #
+def _assume(repo: Path) -> str:
+    """A load-bearing assumption bound to P1; returns its id."""
+    done = CliRunner().invoke(
+        app, ["assess", "assume", "The core premise holds", "--depends", "--phase", "P1"]
+    )
+    assert done.exit_code == 0, done.stdout
+    return load_active_snapshot(repo).assumptions[0].assumption_id
+
+
+def _want(repo: Path) -> str:
+    """A `--proof auto` desired property bound to P1; returns its id."""
+    done = CliRunner().invoke(
+        app, ["assess", "want", "Logging takes under 5 seconds", "--proof", "auto", "--phase", "P1"]
+    )
+    assert done.exit_code == 0, done.stdout
+    # Recording a want opens the first phase's alignment check; close it so review can pass.
+    record_checkpoint(
+        repo, "P1", "alignment", kind=CheckpointKind.UNDERSTANDING, status=CheckpointStatus.NEEDS_USER
+    )
+    record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED, unverified=True)
+    return load_active_snapshot(repo).desired_properties[0].property_id
+
+
+def _record_with(repo: Path, target: str, command: str) -> None:
+    """Real checks on every criterion, plus one check on `target` that runs `command`."""
+    _record(repo, {**{covers: [REAL_CHECK] for covers in _criteria(repo)}, target: [command]})
+    assert verify_phase_workflow(repo, "P1").passed
+
+
+@pytest.mark.parametrize("make_target", [_assume, _want], ids=["assumption", "property"])
+def test_unattended_an_always_succeeding_check_is_no_proof_for_a_target(
+    repo: Path, unattended, make_target
+) -> None:
+    target = make_target(repo)
+    _record_with(repo, target, "true")
+    check_id = _check_ids(repo)["true"]
+
+    result = review_phase_workflow(repo, "P1")
+
+    assert result.verdict != GateVerdict.PASS
+    (missing,) = [f for f in result.findings if f.fact_type == GateFactType.MISSING_FALSIFIER]
+    assert missing.ref == target
+    assert f"{ENV} is set, so check {check_id} (`true`) does not count either" in missing.message
+    assert "its command always succeeds, so it proves nothing" in missing.message
+
+
+@pytest.mark.parametrize("make_target", [_assume, _want], ids=["assumption", "property"])
+def test_unattended_a_check_that_can_fail_still_proves_a_target(
+    repo: Path, unattended, make_target
+) -> None:
+    target = make_target(repo)
+    _record_with(repo, target, REAL_CHECK)
+
+    assert review_phase_workflow(repo, "P1").verdict == GateVerdict.PASS
+
+
+@pytest.mark.parametrize("make_target", [_assume, _want], ids=["assumption", "property"])
+def test_watched_an_always_succeeding_check_still_proves_a_target(repo: Path, make_target) -> None:
+    target = make_target(repo)
+    _record_with(repo, target, "true")
+
+    result = review_phase_workflow(repo, "P1")
+
+    assert result.verdict == GateVerdict.PASS and result.findings == []
+
+
+def test_unattended_accept_refuses_a_target_proven_only_by_an_always_succeeding_check(
+    repo: Path, monkeypatch
+) -> None:
+    target = _want(repo)
+    _record_with(repo, target, "true")
+    assert review_phase_workflow(repo, "P1").verdict == GateVerdict.PASS  # watched: it counts
+    check_id = _check_ids(repo)["true"]
+
+    monkeypatch.setenv(ENV, "1")
+    with pytest.raises(GoalsError, match="had to be proven") as refused:
+        transition_phase(repo, "P1", "accept")
+
+    assert target in str(refused.value)
+    assert f"check {check_id} (`true`) does not count either" in str(refused.value)
+    assert load_active_snapshot(repo).phases[0].status != PhaseStatus.ACCEPTED
+
+
+def test_unattended_a_property_only_an_empty_check_covers_is_shown_as_not_proven(
+    repo: Path, monkeypatch
+) -> None:
+    target = _want(repo)
+    _record_with(repo, target, "true")
+    wanted = load_active_snapshot(repo).desired_properties[0]
+
+    assert property_state(load_active_snapshot(repo), wanted).startswith("proven by an automated")
+    monkeypatch.setenv(ENV, "1")
+    assert property_state(load_active_snapshot(repo), wanted).startswith("to be proven by")
+
+
+def test_unattended_goal_check_says_an_accepted_property_was_not_proven(
+    repo: Path, monkeypatch
+) -> None:
+    target = _want(repo)
+    _record_with(repo, target, "true")
+    assert review_phase_workflow(repo, "P1").verdict == GateVerdict.PASS
+    accept_phase(repo, "P1")  # watched: accepted
+    snapshot = load_active_snapshot(repo)
+    assert not any("without proving" in i.summary for i in analyze_goal_issues(snapshot).issues)
+
+    monkeypatch.setenv(ENV, "1")
+
+    assert any(
+        f"accepted without proving desired property {target}" in i.summary
+        for i in analyze_goal_issues(snapshot).issues
+    )
