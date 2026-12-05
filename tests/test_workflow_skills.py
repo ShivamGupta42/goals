@@ -14,7 +14,7 @@ BLOCK_RE = re.compile(
 )
 
 # Workflow skills that must carry the shared unattended block from skills/README.md.
-WORKFLOW_SKILLS = ("goals-build",)
+WORKFLOW_SKILLS = ("goals-build", "goals-plan")
 
 
 def _normalise(text: str) -> str:
@@ -68,3 +68,12 @@ def test_goals_build_keeps_its_guard_lines() -> None:
     assert "Finished means the engine's checks are green." in text
     assert "goals phase verify P3" in text
     assert "Fix the copies inside this goal's scope" in text
+
+
+def test_goals_plan_keeps_its_guard_lines() -> None:
+    text = _normalise((SKILLS / "goals-plan" / "SKILL.md").read_text(encoding="utf-8"))
+
+    assert "goals-problem-solving" in text
+    assert "only then write tasks" in text
+    assert "--proof auto --phase P3" in text
+    assert "goals phase verify P2" in text

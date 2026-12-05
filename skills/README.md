@@ -37,6 +37,7 @@ in its `description`.
 
 | Skill | Phase | Job |
 |---|---|---|
+| `goals-plan` | P2 Inspect | Map the project, pick a path from real options, and turn each measurable criterion into something the P3 gate checks. Replaces `goals-problem-solving`. |
 | `goals-build` | P3 Execute | Make the smallest complete change and back each criterion with a check Goals runs itself. |
 
 ## Shared Unattended Block

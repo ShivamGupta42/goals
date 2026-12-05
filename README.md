@@ -71,8 +71,8 @@ Goals is the part that keeps it organized, legible, and accountable.
 
 Under the hood it's a small **CLI plus a plugin**, working over **plain files in
 your own project** — so the goal, the decisions, and the proof are yours and
-survive a `/clear` or a brand-new session. The **assess** step follows PACERS, a
-method for [solving problems without rushing](https://medium.com/@shivam.gupta42/how-to-solve-problems-without-rushing-6a329be5e6ae).
+survive a `/clear` or a brand-new session. The **assess** step (the `goals-plan`
+skill) follows PACERS, a method for [solving problems without rushing](https://medium.com/@shivam.gupta42/how-to-solve-problems-without-rushing-6a329be5e6ae).
 
 Here's the whole loop, each step in plain English (click to enlarge):
 

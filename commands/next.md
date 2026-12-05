@@ -6,7 +6,9 @@ Advance the active Goals goal.
 
 1. Run `goals next --agent claude` and read the current phase, its goal, and
    acceptance criteria. Work **only** the current phase.
-2. **Assess the phase before building** (PACERS — see `/goals-problem-solving`).
+2. **Assess the phase before building** (PACERS — see `/goals-plan`, which
+   P2 Inspect follows in full; the old name `goals-problem-solving` now means
+   `goals-plan`).
    Break it into sub-problems, **hunt the assumptions you'll depend on**, and list
    the open questions. Record them so the user can trace the *why*:
    `goals assess assume "I'm assuming X" --building "…" --toward "…" --depends

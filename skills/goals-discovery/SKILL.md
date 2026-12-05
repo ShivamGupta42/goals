@@ -1,11 +1,11 @@
 ---
 name: goals-discovery
-description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-problem-solving`, when the goal is open-ended or vague. Skip it for a trivial, unambiguous task such as a typo fix, or when no Goals goal is active.
+description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-plan`, when the goal is open-ended or vague. Skip it for a trivial, unambiguous task such as a typo fix, or when no Goals goal is active.
 ---
 
 # Goals Discovery: understand before you build
 
-Run this first, before Assess (`goals-problem-solving`). The usual failure is
+Run this first, before Assess (`goals-plan`). The usual failure is
 filling gaps with your own assumptions and building a clear answer to the wrong
 question. Users often cannot say what to build, but they know what hurts and how
 it should feel. Start there, not with features.

@@ -22,7 +22,8 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    private details out of the breakdown (committed with `.goals/`); pain points
    and desired properties stay local, and Goals writes `DISCOVERY.md` next to the
    goal's dashboard. Skip only if the goal is trivial and unambiguous.
-3. **Pause + Assess the goal** (PACERS — see `/goals-problem-solving`).
+3. **Pause + Assess the goal** (PACERS — see `/goals-plan`; the old name
+   `goals-problem-solving` now means `goals-plan`).
    Rephrase "$ARGUMENTS" into a specific, testable problem; ask *why* until it
    simplifies to the root. (Phases follow a fixed arc — Confirm → Inspect →
    Execute → Review; your breakdown is the plan *inside* those phases, not the
@@ -30,7 +31,8 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    framing: `goals assess breakdown --file breakdown.json` (problem, whys,
    sub-problems). Skip only if the goal is trivial and unambiguous.
 4. Run `goals next --agent claude` (from that path) and follow the phase loop it
-   prints: work only the current phase, then record evidence with
+   prints: work only the current phase (in P2 Inspect, follow `/goals-plan`),
+   then record evidence with
    `goals phase evidence <PHASE> --file <evidence.json>`, run
    `goals phase verify <PHASE>` (the engine runs your checks and records the real
    results — you can't pass a check yourself), then `goals phase review <PHASE>`,
