@@ -290,6 +290,18 @@ def current_host_session() -> str:
     return ""
 
 
+def replies_reach_goals(snapshot: GoalSnapshot) -> bool:
+    """An agent session on a goal that already holds a reply the hook recorded.
+
+    ``--unverified`` is for a host that cannot record the answer. Here it demonstrably
+    can, so the flag would only let the agent answer for the user. A shell that reports
+    no session id (a person's terminal, a host without one) keeps the flag.
+    """
+    return bool(current_host_session()) and any(
+        not is_automatic_notice(message.text) for message in snapshot.user_messages
+    )
+
+
 def waive_checkpoint(
     cwd: Path,
     phase_id: str,
@@ -390,14 +402,20 @@ def _closing_provenance(
         return user_message_id, False
     if replies:
         return replies[-1].message_id, False
-    if unverified and existing is not None and checkpoint_is_asked(existing):
+    recorded_here = replies_reach_goals(snapshot)
+    if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
         return "", True  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
+        otherwise = (
+            "."
+            if recorded_here
+            else " (on a host without the Goals hook, --unverified then closes it, shown "
+            "as not verified)."
+        )
         raise GoalsError(
             f"{phase_id} checkpoint {checkpoint_id} is the user's to answer and hasn't been "
             "put to them yet. Record it with --status needs_user and ask them; close it after "
-            "they reply (on a host without the Goals hook, --unverified then closes it, shown "
-            "as not verified)."
+            f"they reply{otherwise}"
         )
     here = current_host_session()
     if existing.asked_session and here and existing.asked_session != here:
@@ -406,11 +424,16 @@ def _closing_provenance(
             "replies typed there count. Re-ask it here with `--status needs_user`, ask the "
             "user, and close it after they answer."
         )
+    otherwise = (
+        "Goals has recorded their replies on this goal, so --unverified is not accepted: ask, "
+        "then end your turn."
+        if recorded_here
+        else "On a host without the Goals hook, pass --unverified (it will show as not verified)."
+    )
     raise GoalsError(
         f"{phase_id} checkpoint {checkpoint_id} waits on the user, and no reply from them has "
         "been recorded since it was asked. Ask them and wait for their answer — Goals records "
-        "it when they reply. On a host without the Goals hook, pass --unverified (it will show "
-        "as not verified)."
+        f"it when they reply. {otherwise}"
     )
 
 

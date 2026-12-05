@@ -142,6 +142,54 @@ def test_an_answer_to_an_earlier_question_cannot_close_the_final_yes(repo: Path)
     assert _checkpoint(repo).status == CheckpointStatus.PASSED
 
 
+def test_an_agent_cannot_answer_for_a_user_whose_replies_goals_records(
+    repo: Path, monkeypatch
+) -> None:
+    """The bench saw an agent re-ask and close the yes with --unverified in the same call."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")  # the session `_say` replies from
+    runner = CliRunner()
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    time.sleep(0.01)
+    _say(repo, "I cannot mark a task as done")
+    time.sleep(0.01)
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+
+    refused = runner.invoke(app, [*ASK, "--status", "passed", "--unverified"])
+
+    assert refused.exit_code == 1
+    assert "--unverified is not accepted" in refused.stdout
+    assert "pass --unverified" not in refused.stdout
+    assert _checkpoint(repo).status == CheckpointStatus.NEEDS_USER
+    with pytest.raises(GoalsError, match="--unverified is not accepted"):
+        waive_checkpoint(repo, "P1", "alignment", "skip it", unverified=True)
+    time.sleep(0.01)
+    _say(repo, "Yes, build it")
+    assert runner.invoke(app, [*ASK, "--status", "passed"]).exit_code == 0
+
+
+@pytest.mark.parametrize("session", ["", "s-1"])
+def test_unverified_stays_where_no_reply_can_be_shown_to_arrive(
+    repo: Path, monkeypatch, session: str
+) -> None:
+    """No recorded reply yet, or a shell that reports no session: the flag still works."""
+    runner = CliRunner()
+    if session:  # an agent session on a goal that has never had a reply recorded
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+    else:  # a reply was recorded earlier, and a person's own terminal closes the next one
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+        time.sleep(0.01)
+        _say(repo, "I cannot mark a task as done")
+        time.sleep(0.01)
+        assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
+
+    closed = runner.invoke(app, [*ASK, "--status", "passed", "--unverified"])
+
+    assert closed.exit_code == 0, closed.output
+    assert _checkpoint(repo).unverified
+
+
 def test_one_reply_closes_one_question(repo: Path) -> None:
     _ask(repo, "first")
     _ask(repo, "second", kind=CheckpointKind.APPROVAL)
