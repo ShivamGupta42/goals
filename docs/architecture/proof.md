@@ -123,7 +123,8 @@ criterion text (an older form still accepted by `criterion_cover_aliases` in
 What the engine does not judge: whether a check is a good test. It does read the
 command text for a check that can never fail: `true`, `:`, `exit 0`, `echo` or
 `printf` alone, `test 1`, `[ 1 ]`, any of these joined with `;`, `&&` or `||`, or
-any command whose last part is always true (`pytest || true`, `pytest; true`;
+any command whose last part always exits 0 (`pytest || true`, `pytest; true`,
+`pytest; echo done`;
 `is_empty_check` in `src/goals/empty_checks.py`). An earlier `exit 1`, or a
 failing step under `set -e`, keeps it from being flagged. It is computed when read
 and never stored. Under `GOALS_UNATTENDED` such a check does not cover a

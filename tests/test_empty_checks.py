@@ -89,6 +89,11 @@ MUST_FLAG = [
     "cd app; pytest -q; :",
     "pytest && ruff check .; /bin/true",
     "pytest || exit 0; make lint; true",
+    "pytest; echo done",
+    "pytest -q\necho 'tests finished'",
+    "make test; printf ok",
+    "pytest || echo failed",
+    "pytest || exit 0; make lint; echo done",
     "set +e; pytest; true",
 ]
 
@@ -140,6 +145,11 @@ MUST_NOT_FLAG = [
     "set -e\npytest -q\ntrue",
     "pytest || exit 1; true",
     "pytest; exit 1",
+    "set -e; pytest; echo done",
+    "pytest || exit 1; echo done",
+    "pytest; echo done > out.txt",
+    "pytest; echo done | tee out.txt",
+    "pytest; echo $(pytest -q)",
     "true; pytest",
     "",
     "   ",

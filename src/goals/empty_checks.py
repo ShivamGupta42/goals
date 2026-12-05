@@ -16,9 +16,9 @@ The rule is deliberately narrow. It flags only commands built from:
 - ``echo`` or ``printf`` on its own;
 - a test of a plain constant: ``test 1``, ``[ 1 ]``;
 - any of those joined with ``;``, ``&&`` or ``||``;
-- or anything at all whose last part is always true (``|| true``, ``; true``, a new
-  line then ``true``; also ``:`` and ``exit 0``), which makes every check before
-  it always pass, unless an earlier part could end the command first (``set -e``,
+- or anything at all whose last part always exits 0 (``|| true``, ``; true``, a new
+  line then ``true``; also ``:``, ``exit 0`` and ``echo`` or ``printf`` alone), which
+  makes every check before it always pass, unless an earlier part could end the command first (``set -e``,
   ``exit 1``).
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
@@ -154,7 +154,7 @@ def _exits_zero(text: str) -> bool:
     tokens = _tokens(text)
     if not tokens:
         return False
-    return tokens[0] in _ALWAYS_ZERO or tokens == ["exit", "0"]
+    return tokens[0] in _ALWAYS_ZERO or tokens[0] in _PRINTERS or tokens == ["exit", "0"]
 
 
 def _is_trivial(text: str) -> bool:
