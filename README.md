@@ -263,8 +263,10 @@ For a run with nobody watching, set `GOALS_UNATTENDED=1`. A phase then passes
 review only when every acceptance criterion has an automated check that Goals ran
 and that passed (a manual, production or waived check no longer counts), and the
 first phase can't be accepted until you have said yes in a reply Goals recorded
-(a checkpoint closed with `--unverified` doesn't count). One gap remains: an
-automated check whose command always succeeds still passes.
+(a checkpoint closed with `--unverified` doesn't count). A check whose command
+always succeeds, such as `true` or `echo ok`, doesn't count either. A normal run
+is not blocked by one; `goals phase review`, `goals check` and `goals brief` warn
+about it.
 
 A runner that drives agent sessions for you sets `GOALS_RUNNER_STEP` for them.
 While it is set (any non-empty value), the reply hook records nothing, so a

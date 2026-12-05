@@ -506,6 +506,8 @@ class GoalBrief(BaseModel):
     # How this goal's checks were made, e.g. 'Checks: 3 run by the engine, 1 by hand (P4.C3), 0 waived'.
     # Defaulted so any code that builds a GoalBrief without it keeps working.
     proof_mix: str = ""
+    # Warnings about weak proof, such as a check whose command always succeeds. Display only.
+    proof_warnings: list[str] = Field(default_factory=list)
     current_checkpoint: CurrentCheckpointBrief | None = None
     user_actions: list[GoalBriefAction] = Field(default_factory=list)
     agent_actions: list[GoalBriefAction] = Field(default_factory=list)

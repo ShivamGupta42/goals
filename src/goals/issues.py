@@ -7,7 +7,14 @@ from goals.architecture import analyze_code_architecture
 from goals.capabilities import analyze_capabilities
 from goals.checkpoints import checkpoint_is_asked, checkpoint_waits_on_user, is_future_phase
 from goals.decisions import should_surface_decision
-from goals.gates import proof_targets, review_phase, revision_blocks, unattended_run
+from goals.empty_checks import empty_checks, shown_command
+from goals.gates import (
+    auto_check_proves,
+    proof_targets,
+    review_phase,
+    revision_blocks,
+    unattended_run,
+)
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
     ArchitectureCheckReport,
@@ -313,10 +320,7 @@ def _unproven_property_issues(snapshot: GoalSnapshot, phase, refs: list[str]) ->
     verifications = phase.evidence.verifications if phase.evidence is not None else []
     issues: list[GoalIssue] = []
     for property_id, statement in desired:
-        if any(
-            v.covers.strip() == property_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if any(auto_check_proves(v, property_id, unattended_run()) for v in verifications):
             continue
         issues.append(
             GoalIssue(
@@ -436,6 +440,36 @@ def _evidence_issues(phase_id: str, evidence, refs: list[str]) -> list[GoalIssue
                 summary=f"{phase_id} evidence confidence is below 0.7.",
                 detail=f"confidence={evidence.confidence:.0%}",
                 suggested_action="Add proof or record the known gap before accepting this phase.",
+                evidence_refs=refs,
+            )
+        )
+    empty = empty_checks(evidence.verifications)
+    if empty:
+        # One issue per phase: `goals check` shows only the first few issues.
+        names = ", ".join(check.verification_id for check in empty[:3])
+        names += f" and {len(empty) - 3} more" if len(empty) > 3 else ""
+        summary = (
+            f"{phase_id} check {names} always succeeds, so it proves nothing."
+            if len(empty) == 1
+            else f"{phase_id} has {len(empty)} checks that always succeed, so they prove nothing "
+            f"({names})."
+        )
+        issues.append(
+            GoalIssue(
+                severity="p2",
+                area="evidence",
+                summary=summary,
+                detail="; ".join(
+                    f"{check.verification_id} runs `{shown_command(check.command)}` and covers "
+                    f"{check.covers}"
+                    for check in empty[:3]
+                )
+                + ".",
+                suggested_action=(
+                    f"Replace {'it' if len(empty) == 1 else 'them'} with a command that fails when "
+                    "the work is wrong (run the tests, "
+                    f"or assert the output you expect), then run `goals phase verify {phase_id}`."
+                ),
                 evidence_refs=refs,
             )
         )

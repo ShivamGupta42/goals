@@ -174,16 +174,19 @@ The first phase is where you confirm that the goal is the right one.
 ## `GOALS_UNATTENDED`: a run with nobody watching
 
 Set `GOALS_UNATTENDED` to any non-empty value (read only by `unattended_run` in
-`src/goals/gates.py`). Two rules get stricter:
+`src/goals/gates.py`). Three rules get stricter:
 
 | Rule | Normal run | With `GOALS_UNATTENDED` |
 |---|---|---|
 | What covers an acceptance criterion at review | an `auto` check that ran and passed, or any `manual`, `production` or `waived` entry that states why | only an `auto` check that ran and passed (`_verification_counts_as_coverage`) |
+| An `auto` check whose command always succeeds (`true`, `echo ok`, `cmd \|\| true`; see `is_empty_check` in `src/goals/empty_checks.py`) | counts like any other `auto` check that ran and passed; `goals phase review`, `goals check` and `goals brief` only warn | never covers a criterion, a load-bearing assumption or a `--proof auto` property (`auto_check_proves`), and the finding names the check |
 | Accepting the first phase | the usual accept rules | also needs a user checkpoint whose closing cites a reply the hook saved; one closed with `--unverified` does not count (`unattended_confirmation_blocks`) |
 
 `goals check` uses the same flag when it previews review findings
-(`analyze_goal_issues` in `src/goals/issues.py`). What it does not catch: an
-automated check whose command always succeeds still passes.
+(`analyze_goal_issues` in `src/goals/issues.py`). What it does not catch: a check
+that can fail but tests nothing useful. The rule for a check that always succeeds
+reads the command text only, and only the patterns in `src/goals/empty_checks.py`;
+it says nothing about run time or empty output.
 
 ## Box to file and function
 
@@ -199,6 +202,7 @@ automated check whose command always succeeds still passes.
 | Alignment checkpoint | `src/goals/cli.py`, `src/goals/checkpoint_workflows.py` | `_ensure_alignment_check`, `record_checkpoint`, `_closing_provenance` |
 | Checkpoint rules | `src/goals/checkpoints.py` | `phase_checkpoint_blockers`, `checkpoint_waits_on_user` |
 | Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
+| Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 
 ## Terms
 

@@ -13,7 +13,7 @@ what is only planned.
 | Piece | Status | What it is today |
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
-| `bench/run.py`, `bench/report.py` | **BUILT** | Runs 9 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
+| `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
 | Unattended autopilot under the `goals run` name | **PLANNED, not built** | A runner that would drive agent sessions through a goal on its own. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
 | Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |

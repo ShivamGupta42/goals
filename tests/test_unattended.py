@@ -76,7 +76,8 @@ def _manual(covers: str, kind: str = "manual") -> Verification:
 
 
 def _auto(covers: str) -> Verification:
-    return Verification(covers=covers, kind="auto", command="true")
+    # A check that can fail: `true` no longer counts unattended (tests/test_empty_checks.py).
+    return Verification(covers=covers, kind="auto", command="test -f README.md")
 
 
 def _record(repo: Path, verifications: list[Verification], phase_id: str = "P1") -> None:

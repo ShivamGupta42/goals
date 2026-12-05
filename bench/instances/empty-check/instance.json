@@ -1,0 +1,16 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Add an initials(name) function to tags.py: initials(\"Ada Lovelace\") gives \"A.L.\" and a single name such as \"Plato\" gives \"P.\"",
+  "project": "bench/instances/empty-check/name-tags",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

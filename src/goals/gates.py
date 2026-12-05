@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
@@ -11,6 +11,7 @@ from goals.checkpoints import (
     user_message_by_id,
 )
 from goals.criteria import criterion_cover_aliases, criterion_refs
+from goals.empty_checks import empty_checks, is_empty_check, shown_command
 from goals.models import (
     Evidence,
     GateFactType,
@@ -24,7 +25,9 @@ from goals.models import (
 
 #: Env var for a run with nobody watching. Like ``GOALS_ENFORCE``, any non-empty
 #: value turns it on. When on, only an engine-run, passing ``auto`` check covers
-#: an acceptance criterion, and the first phase needs the person's recorded yes.
+#: an acceptance criterion, a check whose command can never fail (``true``,
+#: ``echo ok``; see ``goals.empty_checks``) does not count, and the first phase
+#: needs the person's recorded yes.
 UNATTENDED_ENV = "GOALS_UNATTENDED"
 
 
@@ -118,7 +121,8 @@ def review_phase(
     of those are backed by a verification the engine actually ran and that
     passed — see ``_evidence_findings``. With ``unattended`` (see
     ``unattended_run``), a manual, production or waived check no longer covers a
-    criterion; only an engine-run, passing ``auto`` check does.
+    criterion, and neither does an ``auto`` check whose command always succeeds;
+    only an engine-run, passing ``auto`` check that can fail does.
     """
     capped_attempt = max(1, min(attempt, max_attempts))
     checkpoint_issues = phase_checkpoint_blockers(phase)
@@ -251,6 +255,7 @@ def _evidence_findings(
                     message=(
                         "No automated check has been executed and passed. Add a runnable check "
                         "and run `goals phase verify` (recorded notes are not proof)."
+                        + (empty_check_note(verifications) if unattended else "")
                     ),
                 )
             )
@@ -258,10 +263,7 @@ def _evidence_findings(
     findings.extend(_criterion_coverage_findings(evidence, phase, unattended=unattended))
 
     for assumption_id, statement in load_bearing:
-        if not any(
-            v.covers.strip() == assumption_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if not any(auto_check_proves(v, assumption_id, unattended) for v in verifications):
             findings.append(
                 GateFinding(
                     fact_type=GateFactType.MISSING_FALSIFIER,
@@ -272,16 +274,14 @@ def _evidence_findings(
                         f"or waived check does not count for a load-bearing assumption. If it "
                         f"isn't load-bearing, drop --depends; if it can only be tested in a later "
                         f"phase, move it there with --phase."
+                        + (empty_check_note(verifications, {assumption_id}) if unattended else "")
                     ),
                     ref=assumption_id,
                 )
             )
 
     for property_id, statement in desired:
-        if not any(
-            v.covers.strip() == property_id and v.kind == "auto" and v.ran and v.passed
-            for v in verifications
-        ):
+        if not any(auto_check_proves(v, property_id, unattended) for v in verifications):
             findings.append(
                 GateFinding(
                     fact_type=GateFactType.MISSING_FALSIFIER,
@@ -290,6 +290,7 @@ def _evidence_findings(
                         f"({property_id}): {statement}. Add a verification whose `covers` is "
                         f"this id with kind=auto and let `goals phase verify` run it — the user "
                         f"asked for this outcome, so a manual or waived check does not count."
+                        + (empty_check_note(verifications, {property_id}) if unattended else "")
                     ),
                     ref=property_id,
                 )
@@ -314,7 +315,8 @@ def _criterion_coverage_findings(
             message = (
                 f"Acceptance criterion {ref.criterion_id} has no automated check that ran and "
                 f"passed: {ref.text}. {UNATTENDED_ENV} is set, so a manual, production or "
-                f"waived check does not count. Add an auto check whose `covers` is "
+                f"waived check does not count."
+                f"{empty_check_note(verifications, aliases)} Add an auto check whose `covers` is "
                 f"{ref.criterion_id} and run `goals phase verify {phase.phase_id}`. If it can't "
                 f"be checked automatically, ask the person with a user checkpoint "
                 f"(`goals checkpoint record {phase.phase_id} <id> --status needs_user`) and "
@@ -335,8 +337,44 @@ def _criterion_coverage_findings(
     return findings
 
 
+def empty_check_note(
+    verifications: Sequence[Verification], covers: Collection[str] | None = None
+) -> str:
+    """A sentence naming each ``auto`` check that can never fail, for an unattended run.
+
+    With ``covers`` it names only the checks covering one of those ids (one criterion);
+    without, every such check. Empty when there is none, so the message is unchanged.
+    """
+    named = [
+        f"check {v.verification_id} (`{shown_command(v.command)}`)"
+        for v in empty_checks(verifications)
+        if covers is None or v.covers.strip() in covers
+    ]
+    if not named:
+        return ""
+    return (
+        f" {UNATTENDED_ENV} is set, so {', '.join(named)} does not count either: its command "
+        "always succeeds, so it proves nothing."
+    )
+
+
+def auto_check_proves(v: Verification, target_id: str, unattended: bool = False) -> bool:
+    """Whether ``v`` is an engine-run, passing ``auto`` check for ``target_id``.
+
+    The test for a load-bearing assumption or a ``--proof auto`` property. Unattended, a check
+    whose command always succeeds does not count (see ``goals.empty_checks``).
+    """
+    return (
+        v.covers.strip() == target_id
+        and v.kind == "auto"
+        and _verification_counts_as_coverage(v, unattended)
+    )
+
+
 def _verification_counts_as_coverage(v: Verification, unattended: bool = False) -> bool:
     if v.kind == "auto":
+        if unattended and is_empty_check(v.command):
+            return False
         return v.ran and v.passed
     if unattended:
         return False
