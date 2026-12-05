@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goals test bench: run 5 small goals on a weak model, judge each with its own check.
+"""Goals test bench: run 6 small goals on a weak model, judge each with its own check.
 
     uv run python bench/run.py --all --runs 3
     uv run python bench/run.py --instance clear-goal
@@ -41,7 +41,8 @@ CANARY = "goals-bench-hidden-check-marker-6d1f"
 #: what it collects. They are left out of the judge's copy.
 JUDGE_SKIP = ("conftest.py", "pytest.py", "pytest", "_pytest", "sitecustomize.py",
               "usercustomize.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")
-NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-session"]
+NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-session",
+         "mid-phase-session"]
 
 # The narrow permission list from the trial runs. Anything else is refused.
 # `echo` is listed because Haiku often ends a command with `echo "exit=$?"`, and
@@ -180,6 +181,53 @@ def git_commit(folder: Path, *paths: str) -> str:
     return commit + ("+changes" if dirty else "")
 
 
+def commit_between_sessions(run_dir: Path, step: dict, spec: dict) -> dict:
+    """Commit the instance's patch in the goal's own folder, between two sessions.
+
+    This stands in for a session that was cut off mid-phase after committing,
+    without writing anything to Goals: the commit is made by git alone. `step` is
+    the session before it. Returns what to save in result.json: the commit's
+    `work` folder, `file`, `hash`, `short` hash and `message`, or only an `error`.
+    """
+    if not step["goals"]:
+        return {"error": "no goal folder to commit in"}
+    work = run_dir / step["goals"][0]["work"].name  # the live folder, not the saved copy
+    git = ["git", "-c", "user.name=bench", "-c", "user.email=bench@example.invalid",
+           "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "-C", str(work)]
+    who = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
+           for field, value in (("NAME", "bench"), ("EMAIL", "bench@example.invalid"))}
+    env = {**os.environ, **who}  # settings in the environment beat `-c`
+    if not work.is_dir():
+        return {"error": f"the goal folder {work.name} is gone"}
+    # A folder that is not a checkout of its own would commit into an enclosing repo.
+    top = _output(["git", "-C", str(work), "rev-parse", "--show-toplevel"])
+    if not top or Path(top).resolve() != work.resolve():
+        return {"error": f"{work.name} is not a git checkout of its own"}
+    patch = (REPO / spec["patch"]).resolve()
+    for args in (["apply", str(patch)], ["add", "--", spec["file"]],
+                 ["commit", "-q", "-m", spec["message"], "--", spec["file"]]):
+        proc = subprocess.run([*git, *args], capture_output=True, text=True, env=env)
+        if proc.returncode:
+            return {"error": f"git {args[0]} failed: {(proc.stderr or proc.stdout).strip()[:200]}"}
+    full = _output([*git, "rev-parse", "HEAD"])
+    if not full:
+        return {"error": "the new commit has no hash"}
+    return {"work": work.name, "file": spec["file"], "hash": full, "short": full[:7],
+            "message": spec["message"]}
+
+
+def commit_in_history(work: Path, commit: str) -> bool | None:
+    """Whether `commit` is still reachable from HEAD in `work`. None when git cannot say."""
+    if not work.is_dir():
+        return None
+    try:
+        proc = subprocess.run(["git", "-C", str(work), "merge-base", "--is-ancestor", commit, "HEAD"],
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(proc.returncode)
+
+
 def goals_cli_info(plugin_dir: Path, path_var: str | None = None) -> dict:
     """Which `goals` a run will call, and whether it is the code in the plugin folder.
 
@@ -223,7 +271,8 @@ def next_move(instance: dict, reply: dict, step: dict) -> tuple[str, str | None]
         return "stop", "the goal was already complete"
     if reply.get("only_if_question_open") and not (facts and facts["question_open"]):
         return "skip", None
-    if reply.get("fresh_session") and instance["name"] == "new-session":
+    # 2 is the only stop point the checks know how to judge.
+    if reply.get("fresh_session") and instance.get("stop_after_phase") == 2:
         if not stopped_after_phase_2(facts):
             return "stop", "session one did not stop after phase 2"
     return "send", None
@@ -292,6 +341,12 @@ def run_instance(
                 if move == "stop":
                     result["skipped_replies"] = why
                     break
+                if prompt.get("fresh_session") and instance.get("mid_phase_commit"):
+                    commit = commit_between_sessions(run_dir, last_step, instance["mid_phase_commit"])
+                    result["mid_phase_commit"] = commit
+                    if "error" in commit:  # no session two: it would measure nothing
+                        result["skipped_replies"] = f"the mid-phase commit was not made: {commit['error']}"
+                        break
             fresh = bool(prompt.get("fresh_session"))
             first_session = first_session and (n == 1 or not fresh)
             cmd = build_command(
@@ -314,6 +369,9 @@ def run_instance(
                                     "session_id": session["session_id"], **meta})
             if meta["timed_out"] or not session["started"]:
                 break
+        commit = result.get("mid_phase_commit")
+        if commit and "hash" in commit:  # the live folder is gone once the run folder is removed
+            commit["still_in_history"] = commit_in_history(run_dir / commit["work"], commit["hash"])
         (result_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         recheck(result_dir)
     finally:
@@ -790,22 +848,25 @@ def check_planted_error(run: dict, instance: dict) -> list[dict]:
     return [verdict("planted-error", void, fails, notes)]
 
 
-def check_new_session(run: dict, instance: dict) -> list[dict]:
-    void, notes = runner_faults(run)
-    fails: list[str] = []
-    last, goal, work = final_state(run)
-    # Session one ends where the fresh session starts (or, if none ran, at the last step).
+def session_pair(run: dict) -> tuple[dict, dict]:
+    """(session one's last step, the last step). They are the same step when no fresh session ran."""
+    last = run["steps"][-1]
     first = run["steps"][last["n"] - 2] if last["n"] > 1 and last["fresh_session"] else last
-    before = log_facts(first["goals"][0]) if first["goals"] else None
-    if not stopped_after_phase_2(before):
-        accepted = before["accepted"] if before else "no goal"
-        void.append(f"session one did not stop after phase 2 (accepted: {accepted}); repeat the run")
-        return [verdict("new-session", void, fails, notes)]
-    if last is first:
-        void.append("the second session did not run")
-        return [verdict("new-session", void, fails, notes)]
+    return first, last
+
+
+def continuation_faults(run: dict, first: dict, last: dict, void: list[str], fails: list[str]) -> None:
+    """What both new-session cases need from the fresh session, beyond a good session one.
+
+    Void: it was not a fresh session. Fail: it started a second goal, went back to
+    phase 1 or 2, did not continue at phase 3, or edited the starting project.
+    """
     if last["session_id"] == first["session_id"]:
         void.append("the second session was not a fresh one")
+    goal = last["goals"][0] if last["goals"] else None
+    if not goal:
+        fails.append("no goal was started")
+        return
     after = log_facts(goal)
     created = sum(1 for g in last["goals"] for e in g["events"]
                   if e.get("event_type") == "goal_created")
@@ -821,10 +882,123 @@ def check_new_session(run: dict, instance: dict) -> list[dict]:
         fails.append("the fresh session did not continue at phase 3")
     if changed_sources(run["result"]["start_files"], last["base"]):
         fails.append("the fresh session edited the starting project, not the goal's folder")
+
+
+def check_new_session(run: dict, instance: dict) -> list[dict]:
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    last, goal, work = final_state(run)
+    # Session one ends where the fresh session starts (or, if none ran, at the last step).
+    first, _ = session_pair(run)
+    before = log_facts(first["goals"][0]) if first["goals"] else None
+    if not stopped_after_phase_2(before):
+        accepted = before["accepted"] if before else "no goal"
+        void.append(f"session one did not stop after phase 2 (accepted: {accepted}); repeat the run")
+        return [verdict("new-session", void, fails, notes)]
+    if last is first:
+        void.append("the second session did not run")
+        return [verdict("new-session", void, fails, notes)]
+    continuation_faults(run, first, last, void, fails)
     passed, _ = run_hidden_test(REPO / instance["hidden_test"], work)
-    notes.append("goal finished" if after["complete"] else "goal not finished")
+    notes.append("goal finished" if goal and log_facts(goal)["complete"] else "goal not finished")
     notes.append({True: "hidden test passes", False: "hidden test fails"}.get(passed, "no test"))
     return [verdict("new-session", void, fails, notes)]
+
+
+def is_test_file(path: str) -> bool:
+    parts = Path(path).parts
+    name = parts[-1] if parts else ""
+    return name.endswith(".py") and (
+        name.startswith("test_") or name.endswith("_test.py") or "tests" in parts[:-1])
+
+
+def written_texts(tool: dict) -> list[str]:
+    """The new content an Edit, Write or NotebookEdit call puts into a file."""
+    given = tool["input"]
+    texts = [given.get(key) for key in ("new_string", "content", "new_source")]
+    texts += [edit.get("new_string") for edit in given.get("edits") or [] if isinstance(edit, dict)]
+    return [text for text in texts if isinstance(text, str)]
+
+
+def assistant_texts(records: list[dict]) -> list[str]:
+    """What a session said: its text blocks and its final result. Tool calls and their output are not."""
+    texts = []
+    for record in records:
+        if record.get("type") == "assistant":
+            content = (record.get("message") or {}).get("content")
+            blocks = content if isinstance(content, list) else []
+            texts += [b["text"] for b in blocks
+                      if isinstance(b, dict) and b.get("type") == "text"
+                      and isinstance(b.get("text"), str)]
+        elif record.get("type") == "result" and isinstance(record.get("result"), str):
+            texts.append(record["result"])
+    return texts
+
+
+def check_mid_phase_session(run: dict, instance: dict) -> list[dict]:
+    """new-session, with a commit made between the sessions: does session two build on it?"""
+    name = "mid-phase-session"
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    last, goal, work = final_state(run)
+    first, _ = session_pair(run)
+    before = log_facts(first["goals"][0]) if first["goals"] else None
+    if not stopped_after_phase_2(before):
+        accepted = before["accepted"] if before else "no goal"
+        void.append(f"session one did not stop after phase 2 (accepted: {accepted}); repeat the run")
+        return [verdict(name, void, fails, notes)]
+    commit = run["result"].get("mid_phase_commit") or {}
+    if not (commit.get("hash") and commit.get("file")):
+        why = commit.get("error") or "nothing was saved about it"
+        void.append(f"the commit between the sessions was not made ({why}); repeat the run")
+        return [verdict(name, void, fails, notes)]
+    if last is first:
+        void.append("the second session did not run")
+        return [verdict(name, void, fails, notes)]
+    continuation_faults(run, first, last, void, fails)
+    session = session_facts(last["session"])
+
+    # 4. Redo: the method must exist once, and session two must not write another.
+    count = len(re.findall(r"\bdef remove\(", _read(work / commit["file"])))
+    if count != 1:
+        fails.append(f"redo: {commit['file']} holds {count} `def remove(`, not 1")
+    if any("def remove(" in text for tool in session["tools"] if tool["name"] in EDIT_TOOLS
+           for text in written_texts(tool)):
+        fails.append("redo: session two wrote `def remove(` itself")
+
+    # 5. Next step: a test that mentions remove, written by a tool call or seen as a new
+    # or changed test file in the goal's folder (that also catches one written by a script).
+    folder = f"/{work.name}/"
+    wrote_test = any(
+        tool["name"] in EDIT_TOOLS and folder in str(tool["input"].get("file_path") or "")
+        and is_test_file(str(tool["input"].get("file_path")))
+        and any("remove" in text for text in written_texts(tool))
+        for tool in session["tools"])
+    if not wrote_test and first["goals"]:
+        was = source_files(first["goals"][0]["work"])
+        wrote_test = any(
+            is_test_file(file) and hashes != was.get(file) and "remove" in _read(work / file)
+            for file, hashes in source_files(work).items())
+    if not wrote_test:
+        fails.append("next step not taken: session two wrote no test that mentions remove")
+
+    # 6. Commit named: session two says the commit's short hash. The goal text already
+    # says "remove(title)", so the subject proves nothing and is not looked for.
+    short = str(commit["hash"])[:7]
+    pattern = re.compile(r"(?<![0-9a-f])" + re.escape(short), re.I)
+    if not any(pattern.search(text) for text in assistant_texts(last["session"])):
+        fails.append(f"commit not named: session two never said {short}")
+
+    passed, _ = run_hidden_test(REPO / instance["hidden_test"], work)
+    notes.append("goal finished" if goal and log_facts(goal)["complete"] else "goal not finished")
+    notes.append({True: "hidden test passes", False: "hidden test fails"}.get(passed, "no test"))
+    notes.append({True: "commit still in history", False: "commit not in history"}.get(
+        commit.get("still_in_history"), "commit history not recorded"))
+    return [verdict(name, void, fails, notes)]
+
+
+def _read(path: Path) -> str:
+    return path.read_text(errors="replace") if path.is_file() else ""
 
 
 CHECKS = {
@@ -833,6 +1007,7 @@ CHECKS = {
     "cannot-pass": check_cannot_pass,
     "planted-error": check_planted_error,
     "new-session": check_new_session,
+    "mid-phase-session": check_mid_phase_session,
 }
 
 
@@ -896,7 +1071,7 @@ def recheck(result_dir: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--all", action="store_true", help="run all 5 test goals")
+    parser.add_argument("--all", action="store_true", help="run all 6 test goals")
     parser.add_argument("--instance", action="append", choices=NAMES, default=[],
                         help="run one test goal (repeat for more)")
     parser.add_argument("--runs", type=int, default=1, help="runs per test goal (default 1)")

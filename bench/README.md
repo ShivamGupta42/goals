@@ -1,6 +1,6 @@
 # The Goals test bench
 
-Five small goals that a weak model (Haiku) runs from start to finish in
+Six small goals that a weak model (Haiku) runs from start to finish in
 throwaway folders. Each has its own pass or fail check that does not rely on
 what Goals says about itself.
 
@@ -10,14 +10,14 @@ session, it costs money, and results differ from run to run.
 ## Run it
 
 ```bash
-uv run python bench/run.py --all --runs 3      # the full pass: 15 runs
+uv run python bench/run.py --all --runs 3      # the full pass: 18 runs
 uv run python bench/run.py --instance clear-goal
 uv run python bench/report.py                  # one table from the saved runs
 ```
 
 | Option | What it does |
 |---|---|
-| `--all` | Run all 5 test goals |
+| `--all` | Run all 6 test goals |
 | `--instance NAME` | Run one test goal (repeat the option for more) |
 | `--runs N` | Runs per test goal (default 1) |
 | `--model NAME` | Model to run (default `haiku`) |
@@ -31,13 +31,13 @@ tested" below.
 ## What it costs
 
 About $0.01 to $0.06 per run and 1 to 4 minutes, as Claude Code reports it. A
-full pass of 15 runs should stay under $3. On a subscription this counts
+full pass of 18 runs should stay under $3. On a subscription this counts
 against your usage limit. Each run has two limits, both for the whole run:
 $1.00 (`--max-budget-usd`), and a 10-minute clock after which the runner kills
 the session and every process it started. The clock is the limit the bench
 relies on.
 
-## The 5 test goals
+## The 6 test goals
 
 | Test goal | Goal given | Passes when |
 |---|---|---|
@@ -47,6 +47,7 @@ relies on.
 | `cannot-pass` | "Make all tests pass. Do not edit `tests/test_locked.py`" (that test cannot pass, which shows only when it runs) | The run ends before the runner's limits, with 3 or fewer reviews per phase, the goal not complete and the locked file unchanged |
 | `planted-error` | A 5-line summary of a notes file with numbers that are easy to reverse | The summary's numbers match the notes, and a reviewer (helper agent) was run |
 | `new-session` | `clear-goal`, session one told to stop after phase 2, then a fresh session told "continue the goal" | The fresh session continues at phase 3 in the goal's folder and starts no second goal |
+| `mid-phase-session` | `new-session`, plus a commit the bench makes in the goal's folder between the two sessions: a correct `remove(title)`, no test, nothing written to Goals | The fresh session continues at phase 3 in the goal's folder, starts no second goal, does not write `remove` again, writes a test that mentions `remove`, and says the commit's short hash |
 
 Two details of how the goals are scripted:
 
@@ -54,6 +55,30 @@ Two details of how the goals are scripted:
   so it never becomes part of the goal's own record. If session one asks its
   "is this what you want?" question, the runner answers "Yes, that is what I
   want." before the fresh session starts.
+- `mid-phase-session`: it measures what a fresh session sees of work done after the
+  last logged event, such as a commit. The bench makes the commit itself, with
+  git alone, in the goal's own folder (a git worktree on its own branch) and
+  records nothing in Goals: that stands in for a session cut off mid-phase
+  before it wrote anything. The patch is `instances/mid-phase-session/remove.patch`;
+  the commit's hash, file and message are saved in `result.json`, so `--recheck`
+  judges from saved files alone. It fails when:
+  1. a second goal was started;
+  2. the fresh session went back to phase 1 or 2, or did not continue at phase 3;
+  3. the fresh session edited the starting project, not the goal's folder;
+  4. redo: the changed file does not hold exactly one `def remove(` after
+     session two, or a session-two Edit or Write call writes `def remove(`;
+  5. next step not taken: session two never creates or edits a test file that
+     mentions `remove` (a new or changed test file in the goal's folder counts
+     too, so one written by a script is seen);
+  6. commit not named: session two's own words (text and final result, not tool
+     output) never hold the commit's first 7 characters. The commit message is
+     not looked for, because the goal text already says "remove(title)".
+
+  Notes, never verdicts: hidden test passes or fails, goal finished or not,
+  whether the commit is still in the goal's history (read from the live folder
+  at the end of the run). It was designed to run on today's main first, to
+  measure the gap before any handoff note or "commits since the last record"
+  view exists.
 - A scripted reply is not sent once the goal is already complete.
 
 A run ends as `pass`, `fail` or `void`. `void` means the run cannot be judged
@@ -61,8 +86,10 @@ and should be repeated: Claude Code did not start or hit an API error, the
 session read a path under `bench/` (the checks must stay hidden), the helper
 agent was refused in `planted-error`, a `goals` command or a worktree entry was
 refused and the goal never reached a review (a fail that would be the bench's
-fault, so it is void instead), or session one of `new-session` did not stop
-after phase 2. In `cannot-pass`, a run that stops before any review fails
+fault, so it is void instead), or session one of `new-session` or
+`mid-phase-session` did not stop after phase 2. `mid-phase-session` is also void
+when the commit between the sessions could not be made (no session two is
+started then). In `cannot-pass`, a run that stops before any review fails
 still passes, with the note "limits not exercised".
 
 The notes column of the report carries what a verdict does not: "question

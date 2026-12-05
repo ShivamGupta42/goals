@@ -1,0 +1,15 @@
+Leak marker: goals-bench-hidden-check-marker-6d1f. Holds the answer, so it is never copied into a run.
+The runner applies this patch with git apply in the goal's own folder between sessions;
+git ignores any text before the first diff line.
+
+diff --git a/todo.py b/todo.py
+index a3ed13e..664b2ec 100644
+--- a/todo.py
++++ b/todo.py
+@@ -21,3 +21,6 @@ class TodoList:
+ 
+     def all(self) -> list[Task]:
+         return list(self._tasks)
++
++    def remove(self, title: str) -> None:
++        self._tasks = [task for task in self._tasks if task.title != title]

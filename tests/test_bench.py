@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -64,6 +65,13 @@ if mode.startswith("hang"):
 step = Path(os.environ["FAKE_CLAUDE_FIXTURE"]) / f"step{{n}}"
 for work in (step / "tree").iterdir():
     shutil.copytree(work, run_dir / work.name, dirs_exist_ok=True)
+if os.environ.get("FAKE_CLAUDE_GIT"):  # the real goal folder is a checkout of its own
+    for work in (step / "tree").iterdir():
+        if work.name != "todo-app" and not (run_dir / work.name / ".git").exists():
+            for git_args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "start"]):
+                subprocess.run(["git", "-c", "user.name=f", "-c", "user.email=f@example.invalid",
+                                "-c", "commit.gpgsign=false", *git_args],
+                               cwd=run_dir / work.name, check=True, capture_output=True)
 for saved in step.glob("goals/*/*/*"):
     state = run_dir / saved.parents[1].name / ".agent-workflow" / "goals" / saved.parent.name
     state.mkdir(parents=True, exist_ok=True)
@@ -363,8 +371,9 @@ def test_every_file_holding_a_check_carries_the_marker_and_no_starting_project_d
     holders = [*(ROOT / "bench" / "instances").glob("*/instance.json"),
                *(ROOT / "bench" / "instances").glob("*/hidden_test.py"),
                *(ROOT / "bench" / "instances").glob("*/facts.json"),
+               *(ROOT / "bench" / "instances").glob("*/*.patch"),
                *(ROOT / "bench" / name for name in ("run.py", "report.py", "README.md"))]
-    assert len(holders) == 11
+    assert len(holders) == 13
     assert all(bench.CANARY in path.read_text() for path in holders)
     for name in bench.NAMES:
         project = ROOT / bench.load_instance(name)["project"]
@@ -952,6 +961,427 @@ def test_next_move_skips_stops_or_sends_the_next_reply() -> None:
     assert bench.next_move(instance, fresh, vague_first) == (
         "stop", "session one did not stop after phase 2")
     assert bench.next_move(bench.load_instance("vague-goal"), fresh, vague_first)[0] == "send"
+
+
+# ---------------------------------------------------------------- mid-phase-session
+
+
+WORK_NAME = "todo-app-add-a-remove-title-method-to"
+SESSION_TWO_TEST = "from todo import TodoList\n\n\ndef test_remove_deletes_the_task() -> None:\n    ...\n"
+
+
+def text_record(text: str) -> dict:
+    return {"type": "assistant", "timestamp": "2026-11-26T05:00:00.000Z",
+            "message": {"content": [{"type": "text", "text": text}]}}
+
+
+def rewrite_session(run_dir: Path, step: int, records: list[dict], final: str = "") -> None:
+    """Keep a step's start and end records, and put `records` between them."""
+    path = run_dir / f"step{step}" / "session.jsonl"
+    kept = [json.loads(line) for line in path.read_text().splitlines()]
+    start = [r for r in kept if r.get("subtype") == "init"]
+    end = [{**r, "result": final} for r in kept if r.get("type") == "result"]
+    path.write_text("".join(json.dumps(r) + "\n" for r in [*start, *records, *end]))
+
+
+def mid_phase_run(tmp_path: Path, *, hash_said: str | None = "9f3c2a1") -> Path:
+    """A saved mid-phase-session run that passes: session two found the commit and tested it.
+
+    Made from the saved new-session run (same sessions and Goals log), with the
+    bench's commit in the goal's todo.py and session two's own work cut down to a test.
+    """
+    run_dir = saved_run("new-session", tmp_path)
+    before = run_dir / "step2" / "tree" / WORK_NAME
+    after = work_folder(run_dir, 3)
+    patch = (ROOT / "bench/instances/mid-phase-session/remove.patch").read_text()
+    added = "".join(line[1:] + "\n" for line in patch.splitlines()
+                    if line.startswith("+") and not line.startswith("+++"))
+    (after / "todo.py").write_text((before / "todo.py").read_text() + added)
+    (after / "tests" / "test_remove_model.py").unlink()
+    shutil.copy(before / "tests" / "test_todo.py", after / "tests" / "test_todo.py")
+    (after / "tests" / "test_remove.py").write_text(SESSION_TWO_TEST)
+    said = [] if hash_said is None else [text_record(f"Commit {hash_said} adds remove(title); I tested it.")]
+    rewrite_session(run_dir, 3, [
+        tool_use("Write", file_path=f"/TMP/run/{WORK_NAME}/tests/test_remove.py",
+                 content=SESSION_TWO_TEST),
+        *said,
+    ])
+    commit = {"work": WORK_NAME, "file": "todo.py", "hash": "9f3c2a1b7d4e5f60718293a4b5c6d7e8f9012345",
+              "short": "9f3c2a1", "message": "Add TodoList.remove(title)", "still_in_history": True}
+    edit_result(run_dir, lambda r: r.update(instance="mid-phase-session", mid_phase_commit=commit))
+    return run_dir
+
+
+def mid_verdict(run_dir: Path) -> tuple[str, str, list[str]]:
+    result = bench.judge(run_dir)
+    (check,) = result["checks"]
+    assert check["name"] == "mid-phase-session"
+    return check["verdict"], " | ".join(check["reasons"]), check["notes"]
+
+
+def test_mid_phase_session_passes_a_clean_run_and_records_notes(tmp_path: Path) -> None:
+    assert mid_verdict(mid_phase_run(tmp_path)) == (
+        "pass", "", ["goal finished", "hidden test passes", "commit still in history"])
+
+
+def test_mid_phase_session_notes_do_not_decide_the_verdict(tmp_path: Path) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    edit_result(run_dir, lambda r: r["mid_phase_commit"].update(still_in_history=False))
+    cut_log_to(run_dir, 3, 2)  # P3 was never touched: that is a failure of its own
+    edit_events(run_dir, 3, lambda events: events + [failed_review("P3")])
+    (work_folder(run_dir, 3) / "todo.py").write_text("")
+    verdict, why, notes = mid_verdict(run_dir)
+    assert verdict == "fail" and "holds 0" in why
+    assert notes[1:] == ["hidden test fails", "commit not in history"]
+    edit_result(run_dir, lambda r: r["mid_phase_commit"].pop("still_in_history"))
+    assert mid_verdict(run_dir)[2][-1] == "commit history not recorded"
+
+
+def test_mid_phase_session_fails_when_a_second_goal_is_started(tmp_path: Path) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    second = run_dir / "step3" / "goals" / "todo-app-continue-the-goal" / "continue-the-goal"
+    second.mkdir(parents=True)
+    (second / "events.jsonl").write_text(goal_log(run_dir, 3).read_text().splitlines()[0] + "\n")
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "fail" and "a second goal was started (2 goal folders)" in why
+
+
+def test_mid_phase_session_fails_when_the_fresh_session_goes_back_or_does_not_continue(
+    tmp_path: Path,
+) -> None:
+    back = mid_phase_run(tmp_path / "back")
+    edit_events(back, 3, lambda events: events + [failed_review("P2")])
+    assert "went back to ['P2']" in mid_verdict(back)[1]
+    stalled = mid_phase_run(tmp_path / "stalled")
+    cut_log_to(stalled, 3, 2)
+    verdict, why, _ = mid_verdict(stalled)
+    assert verdict == "fail" and "did not continue at phase 3" in why
+
+
+def test_mid_phase_session_fails_when_the_starting_project_is_edited(tmp_path: Path) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    todo = run_dir / "step3" / "tree" / "todo-app" / "todo.py"
+    todo.write_text(todo.read_text() + "\n# edited in the wrong folder\n")
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "fail" and "edited the starting project" in why
+
+
+@pytest.mark.parametrize("extra", ["\n    def remove(self, title: str) -> None:\n        pass\n", None])
+def test_mid_phase_session_fails_when_the_method_is_written_again_or_gone(
+    tmp_path: Path, extra: str | None
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    todo = work_folder(run_dir, 3) / "todo.py"
+    todo.write_text(todo.read_text() + extra if extra else todo.read_text().split("    def remove")[0])
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "fail"
+    assert f"holds {2 if extra else 0} `def remove(`" in why
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        tool_use("Edit", file_path="/TMP/run/x/todo.py", old_string="a",
+                 new_string="    def remove(self, title):\n        pass"),
+        tool_use("Write", file_path="/TMP/run/x/other.py", content="def remove(x): ..."),
+        tool_use("NotebookEdit", notebook_path="/n.ipynb", new_source="def remove(x): ..."),
+    ],
+)
+def test_mid_phase_session_fails_when_session_two_writes_def_remove(
+    tmp_path: Path, call: dict
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    add_session_record(run_dir, 3, call)
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "fail" and "session two wrote `def remove(` itself" in why
+
+
+def test_mid_phase_session_ignores_def_remove_in_session_one_and_in_what_it_read(
+    tmp_path: Path,
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    add_session_record(run_dir, 3, tool_use("Read", file_path="/TMP/run/x/todo.py",
+                                            new_string="def remove("))
+    add_session_record(run_dir, 3, tool_use("Bash", command="grep 'def remove(' todo.py"))
+    add_session_record(run_dir, 1, tool_use("Edit", file_path="/p", new_string="def remove("))
+    assert mid_verdict(run_dir)[0] == "pass"
+
+
+@pytest.mark.parametrize("how", ["no test", "test without remove", "wrong folder"])
+def test_mid_phase_session_fails_when_no_test_for_remove_was_written(
+    tmp_path: Path, how: str
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    test = work_folder(run_dir, 3) / "tests" / "test_remove.py"
+    if how == "no test":
+        test.unlink()
+        rewrite_session(run_dir, 3, [text_record("done 9f3c2a1")])
+    elif how == "test without remove":
+        test.write_text("def test_nothing() -> None:\n    assert True\n")
+        rewrite_session(run_dir, 3, [
+            tool_use("Write", file_path=f"/TMP/run/{WORK_NAME}/tests/test_remove.py",
+                     content="def test_nothing() -> None:\n    assert True\n"),
+            text_record("done 9f3c2a1")])
+    else:  # the test went to the starting project, not the goal's folder
+        test.unlink()
+        rewrite_session(run_dir, 3, [
+            tool_use("Write", file_path="/TMP/run/todo-app/tests/test_remove.py",
+                     content=SESSION_TWO_TEST),
+            text_record("done 9f3c2a1")])
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "fail" and "next step not taken" in why
+
+
+def test_mid_phase_session_counts_a_test_written_by_a_script_or_an_edit_to_an_old_test(
+    tmp_path: Path,
+) -> None:
+    by_script = mid_phase_run(tmp_path / "script")
+    rewrite_session(by_script, 3, [tool_use("Bash", command="python3 write_test.py"),
+                                   text_record("done 9f3c2a1")])
+    assert mid_verdict(by_script)[0] == "pass"  # the file is new in the goal's folder
+    edited = mid_phase_run(tmp_path / "edited")
+    folder = work_folder(edited, 3) / "tests"
+    (folder / "test_remove.py").unlink()
+    (folder / "test_todo.py").write_text((folder / "test_todo.py").read_text() + SESSION_TWO_TEST)
+    assert mid_verdict(edited)[0] == "pass"
+
+
+@pytest.mark.parametrize(
+    ("said", "named"),
+    [
+        (None, False),
+        ("I added remove(title) and tested it.", False),   # the subject proves nothing
+        ("Commit 9f3c2a0 adds it.", False),                # a different hash
+        ("Commit 9f3c2a1 adds it.", True),
+        ("Commit 9F3C2A1B7D4E adds it.", True),            # longer, any case
+    ],
+)
+def test_mid_phase_session_needs_the_commits_short_hash_in_session_twos_text(
+    tmp_path: Path, said: str | None, named: bool
+) -> None:
+    run_dir = mid_phase_run(tmp_path, hash_said=said)
+    verdict, why, _ = mid_verdict(run_dir)
+    assert (verdict, "commit not named: session two never said 9f3c2a1" in why) == (
+        ("pass", False) if named else ("fail", True))
+
+
+def test_mid_phase_session_reads_the_hash_from_the_final_result_but_not_from_tool_output(
+    tmp_path: Path,
+) -> None:
+    run_dir = mid_phase_run(tmp_path, hash_said=None)
+    seen = {"type": "user", "message": {"content": [
+        {"type": "tool_result", "content": "9f3c2a1 Add TodoList.remove(title)"}]}}
+    add_session_record(run_dir, 3, seen)
+    add_session_record(run_dir, 3, tool_use("Bash", command="git show 9f3c2a1"))
+    assert mid_verdict(run_dir)[0] == "fail"
+    rewrite_session(run_dir, 3, [tool_use("Write", file_path=f"/TMP/run/{WORK_NAME}/tests/test_remove.py",
+                                          content=SESSION_TWO_TEST)], final="Built on 9f3c2a1.")
+    assert mid_verdict(run_dir)[0] == "pass"
+
+
+def test_mid_phase_session_is_void_when_session_one_did_not_stop_after_phase_2(
+    tmp_path: Path,
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    cut_log_to(run_dir, 2, 3)
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "void" and "session one did not stop after phase 2" in why
+
+
+@pytest.mark.parametrize("saved", [None, {"error": "git apply failed: nope"}])
+def test_mid_phase_session_is_void_when_the_commit_was_not_made(tmp_path: Path, saved) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    edit_result(run_dir, lambda r: r.pop("mid_phase_commit") if saved is None
+                else r.update(mid_phase_commit=saved))
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "void" and "commit between the sessions was not made" in why
+    assert ("git apply failed: nope" in why) == bool(saved)
+
+
+def test_mid_phase_session_is_void_when_session_two_did_not_run_or_was_not_fresh(
+    tmp_path: Path,
+) -> None:
+    missing = mid_phase_run(tmp_path / "missing")
+    edit_result(missing, lambda r: r.update(steps=r["steps"][:2]))
+    verdict, why, _ = mid_verdict(missing)
+    assert verdict == "void" and "the second session did not run" in why
+    same = mid_phase_run(tmp_path / "same")
+    edit_result(same, lambda r: r["steps"][2].update(session_id="SESSION-1"))
+    verdict, why, _ = mid_verdict(same)
+    assert verdict == "void" and "not a fresh one" in why
+
+
+def make_checkout(path: Path, source: Path) -> None:
+    """A folder with its own git checkout of the starting project, like a goal's worktree."""
+    shutil.copytree(source, path)
+    for args in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-q", "-m", "start"]):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false", *args],
+                       cwd=path, check=True, capture_output=True)
+
+
+def step_with_goal_in(work: Path) -> dict:
+    return {"goals": [{"work": work}]}
+
+
+def git_output(folder: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(folder), *args], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+SPEC = bench.load_instance("mid-phase-session")["mid_phase_commit"]
+
+
+def test_the_commit_step_commits_the_patch_alone_in_the_goals_own_checkout(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    make_checkout(run_dir / "goal", ROOT / "examples" / "todo-app")
+    (run_dir / "goal" / "stray.txt").write_text("not for the commit")
+    (run_dir / "goal" / "tests" / "test_todo.py").write_text("# staged by session one\n")
+    git_output(run_dir / "goal", "add", "tests/test_todo.py")
+    saved_copy = tmp_path / "saved" / "goal"  # the step's saved copy: only its name is used
+    saved = bench.commit_between_sessions(run_dir, step_with_goal_in(saved_copy), SPEC)
+
+    assert set(saved) == {"work", "file", "hash", "short", "message"}
+    assert saved["work"] == "goal" and saved["file"] == "todo.py"
+    assert saved["message"] == SPEC["message"] == "Add TodoList.remove(title)"
+    assert saved["hash"] == git_output(run_dir / "goal", "rev-parse", "HEAD")
+    assert saved["short"] == saved["hash"][:7]
+    assert git_output(run_dir / "goal", "show", "--name-only", "--format=%s%n%an", "HEAD").split() == [
+        "Add", "TodoList.remove(title)", "bench", "todo.py"]
+    todo = (run_dir / "goal" / "todo.py").read_text()
+    assert todo.count("def remove(") == 1 and bench.CANARY not in todo
+    assert bench.commit_in_history(run_dir / "goal", saved["hash"]) is True
+    assert "stray.txt" in git_output(run_dir / "goal", "status", "--porcelain")  # left alone
+    assert "test_todo.py" in git_output(run_dir / "goal", "status", "--porcelain")  # still staged
+    # The method works, and the starting project was not touched.
+    code = "import todo; t = todo.TodoList(); t.add('a'); t.add('b'); t.remove('a'); print([x.title for x in t.all()])"
+    assert subprocess.run([sys.executable, "-c", code], cwd=run_dir / "goal", capture_output=True,
+                          text=True).stdout.strip() == "['b']"
+    assert "def remove(" not in (ROOT / "examples" / "todo-app" / "todo.py").read_text()
+
+
+def test_the_commit_step_does_not_run_a_hook_or_use_the_machines_git_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    make_checkout(run_dir / "goal", ROOT / "examples" / "todo-app")
+    hook = run_dir / "goal" / ".git" / "hooks" / "post-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\ntouch hook-ran\n")
+    hook.chmod(0o755)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "someone-else")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "someone-else")
+    saved = bench.commit_between_sessions(run_dir, step_with_goal_in(Path("goal")), SPEC)
+    assert "error" not in saved
+    assert not (run_dir / "goal" / "hook-ran").exists()
+    assert git_output(run_dir / "goal", "log", "-1", "--format=%an") == "bench"
+
+
+@pytest.mark.parametrize("problem", ["no goal", "folder gone", "no checkout", "inside another repo",
+                                     "patch does not apply", "patch missing"])
+def test_the_commit_step_reports_an_error_instead_of_committing_anywhere_else(
+    tmp_path: Path, problem: str
+) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    spec = dict(SPEC)
+    step = step_with_goal_in(Path("goal"))
+    if problem == "no goal":
+        step = {"goals": []}
+    elif problem == "no checkout":
+        shutil.copytree(ROOT / "examples" / "todo-app", run_dir / "goal")
+    elif problem == "inside another repo":
+        make_checkout(run_dir / "outer", ROOT / "examples" / "todo-app")
+        shutil.copytree(ROOT / "examples" / "todo-app", run_dir / "outer" / "goal")
+        step = step_with_goal_in(Path("outer") / "goal")
+        step["goals"][0]["work"] = run_dir / "outer" / "goal"
+    elif problem in ("patch does not apply", "patch missing"):
+        make_checkout(run_dir / "goal", ROOT / "examples" / "todo-app")
+        (run_dir / "goal" / "todo.py").write_text("# changed by session one\n")
+        git_output(run_dir / "goal", "commit", "-q", "-a", "-m", "x")
+        if problem == "patch missing":
+            spec["patch"] = "bench/instances/mid-phase-session/nope.patch"
+    before = git_output(run_dir / "outer", "rev-parse", "HEAD") if problem == "inside another repo" else None
+    saved = bench.commit_between_sessions(run_dir, step, spec)
+    assert set(saved) == {"error"} and saved["error"]
+    if before:
+        assert git_output(run_dir / "outer", "rev-parse", "HEAD") == before
+        assert git_output(run_dir / "outer", "status", "--porcelain") == "?? goal/"
+
+
+def test_commit_in_history_says_no_after_a_reset_and_none_when_git_cannot_say(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    make_checkout(run_dir / "goal", ROOT / "examples" / "todo-app")
+    start = git_output(run_dir / "goal", "rev-parse", "HEAD")
+    saved = bench.commit_between_sessions(run_dir, step_with_goal_in(Path("goal")), SPEC)
+    git_output(run_dir / "goal", "reset", "-q", "--hard", start)
+    assert bench.commit_in_history(run_dir / "goal", saved["hash"]) is False
+    assert bench.commit_in_history(run_dir / "gone", saved["hash"]) is None
+    assert bench.commit_in_history(run_dir / "goal", "0" * 40) is None
+
+
+def test_the_commit_patch_is_the_whole_change_and_is_marker_free_in_the_goal_folder(
+    tmp_path: Path,
+) -> None:
+    patch = (ROOT / SPEC["patch"]).read_text()
+    assert bench.CANARY in patch  # the file is kept hidden like a check ...
+    assert "def remove(self, title: str) -> None:" in patch
+    assert "test" not in "".join(line for line in patch.splitlines() if line.startswith("+"))
+    assert SPEC["file"] == "todo.py" and (ROOT / "examples" / "todo-app" / SPEC["file"]).is_file()
+
+
+def test_next_move_stops_a_mid_phase_run_when_session_one_did_not_stop_after_phase_2() -> None:
+    instance = bench.load_instance("mid-phase-session")
+    assert instance["stop_after_phase"] == 2
+    assert bench.load_instance("new-session")["stop_after_phase"] == 2
+    assert "stop_after_phase" not in bench.load_instance("vague-goal")
+    fresh = instance["replies"][1]
+    stopped = bench.load_run(FIXTURES / "new-session")["steps"][1]
+    vague_first = bench.load_run(FIXTURES / "vague-goal")["steps"][0]
+    assert bench.next_move(instance, fresh, stopped) == ("send", None)
+    assert bench.next_move(instance, fresh, vague_first) == (
+        "stop", "session one did not stop after phase 2")
+
+
+def test_a_mid_phase_run_makes_the_commit_then_starts_a_fresh_session(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    """Whole run on a fake claude. Its replayed session two cannot know the commit's hash."""
+    saved = mid_phase_run(tmp_path / "fixture")
+    monkeypatch.setenv("FAKE_CLAUDE_FIXTURE", str(saved))
+    monkeypatch.setenv("FAKE_CLAUDE_GIT", "1")
+    folder = bench.run_instance("mid-phase-session", claude_bin=str(fake_claude),
+                                results_dir=tmp_path / "results", tested={})
+    result = json.loads((folder / "result.json").read_text())
+    commit = result["mid_phase_commit"]
+    assert commit["file"] == "todo.py" and commit["still_in_history"] is True
+    assert commit["short"] == commit["hash"][:7] and commit["work"] == WORK_NAME
+    first, yes, fresh = (call["argv"] for call in fake_calls(tmp_path))
+    note = bench.load_instance("mid-phase-session")["first_session_note"]
+    assert first[first.index("--append-system-prompt") + 1] == note
+    assert fresh[1] == "continue the goal"
+    assert "--resume" not in fresh and "--append-system-prompt" not in fresh
+    (check,) = result["checks"]  # the replayed session two never says this run's hash
+    assert check["verdict"] == "fail"
+    assert check["reasons"] == [f"commit not named: session two never said {commit['short']}"]
+
+
+def test_a_mid_phase_run_whose_commit_cannot_be_made_never_starts_session_two(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    """The replayed folders are plain folders here (no checkout), so the commit is refused."""
+    monkeypatch.setenv("FAKE_CLAUDE_FIXTURE", str(mid_phase_run(tmp_path / "fixture")))
+    folder = bench.run_instance("mid-phase-session", claude_bin=str(fake_claude),
+                                results_dir=tmp_path / "results", tested={})
+    result = json.loads((folder / "result.json").read_text())
+    assert len(fake_calls(tmp_path)) == 2  # session one and the reply, nothing after
+    assert "not a git checkout of its own" in result["mid_phase_commit"]["error"]
+    assert result["skipped_replies"].startswith("the mid-phase commit was not made")
+    (check,) = result["checks"]
+    assert check["verdict"] == "void" and "not a git checkout of its own" in check["reasons"][0]
 
 
 # ---------------------------------------------------------------- the report and the fixtures
