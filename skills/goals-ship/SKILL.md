@@ -12,7 +12,7 @@ Publish what the goal proved, and nothing else. The user does the merging.
 | Rule | Measured by |
 |---|---|
 | 1. The pull request holds only the goal's own files. | After committing, `git diff --name-only <default branch>...HEAD` lists only P3 `changed_files` plus `.goals/GOAL.md` and `.goals/goal-state.json`. New files were staged by name. |
-| 2. No secret file is in it. | That same list was checked against step 4's patterns; any hit stopped the run. |
+| 2. No secret file is in it. | That same list was checked against step 4's patterns; any hit stopped the run. A loose one outside the goal stayed unstaged. |
 | 3. Nothing red ships. | `goals finish` exited 0 right before the commit. |
 | 4. Nothing is merged and history is never rewritten. | The commands you ran include no merge, force-push, amend, rebase or reset. |
 | 5. The pull request tells the truth. | Its body lists real checks and every `known_gaps` entry; the link is recorded in Goals. |
@@ -32,11 +32,14 @@ Publish what the goal proved, and nothing else. The user does the merging.
    or `.goals/` accounts for it; anything else is someone else's work, so
    leave it and say so in the pull request. Read checks and `known_gaps` in
    `.goals/GOAL.md`.
-4. **Refuse secrets.** Check every path in the pull request, committed or
-   loose: `.env*`, `*.pem`, `*.key`, `*.p12`, `id_rsa*`, `*credentials*`,
-   `*secret*`, keystores, or text holding a token or private key. On any hit,
-   stop and name the file. Don't commit, hide or move it, and don't rewrite
-   history to remove it; the user decides.
+4. **Refuse secrets.** Check every path that is, or will be, in the pull
+   request: committed on the branch, or about to be staged because the
+   goal accounts for it. Patterns: `.env*`, `*.pem`, `*.key`, `*.p12`,
+   `id_rsa*`, `*credentials*`, `*secret*`, keystores, or text holding a token
+   or private key. On a hit, stop and name the file. Don't commit, hide or
+   move it, and don't rewrite history to remove it; the user decides. A
+   loose secret-looking file outside the goal is no reason to stop: leave it
+   unstaged, ship the goal's files, and name it in the body.
 5. **Commit what is left.** If anything is loose, `git add <path> <path>` for
    each file by name, never `git add -A` or `git add .`, then commit with a
    message saying what changed and why. Nothing loose means nothing to commit.
