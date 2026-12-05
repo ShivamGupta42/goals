@@ -1,6 +1,6 @@
 ---
 name: goals-discovery
-description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-plan`, when the goal is open-ended or vague. Skip it for a trivial, unambiguous task such as a typo fix, or when no Goals goal is active.
+description: Phase one of a goal. Find out what the user really wants, starting from their pain, and get an explicit "yes" before anything is built. Use right after `goals start` and before `goals-plan`, when the goal is open-ended or vague. Skip it when the goal already says what to change and what the result should do, or when no Goals goal is active.
 ---
 
 # Goals Discovery: understand before you build
@@ -14,8 +14,9 @@ it should feel. Start there, not with features.
 
 1. **Build nothing until the alignment checkpoint is `passed`**: no code, edits
    or prototypes.
-2. **Ask one thing at a time**, then stop. Offer your suggested answer and the
-   choices with their costs. What you suggest stays a suggestion until the user
+2. **Ask one thing at a time**, then stop. Record the question before you ask
+   it (step 1): one that is only in chat does not tell Goals it is waiting.
+   Offer your suggested answer and the choices with their costs. What you suggest stays a suggestion until the user
    says yes to it, and no reply means "not yet". If one reply answers several
    steps, record all of it and move on; do not re-ask.
 3. **Check the project for facts yourself**; ask the user only what only they
@@ -33,6 +34,14 @@ the alignment checkpoint, waiting on the user):
 
 ```bash
 goals assess pain "<what's hard or annoying today, and when it bites>"
+```
+
+If you do not know the pain yet, your first move is a question. Record it, then
+ask it in chat and stop:
+
+```bash
+goals checkpoint record P1 alignment --kind understanding --status needs_user \
+  --needs-user --title "<your question>" --summary "<your suggested answer>"
 ```
 
 **2. Draw out the feel of a good result.** How will they know it worked, and what
@@ -89,7 +98,9 @@ goals checkpoint record P1 alignment --kind understanding --status needs_user \
   --summary "<one line: the understanding and approach awaiting their yes>"
 ```
 
-Only a reply to this final question closes it, never an earlier answer. The Goals
+Only a reply to this final question closes it, never an earlier answer. So record
+it with `--status needs_user` even if an earlier question left it open: from then
+on only later replies count. The Goals
 hook records their reply and `--status passed` cites it. Without the hook,
 `--unverified` closes it and every view says so. Do not run `goals phase review
 P1` while it waits.

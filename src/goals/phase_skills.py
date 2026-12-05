@@ -20,10 +20,13 @@ from goals.skill_discovery import bundled_skills_root
 CLAUDE_PLUGIN = "goals"
 
 NOW = "now"
+#: Phase one only: a goal that is already clear needs no questions, so its main skill is
+#: loaded on this condition. The model judges it; Goals does not.
+IF_UNCLEAR = "if the goal is open-ended or vague"
 
 #: phase id -> (skill folder name, when to load it), the first one being the main skill.
 PHASE_SKILLS: dict[str, tuple[tuple[str, str], ...]] = {
-    "P1": (("goals-discovery", NOW), ("goals-test", "when you write the criteria")),
+    "P1": (("goals-discovery", IF_UNCLEAR), ("goals-test", "when you write the criteria")),
     "P2": (("goals-plan", NOW),),
     "P3": (("goals-build", NOW), ("goals-test", "when you write the checks")),
     "P4": (
@@ -59,17 +62,19 @@ def _phase_skill(name: str, when: str, agent: Literal["claude", "codex"]) -> Pha
 
 
 def render_skill_line(skills: list[PhaseSkill], agent: Literal["claude", "codex"]) -> str:
-    """One imperative line for the handoff, or "" when the phase has no skills."""
+    """The handoff's instruction naming the phase's skills, or "" when the phase has none."""
     if not skills:
         return ""
     main, *later = skills
-    if agent == "claude":
-        line = f"Load the `{main.invoke}` skill now (Skill tool) and follow it for this phase."
-    else:
-        line = (
-            f"Load the `{main.invoke}` skill now (open `{main.path}` if Codex has not listed it) "
-            "and follow it for this phase."
-        )
-    for skill in later:
-        line += f" Also load `{skill.invoke}` {skill.when}."
-    return line
+    where = "Skill tool" if agent == "claude" else f"open `{main.path}` if Codex has not listed it"
+    load = f"the `{main.invoke}` skill now ({where}) and follow it for this phase."
+    also = "".join(f" Also load `{skill.invoke}` {skill.when}." for skill in later)
+    if main.when == NOW:
+        return f"Load {load}{also}"
+    skipped = "both skills" if later else "it"
+    return (
+        f"{main.when.capitalize()}, load {load}{also} If the goal already says what to change "
+        f"and what the result should do, skip {skipped} and do not ask for a yes: do not run "
+        "`goals assess pain` or `goals assess want` in this phase, because either one makes "
+        "Goals wait for the user's yes."
+    )

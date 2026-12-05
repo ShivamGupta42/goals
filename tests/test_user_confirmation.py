@@ -116,6 +116,25 @@ def test_a_reply_from_before_the_question_does_not_count(repo: Path) -> None:
     assert closed.user_message_id == load_active_snapshot(repo).user_messages[-1].message_id
 
 
+def test_an_answer_to_an_earlier_question_cannot_close_the_final_yes(repo: Path) -> None:
+    """Discovery asks its first question on the same checkpoint as the final yes."""
+    runner = CliRunner()
+    assert runner.invoke(app, [*ASK, "--status", "needs_user", "--title", "What hurts?"]).exit_code == 0
+    time.sleep(0.01)
+    _say(repo, "I cannot mark a task as done")
+    time.sleep(0.01)
+    assert runner.invoke(app, [*ASK, "--status", "needs_user", "--title", "Build it?"]).exit_code == 0
+
+    refused = runner.invoke(app, [*ASK, "--status", "passed"])
+    assert refused.exit_code == 1
+    assert "no reply from them has been recorded" in refused.stdout
+
+    time.sleep(0.01)
+    _say(repo, "Yes, build it")
+    assert runner.invoke(app, [*ASK, "--status", "passed"]).exit_code == 0
+    assert _checkpoint(repo).status == CheckpointStatus.PASSED
+
+
 def test_one_reply_closes_one_question(repo: Path) -> None:
     _ask(repo, "first")
     _ask(repo, "second", kind=CheckpointKind.APPROVAL)
