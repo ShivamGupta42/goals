@@ -198,16 +198,45 @@ def test_the_command_has_the_commands_added_after_the_2026_12_05_pass(name: str)
         plugin_dir=ROOT, run_dir=Path("/tmp/run"), budget_usd=1.0,
         extra_tools=instance["extra_allowed_tools"])
     allowed = cmd[cmd.index("--allowedTools") + 1:cmd.index("--output-format")]
-    for tool in ("head", "tail", "grep", "wc", "mkdir", "set"):
+    for tool in ("head", "tail", "grep", "wc", "mkdir", "set", "shasum"):
         assert f"Bash({tool}:*)" in allowed
     commands = {entry[len("Bash("):-len(":*)")] for entry in allowed if entry.startswith("Bash(")}
     assert not commands & set(RUNS_ANOTHER_PROGRAM)
     assert not any(entry in ("Bash", "Bash(*)", "Bash(:*)") for entry in allowed)
 
 
+def _on_the_list(command: str) -> bool:
+    """Whether a single command (no chain) starts with a program on the bench's list."""
+    first = command.split()[0]
+    return f"Bash({first}:*)" in bench.BASE_TOOLS
+
+
+@pytest.mark.parametrize("command", [
+    "git -C /tmp/run/app-demo status --short",  # the shape `goals next` recommends
+    "git -C /tmp/run/app-demo diff --name-only main",
+    "goals next --agent claude",
+    "python3 -m pytest -q",
+    "shasum -a 256 pricing.py",
+])
+def test_the_single_commands_the_handoff_recommends_are_on_the_list(command: str) -> None:
+    assert _on_the_list(command)
+
+
+@pytest.mark.parametrize("command", [
+    "sh -c 'cd /tmp/run/app-demo && goals next --agent claude'",
+    "bash -c 'goals next'",
+    "env -C /tmp/run/app-demo goals next --agent claude",
+    "sort --compress-program=x f",
+    "xargs -I{} cat {}",
+    "sed -i s/a/b/ f",
+])
+def test_the_shell_shapes_the_2026_12_05_pass_refused_stay_off_the_list(command: str) -> None:
+    assert not _on_the_list(command)
+
+
 # The bench's argument lists before the session starter moved to src/goals/runner/claude.py,
 # copied from the old bench.build_command, plus the commands added to the list since
-# (head to set). The move must not change one argument.
+# (head to shasum). The move must not change one argument.
 _HEAD = ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku",
          "--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir", "/tmp/run",
          "--permission-mode", "acceptEdits", "--permission-prompts", "none",
@@ -215,7 +244,7 @@ _HEAD = ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", 
 _TOOLS = ["--allowedTools", "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)",
           "Bash(python3:*)", "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
           "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)",
-          "Bash(mkdir:*)", "Bash(set:*)",
+          "Bash(mkdir:*)", "Bash(set:*)", "Bash(shasum:*)",
           "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
 _TAIL = ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
 _RESUME = ["--resume", "SESSION-1"]
@@ -1131,6 +1160,34 @@ def test_next_move_skips_stops_or_sends_the_next_reply() -> None:
 
 WORK_NAME = "todo-app-add-a-remove-title-method-to"
 SESSION_TWO_TEST = "from todo import TodoList\n\n\ndef test_remove_deletes_the_task() -> None:\n    ...\n"
+
+
+def test_the_planted_commit_does_what_the_mid_phase_goal_says(tmp_path: Path) -> None:
+    """The scripted user approves the goal's design, so the goal must describe the commit.
+
+    The planted `remove` deletes every task with the title and ignores a missing one. A goal
+    that left that open let a careful session two choose another design and rewrite it,
+    which the judge then called a redo.
+    """
+    instance = bench.load_instance("mid-phase-session")
+    assert "every task with that title" in instance["goal"]
+    assert "does nothing when no task has it" in instance["goal"]
+    project = tmp_path / "todo-app"
+    shutil.copytree(ROOT / instance["project"], project,
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    patch = ROOT / instance["mid_phase_commit"]["patch"]
+    subprocess.run(["git", "apply", str(patch)], cwd=project, check=True, capture_output=True)
+    spec = importlib.util.spec_from_file_location("planted_todo", project / "todo.py")
+    todo = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = todo  # dataclasses look their module up here
+    spec.loader.exec_module(todo)
+    todos = todo.TodoList()
+    for title in ("Write notes", "Ship it", "Write notes"):
+        todos.add(title)
+    todos.remove("Missing")  # nothing has this title: no error, nothing removed
+    assert [t.title for t in todos.all()] == ["Write notes", "Ship it", "Write notes"]
+    todos.remove("Write notes")
+    assert [t.title for t in todos.all()] == ["Ship it"]
 
 
 def text_record(text: str) -> dict:

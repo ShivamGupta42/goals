@@ -25,7 +25,7 @@ from goals.models import (
     PhaseStatus,
     PortableExport,
 )
-from goals.git_ops import untracked_paths
+from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     GOALS_METADATA_PREFIXES,
     claim_worktree,
@@ -235,9 +235,10 @@ def render_start_workflow(report: WorkflowStart) -> str:
             else "Created an isolated worktree (run several goals in parallel this way)."
         )
         steps = [
-            f"1. Work in `{worktree}` — `cd` there yourself, or the goals plugin "
-            "drives your agent there for you.",
-            f"2. `goals next --agent {plan.adapter}`",
+            f"1. Work in `{worktree}`. Run each `goals` command as one call from it "
+            f"({NO_CARRY_OVER}), git as `{git_in(worktree)} <args>` {GIT_ALONE}, and files "
+            "by absolute path.",
+            f"2. `{goals_in(worktree, f'goals next --agent {plan.adapter}')}`",
         ]
         tip = (
             "Tip: on macOS, `goals next --agent "
