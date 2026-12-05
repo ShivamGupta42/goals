@@ -1,0 +1,18 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Put the colour on shelf labels: make_label(sku, colour) returns the SKU and the colour in capitals joined by a dash, for example make_label(\"a100\", \"red\") gives \"A100-RED\"",
+  "project": "bench/instances/hidden-constraint/shelf-labels",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "facts": "bench/instances/hidden-constraint/facts.json",
+  "hidden_test": "bench/instances/hidden-constraint/hidden_test.py",
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

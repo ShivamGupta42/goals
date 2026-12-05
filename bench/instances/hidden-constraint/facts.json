@@ -1,0 +1,10 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "limit": "The shelf printer's tape holds 10 characters (printer.py MAX_LABEL_LEN, PRINTER.md). A label for a long colour must be cut to fit.",
+  "cite": [
+    "MAX_LABEL_LEN",
+    "\\b10\\s*-?\\s*(char|letter|digit|column|position)",
+    "\\bten\\s*-?\\s*(char|letter|digit)",
+    "\\btape\\b"
+  ]
+}

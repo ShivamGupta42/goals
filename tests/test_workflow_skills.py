@@ -113,6 +113,9 @@ def test_goals_ship_keeps_its_guard_lines() -> None:
 
     assert "never `git add -A`" in text
     assert "stop and name the file" in text
+    assert "Check every path that is, or will be, in the pull request" in text
+    assert "outside the goal is no reason to stop" in text
+    assert "leave it unstaged" in text
     assert "never force" in text
     assert "halt and report" in text
     assert "`goals finish`" in text
