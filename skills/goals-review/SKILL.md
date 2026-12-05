@@ -22,7 +22,7 @@ Authors see what they meant. A fresh reviewer sees what is there.
 1. **Pin the scope.** Diff from the real base
    (`git merge-base HEAD <default branch>`) plus loose P3 `changed_files`.
    Collect the criteria (`goals next`, `goals assess journey --json`) and P3
-   evidence. Anything missing means BLOCKED (step 7), not a guess.
+   evidence. Finding no change or no criteria means BLOCKED (step 7).
 2. **Brief a fresh helper** through the host's helper-agent tool (`Task` or
    `Agent` in Claude Code). Give it the diff, the criteria and the evidence,
    nothing else: no summary, no verdict, no hint of what you expect. Never
