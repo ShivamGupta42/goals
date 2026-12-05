@@ -845,3 +845,52 @@ def test_an_old_goal_with_no_new_event_loads_and_renders_as_before(
     assert _context(session_start_payload(repo)) == "\n".join(
         [render_context_block(snapshot), "", *_status_lines(snapshot)]
     )
+
+
+# --- re-review fixes ---------------------------------------------------------------- #
+def test_show_signature_config_does_not_replace_the_hash_and_subject(tmp_path: Path) -> None:
+    """With log.showSignature=true, git prints signature lines before the format."""
+    repo = _goal(tmp_path)
+    fake_gpg = tmp_path / "fakegpg"
+    fake_gpg.write_text('#!/bin/sh\necho "gpg: Signature made FAKE" >&2\nexit 1\n')
+    fake_gpg.chmod(0o755)
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    parent = _git(repo, "rev-parse", "HEAD")
+    raw = (
+        f"tree {tree}\nparent {parent}\n"
+        "author T <t@example.invalid> 1700000000 +0000\n"
+        "committer T <t@example.invalid> 1700000000 +0000\n"
+        "gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n"
+        "\nsigned subject\n"
+    ).encode()
+    signed = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+        cwd=repo, input=raw, capture_output=True, check=True,
+    ).stdout.decode().strip()
+    _git(repo, "reset", "-q", "--hard", signed)
+    _git(repo, "config", "log.showSignature", "true")
+    _git(repo, "config", "gpg.program", str(fake_gpg))
+    short = _git(repo, "rev-parse", "--short", signed)
+    quoted = _fenced(left_off_lines(_goal_dir(repo), repo))
+    assert quoted == [f"{short} signed subject (0 files)"]
+
+
+def test_format_characters_survive_but_bidi_overrides_do_not(tmp_path: Path) -> None:
+    repo = _goal(tmp_path)
+    zwj_text = "क्‍ष family 👨‍👩‍👧 می‌خواهم"  # ZWJ (U+200D) and ZWNJ (U+200C) are Cf
+    _note(repo, stopped=zwj_text, next_step="admin‮txt.exe⁦x⁩ \x1b[2J")
+    text = (_goal_dir(repo) / FILENAME).read_text()
+    assert f"- Stopped: {zwj_text}" in text
+    next_line = next(ln for ln in text.splitlines() if ln.startswith("- Next:"))
+    assert next_line == "- Next: admintxt.exex [2J"
+    for bidi in "‪‫‬‭‮⁦⁧⁨⁩":
+        assert bidi not in text
+
+
+def test_a_full_length_note_starting_with_a_hash_is_shown_whole(tmp_path: Path) -> None:
+    repo = _goal(tmp_path)
+    stopped = "#" + "s" * 199
+    _note(repo, stopped=stopped, next_step="n" * 200)
+    lines = left_off_lines(_goal_dir(repo), repo)
+    assert f"- Stopped: \\{stopped}" in lines  # escaped so it can't fake a heading, not cut
+    assert "- Next: " + "n" * 200 in lines

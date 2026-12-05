@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -239,7 +240,8 @@ def note_lines(event: Event, note: SessionNote) -> list[str]:
 
 
 def _note_text(text: str, limit: int = NOTE_FIELD_MAX_CHARS) -> str:
-    return _clip(_flat(_no_controls(str(text))), limit)
+    # Clip first, then escape a leading "#": the escape must not cost the text characters.
+    return _flat(_clip(" ".join(_no_controls(str(text)).split()), limit))
 
 
 def _recent_event_lines(events: list[Event]) -> list[str]:
@@ -439,7 +441,9 @@ def commits_since_last_record(
     for full in hashes:
         if not _OBJECT_ID.fullmatch(full):
             continue
-        short, _, subject = _git(worktree, ["show", "-s", "--format=%h%n%s", full]).partition(
+        short, _, subject = _git(
+            worktree, ["show", "-s", "--no-show-signature", "--format=%h%n%s", full]
+        ).partition(
             "\n"
         )
         changed = _git(worktree, ["diff", "--name-only", "-z", f"{full}^1", full])
@@ -589,7 +593,24 @@ def _printable(text: str) -> str:
     return " ".join(_no_controls(text).replace("`", "").split())
 
 
+#: Bidirectional embedding, override and isolate characters: they can make text read
+#: differently from what it holds, so they are dropped like control characters.
+_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
 def _no_controls(text: str) -> str:
-    """Drop control and other non-printing characters (ESC, BEL…); whitespace ones
-    (\\n, \\r, \\t, \\x1e…) become a space."""
-    return "".join(ch if ch.isprintable() else " " if ch.isspace() else "" for ch in text)
+    """Drop control characters (category Cc: ESC, BEL…) and bidi overrides.
+
+    Whitespace controls (\\n, \\r, \\t, \\x1e…) become a space. Format characters
+    such as the zero-width joiner stay: emoji and Indic or Persian text need them.
+    """
+    out: list[str] = []
+    for ch in text:
+        if ch in _BIDI_CONTROLS:
+            continue
+        if unicodedata.category(ch) == "Cc":
+            if ch.isspace():
+                out.append(" ")
+            continue
+        out.append(ch)
+    return "".join(out)
