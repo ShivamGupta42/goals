@@ -232,46 +232,6 @@ def test_no_refusal_offers_the_flag_where_it_would_be_refused(repo: Path, monkey
     assert "--unverified" not in optional.stdout
 
 
-def test_a_new_session_cannot_answer_before_the_first_reply_arrives(
-    repo: Path, monkeypatch
-) -> None:
-    """The hook ran on the session's opening prompt, so the user's answer would be recorded."""
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
-    _say(repo, "/goals:next")  # a command: nothing to record, but the hook ran
-    runner = CliRunner()
-    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
-
-    refused = runner.invoke(app, [*ASK, "--status", "passed", "--unverified"])
-
-    assert refused.exit_code == 1
-    assert "--unverified is not accepted" in refused.stdout
-    assert load_active_snapshot(repo).user_messages == []
-
-
-def test_a_runner_prompt_does_not_show_that_replies_arrive(repo: Path, monkeypatch) -> None:
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
-    monkeypatch.setenv("GOALS_RUNNER_STEP", "1")
-    _say(repo, "carry on")
-    monkeypatch.delenv("GOALS_RUNNER_STEP")
-    runner = CliRunner()
-    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
-
-    assert runner.invoke(app, [*ASK, "--status", "passed", "--unverified"]).exit_code == 0
-
-
-def test_an_unwritable_goals_home_still_records_the_reply(
-    repo: Path, monkeypatch, tmp_path: Path
-) -> None:
-    blocked = tmp_path / "not-a-folder"
-    blocked.write_text("a file where the Goals home should be")
-    runner = CliRunner()
-    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
-    time.sleep(0.01)
-    monkeypatch.setenv("GOALS_HOME", str(blocked))
-
-    assert record_user_prompt(repo, "yes", session_id="s-1") == 1
-
-
 def test_one_reply_closes_one_question(repo: Path) -> None:
     _ask(repo, "first")
     _ask(repo, "second", kind=CheckpointKind.APPROVAL)

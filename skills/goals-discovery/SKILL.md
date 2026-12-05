@@ -105,8 +105,8 @@ goals checkpoint record P1 alignment --kind understanding --status needs_user \
 
 Only a reply to this final question closes it, never an earlier answer. The Goals
 hook records their reply and `--status passed` cites it. Without the hook,
-`--unverified` closes it and every view says so; where the hook runs in your
-session, you are refused it. Ask, end your turn, and do not run
+`--unverified` closes it and every view says so; once Goals has recorded a reply
+from your session, you are refused it. Ask, end your turn, and do not run
 `goals phase review P1` while it waits.
 
 When they confirm, flip it and log the approach as their decision:

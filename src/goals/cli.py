@@ -868,7 +868,7 @@ def checkpoint_record(
         False,
         "--unverified",
         help="Close a user checkpoint with no recorded reply (hosts without the Goals hook). "
-        "Shown as not verified; refused in a session where the Goals reply hook runs.",
+        "Shown as not verified; refused to a session Goals has recorded a reply from.",
     ),
 ) -> None:
     """Record or update a phase checkpoint.

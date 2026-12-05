@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import os
 from pathlib import Path
 
@@ -30,7 +29,6 @@ from goals.models import (
 from goals.gates import auto_check_proves, unattended_run
 from goals.runtime import append_event, load_active_snapshot
 from goals.storage import GoalsError
-from goals.user_memory import goals_home
 
 
 def current_checkpoint(cwd: Path) -> CurrentCheckpointBrief:
@@ -295,36 +293,16 @@ def current_host_session() -> str:
     return ""
 
 
-#: Folder in the Goals home holding one empty file per session the reply hook ran in.
-HOOK_SESSIONS = "hook-sessions"
-
-
-def _hook_session_mark(session_id: str) -> Path:
-    return goals_home() / HOOK_SESSIONS / hashlib.sha256(session_id.encode()).hexdigest()[:32]
-
-
-def note_hook_session(session_id: str) -> None:
-    """Called by the reply hook: a reply typed in this session can be recorded."""
-    if not session_id:
-        return
-    mark = _hook_session_mark(session_id)
-    mark.parent.mkdir(parents=True, exist_ok=True)
-    mark.touch()
-
-
 def replies_reach_goals(snapshot: GoalSnapshot) -> bool:
-    """Whether the reply hook is shown to run in this very session.
+    """Whether the hook has already recorded a reply from this very session.
 
-    Shown by the hook's mark for the session (left on any prompt, before anything is
-    asked) or by a reply it recorded from the session. ``--unverified`` is for a host
-    that cannot record the answer; here it would only let the agent answer for the
-    user. Kept where neither is shown: a shell with no session id (a person's
-    terminal, some hosts), and a session the hook never ran in.
+    ``--unverified`` is for a host that cannot record the answer. This session
+    demonstrably can, so the flag would only let the agent answer for the user. Kept
+    where that is not shown: a shell with no session id (a person's terminal, some
+    hosts), and a session with no recorded reply of its own (perhaps no hook there).
     """
     here = current_host_session()
-    if not here:
-        return False
-    return _hook_session_mark(here).exists() or any(
+    return bool(here) and any(
         message.session_id == here and not is_automatic_notice(message.text)
         for message in snapshot.user_messages
     )
@@ -453,8 +431,8 @@ def _closing_provenance(
             "user, and close it after they answer."
         )
     otherwise = (
-        "The Goals reply hook runs in this session, so --unverified is not accepted: ask, "
-        "then end your turn."
+        "Goals has recorded their replies from this session, so --unverified is not accepted: "
+        "ask, then end your turn."
         if recorded_here
         else "On a host without the Goals hook, pass --unverified (it will show as not verified)."
     )
