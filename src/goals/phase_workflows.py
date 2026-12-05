@@ -37,7 +37,7 @@ class PhaseAcceptReport:
 
 
 COMPLETION_CRITIQUE_NUDGE = (
-    "Goal complete. Optional: run `/goals:critique` (the goals-critique skill) to "
+    "Goal complete. Optional: run `/goals:critique` (the goals-reflect skill) to "
     "capture lessons into memory and surface cross-goal patterns — worth it if this "
     "goal was painful, stalled, or complex."
 )

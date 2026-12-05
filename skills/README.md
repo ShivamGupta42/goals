@@ -38,6 +38,7 @@ in its `description`.
 | Skill | Phase | Job |
 |---|---|---|
 | `goals-build` | P3 Execute | Make the smallest complete change and back each criterion with a check Goals runs itself. |
+| `goals-reflect` | After finish | Turn what happened into 1 to 5 recorded lessons; file engine findings upstream only with the user's yes. |
 
 ## Shared Unattended Block
 

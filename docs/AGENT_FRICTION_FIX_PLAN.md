@@ -5,7 +5,7 @@
 > TODO. See `tests/test_agent_friction.py` for the verifying tests.
 
 Surfaced by driving a real 4-phase goal end-to-end and critiquing the experience
-(see `skills/goals-critique/references/example-critique-thinking-gym.md`). Theme:
+(the worked example once shipped with the `goals-critique` skill, now `goals-reflect`; see git history). Theme:
 **rules are enforced in code but surfaced only in code** — an agent discovers them
 by failing, not before. Each fix moves a rule from "learned via error" to
 "known before authoring."
@@ -96,7 +96,7 @@ loop path.
 ## E5 — No nudge to learn at goal completion  · **P3** (this PR seeds it)
 
 **Problem.** Completing a goal ends the loop; there's no prompt to retrospect, so
-lessons evaporate. (The new `goals-critique` skill exists but nothing surfaces it.)
+lessons evaporate. (The new `goals-critique` skill (now `goals-reflect`) exists but nothing surfaces it.)
 
 **Fix.**
 1. (This PR) `commands/create.md` now suggests `/goals:critique` at completion.

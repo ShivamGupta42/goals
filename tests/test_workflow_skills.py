@@ -14,7 +14,7 @@ BLOCK_RE = re.compile(
 )
 
 # Workflow skills that must carry the shared unattended block from skills/README.md.
-WORKFLOW_SKILLS = ("goals-build",)
+WORKFLOW_SKILLS = ("goals-build", "goals-reflect")
 
 
 def _normalise(text: str) -> str:

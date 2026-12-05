@@ -1,22 +1,22 @@
 ---
-description: Retrospective on a completed or stalled Goals goal — learn from it and optionally file engine friction upstream.
+description: Look back at a completed, stalled or broken Goals goal and record what to change next time. Runs the goals-reflect skill.
 ---
 
-Run the **goals-critique** skill on the current goal. This is an *optional final
-step* — run it after `goals check` reports the goal complete, or any time a goal
-was painful, stalled, or complex.
+Run the **goals-reflect** skill on the current goal. `/goals:critique` is the
+older name for this step and still works. It is optional: run it once
+`goals check` reports the goal complete, or any time a goal was painful,
+stalled, broken or complex.
 
-1. Confirm there's a goal to critique: `goals check` (status + blocking signals)
-   and `goals lineage` (look for failed reviews / re-records). If the goal was a
-   trivial one-phase clean pass, say so and stop — nothing to learn.
-2. Follow the **goals-critique** SKILL.md workflow: gather the trace,
-   `goals memory absorb`, critique the two lenses (engine/UX vs agent-execution),
-   `goals memory record` each durable lesson, then `goals memory suggest` for
-   cross-goal patterns. Write `CRITIQUE.md` in the goal worktree.
-3. **Upstream is opt-in.** Engine/UX findings can be filed to the Goals repo, but
-   only with the user's explicit OK — show the sanitized findings first and ask.
-   Default is local `CRITIQUE.md` only. See the skill's step 7 for the
-   sanitize + dedupe + `gh` flow.
+1. Confirm there is a goal to look back on: `goals check` (status and blocking
+   signals) and `goals lineage` (failed reviews, re-recorded evidence). If it
+   was a clean one-phase pass, say so and stop; there is nothing to learn.
+2. Follow the **goals-reflect** SKILL.md steps: gather the trace,
+   `goals memory absorb`, sort findings into tool and agent, record 1 to 5
+   lessons with `goals memory record`, then `goals memory suggest` for patterns
+   across goals. Write `REFLECTION.md` in the goal worktree.
+3. **Upstream is opt-in.** Engine findings can be filed to the Goals repo only
+   after the user's recorded yes; show the sanitized text first and ask.
+   Without that yes, nothing leaves the machine.
 
-End by showing the user: lessons recorded (with memory ids), and — if any —
-the engine findings awaiting their decision to file upstream.
+End by showing the user the lessons recorded (with memory ids) and any engine
+findings waiting on their decision to file upstream.
