@@ -61,7 +61,9 @@ def _phase_skill(name: str, when: str, agent: Literal["claude", "codex"]) -> Pha
     return PhaseSkill(name=name, when=when, invoke=invoke, how=how, path=path)
 
 
-def render_skill_line(skills: list[PhaseSkill], agent: Literal["claude", "codex"]) -> str:
+def render_skill_line(
+    skills: list[PhaseSkill], agent: Literal["claude", "codex"], *, unattended: bool = False
+) -> str:
     """The handoff's instruction naming the phase's skills, or "" when the phase has none."""
     if not skills:
         return ""
@@ -72,9 +74,19 @@ def render_skill_line(skills: list[PhaseSkill], agent: Literal["claude", "codex"
     if main.when == NOW:
         return f"Load {load}{also}"
     skipped = "both skills" if later else "it"
-    return (
+    clear = (
         f"{main.when.capitalize()}, load {load}{also} If the goal already says what to change "
-        f"and what the result should do, skip {skipped} and do not ask for a yes: do not run "
-        "`goals assess pain` or `goals assess want` in this phase, because either one makes "
-        "Goals wait for the user's yes."
+        f"and what the result should do, skip {skipped}"
+    )
+    if unattended:  # the gate refuses this phase without a recorded yes (goals.gates)
+        return (
+            f"{clear}. This run has nobody watching, so P1 cannot be accepted without the "
+            "user's yes on record. If it is not there yet, ask once: `goals checkpoint record "
+            'P1 alignment --kind understanding --status needs_user --needs-user --title '
+            '"<your question>" --summary "<your approach>"`, then stop.'
+        )
+    return (
+        f"{clear} and do not ask for a yes: do not run `goals assess pain` or "
+        "`goals assess want` in this phase, because either one makes Goals wait for the "
+        "user's yes."
     )

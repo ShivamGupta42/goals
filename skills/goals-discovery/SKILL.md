@@ -40,9 +40,13 @@ If you do not know the pain yet, your first move is a question. Record it, then
 ask it in chat and stop:
 
 ```bash
-goals checkpoint record P1 alignment --kind understanding --status needs_user \
+goals checkpoint record P1 question-1 --kind custom --status needs_user \
   --needs-user --title "<your question>" --summary "<your suggested answer>"
 ```
+
+When they answer, close it with `--status passed` and carry on. A later question
+gets `question-2`. These never replace the final yes (step 6), which is the
+`alignment` checkpoint.
 
 **2. Draw out the feel of a good result.** How will they know it worked, and what
 would make them not trust it? Collect properties like "fast enough that I never
@@ -98,9 +102,7 @@ goals checkpoint record P1 alignment --kind understanding --status needs_user \
   --summary "<one line: the understanding and approach awaiting their yes>"
 ```
 
-Only a reply to this final question closes it, never an earlier answer. So record
-it with `--status needs_user` even if an earlier question left it open: from then
-on only later replies count. The Goals
+Only a reply to this final question closes it, never an earlier answer. The Goals
 hook records their reply and `--status passed` cites it. Without the hook,
 `--unverified` closes it and every view says so. Do not run `goals phase review
 P1` while it waits.

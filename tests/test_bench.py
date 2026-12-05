@@ -318,8 +318,8 @@ def test_run_env_is_private_and_leaves_the_opt_in_limits_off(tmp_path, monkeypat
     monkeypatch.setenv("GOALS_MAX_TOKENS", "5")
     monkeypatch.setenv("GOALS_RUNNER_STEP", "1")  # tests/conftest.py unsets it for every test
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "outer")
-    machine_choices = ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
-                       "CLAUDE_CODE_EFFORT_LEVEL")  # a helper would run on another model
+    machine_choices = ("CLAUDE_CODE_SUBAGENT_MODEL",  # a helper would run on another model
+                       "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")
     for name in machine_choices:
         monkeypatch.setenv(name, "outer")
     env = bench.run_env(tmp_path)

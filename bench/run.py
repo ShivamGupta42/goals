@@ -87,11 +87,10 @@ HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its n
 # default behaviour), the step marker of an outer runner (while it is set, the
 # hook records no reply, so a run inside one could never record its "yes"), the
 # session id of a Claude session the bench runs inside, and the machine's own
-# Claude Code choices of helper model and effort (with one set, a helper can run
-# on a costlier model than the one under test).
+# Claude Code choice of helper model (with one set, a helper can run on a
+# costlier model than the one under test).
 DROP_ENV = ("GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP", "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
-            "CLAUDE_CODE_EFFORT_LEVEL")
+            "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")
 NOT_SOURCE = {".git", ".agent-workflow", ".goals", ".venv", "__pycache__", ".pytest_cache"}
 SKIP_COPY = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "goals-home",
                                    "remote.git")

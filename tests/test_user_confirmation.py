@@ -117,14 +117,21 @@ def test_a_reply_from_before_the_question_does_not_count(repo: Path) -> None:
 
 
 def test_an_answer_to_an_earlier_question_cannot_close_the_final_yes(repo: Path) -> None:
-    """Discovery asks its first question on the same checkpoint as the final yes."""
+    """Discovery asks its first question on its own checkpoint, as the skill shows."""
     runner = CliRunner()
-    assert runner.invoke(app, [*ASK, "--status", "needs_user", "--title", "What hurts?"]).exit_code == 0
+    question = ["checkpoint", "record", "P1", "question-1", "--kind", "custom"]
+    assert runner.invoke(app, [*question, "--status", "needs_user", "--needs-user"]).exit_code == 0
     time.sleep(0.01)
     _say(repo, "I cannot mark a task as done")
-    time.sleep(0.01)
-    assert runner.invoke(app, [*ASK, "--status", "needs_user", "--title", "Build it?"]).exit_code == 0
+    assert runner.invoke(app, ["assess", "pain", "I cannot mark a task as done"]).exit_code == 0
 
+    never_asked = runner.invoke(app, [*ASK, "--status", "passed"])
+    assert never_asked.exit_code == 1  # the final yes opened, but nobody asked it yet
+    assert "put to them yet" in never_asked.stdout
+    assert runner.invoke(app, [*question, "--status", "passed"]).exit_code == 0
+
+    time.sleep(0.01)
+    assert runner.invoke(app, [*ASK, "--status", "needs_user"]).exit_code == 0
     refused = runner.invoke(app, [*ASK, "--status", "passed"])
     assert refused.exit_code == 1
     assert "no reply from them has been recorded" in refused.stdout

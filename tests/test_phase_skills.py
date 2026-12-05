@@ -191,6 +191,19 @@ def test_phase_one_asks_questions_only_for_an_unclear_goal(
     assert "do not run `goals assess pain` or `goals assess want`" in plan.prompt
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_an_unwatched_clear_goal_is_still_told_to_get_the_yes(
+    tmp_path: Path, monkeypatch, full: bool
+) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    prompt = build_mode_a_plan(_snapshot(tmp_path, "P1"), "claude", full=full).prompt
+
+    assert "cannot be accepted without the user's yes on record" in prompt
+    assert "goals checkpoint record P1 alignment --kind understanding" in prompt
+    assert "do not ask for a yes" not in prompt
+
+
 def test_the_create_command_uses_the_same_condition() -> None:
     create = " ".join((REPO / "commands" / "create.md").read_text(encoding="utf-8").split())
 
@@ -203,7 +216,8 @@ def test_discovery_records_its_first_question_before_asking_it() -> None:
     skill = (SKILLS / "goals-discovery" / "SKILL.md").read_text(encoding="utf-8")
     first_step = skill.split("**1. Start from the pain", 1)[1].split("**2. ", 1)[0]
 
-    assert "goals checkpoint record P1 alignment" in first_step
+    assert "goals checkpoint record P1 question-1 --kind custom" in first_step
+    assert "goals checkpoint record P1 alignment" not in first_step  # kept for the final yes
     assert "--status needs_user" in first_step
     assert first_step.index("Record it, then") < first_step.index("goals checkpoint record")
 

@@ -116,7 +116,10 @@ gets no skill line, even when it reuses an id such as `P1`.
 Phase one is the one conditional line. The model, not Goals, judges whether the
 goal is clear. For a goal that already says what to change and what the result
 should do, the line says to skip both skills and not to record a pain or a wanted
-property in P1, because either record makes Goals wait for your yes.
+property in P1, because either record makes Goals wait for your yes. With
+`GOALS_UNATTENDED` set the line says to ask for the yes instead, because the gate
+refuses P1 without one. A question asked before that yes gets its own checkpoint
+(`question-1`), so its answer cannot close the `alignment` one.
 
 The slash-command text names the same skills, plus the two that belong to no
 phase:

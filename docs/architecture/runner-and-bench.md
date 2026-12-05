@@ -56,8 +56,8 @@ What happens, in order:
 2. It copies only the starting project (never the hidden check), makes a git
    repository, and builds the environment: it removes `GOALS_ENFORCE`,
    `GOALS_MAX_TOKENS`, `GOALS_RUNNER_STEP`, `CLAUDE_CODE_SESSION_ID`,
-   `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` and
-   `CLAUDE_CODE_EFFORT_LEVEL` (`DROP_ENV`), so outer settings cannot change the
+   `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`
+   (`DROP_ENV`), so outer settings cannot change the
    run, and so the scripted "yes" is recorded by the reply hook like a real reply.
 3. The first step sends `/goals:create <goal sentence>`. Each later scripted
    reply goes through `next_move`, which can send it, hold it until a question is
