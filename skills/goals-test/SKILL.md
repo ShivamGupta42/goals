@@ -5,7 +5,7 @@ description: "Goals checks: write criteria a check could fail, make them `auto` 
 
 # Goals Test
 
-A check that cannot fail proves nothing. Show each one can.
+A check that cannot fail proves nothing.
 
 ## Outcome rules, never traded away
 
@@ -47,18 +47,18 @@ A check that cannot fail proves nothing. Show each one can.
 7. **When nothing can pass or fail** (writing, design, ranking), choose a bar
    you could lose to, like real examples on disk, and hold some back. A
    reviewer with fresh context compares old and new blind. Score the held-back
-   examples only after building, and report that score even if worse, as a
-   `manual` check.
+   examples a single time, after building, and report that score even if
+   worse, as a `manual` check.
 
 ## Recording proof
 
-Add checks to the evidence draft that `goals next` names:
+Add checks to the evidence draft `goals next` names:
 
 ```json
 {
   "verifications": [
     {"covers": "DP-1a2b3c4d", "kind": "auto", "command": "pytest tests/test_parse.py -q"},
-    {"covers": "P4.C1", "kind": "manual", "rationale": "Blind review: won 4 of 5 held-back examples."}
+    {"covers": "P4.C1", "kind": "manual", "rationale": "Taste, not pass/fail; blind review won 4 of 5 held-back."}
   ],
   "ambiguous": ["Does a blank line count as a record?"],
   "known_gaps": ["Same always-true assert in tests/test_export.py; out of scope."],
