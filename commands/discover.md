@@ -11,7 +11,8 @@ cheaper to fix a misunderstanding now than after it's built.
    unambiguous (a typo, a one-line tweak), say so and skip straight to building —
    Discovery is for open-ended or non-technical work where "what they asked for"
    and "what they want" might differ.
-2. Follow the **goals-discovery** SKILL.md flow: start from the user's **pain and
+2. Record each question as the checkpoint in step 3 before you ask it, the first
+   one included. Follow the **goals-discovery** SKILL.md flow: start from the user's **pain and
    friction** (not features), draw out the **properties and feel** of a good
    outcome, **name what you don't yet understand** instead of assuming it, reflect
    their goal back in plain English, then lay out the approach with **honest

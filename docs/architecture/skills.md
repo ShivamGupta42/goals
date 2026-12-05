@@ -102,23 +102,28 @@ For the four default phases, `goals next` names the skill to load.
 
 | Phase | Load now | Load later in the phase |
 |---|---|---|
-| P1 Confirm | `goals-discovery` | `goals-test`, when writing the criteria |
+| P1 Confirm | `goals-discovery`, only if the goal is open-ended or vague | `goals-test`, when writing the criteria |
 | P2 Inspect | `goals-plan` | none |
 | P3 Execute | `goals-build` | `goals-test`, when writing the checks |
 | P4 Review | `goals-review` | `goals-test`, when testing that the checks catch bugs |
 
 `skills_for_phase` names each skill the way the agent can load it. For Claude
 Code that is `goals:NAME` with the Skill tool. For Codex it is `$NAME`, with the
-`SKILL.md` path as a fallback. The text prompt carries a "Load the ... skill
+`SKILL.md` path as a fallback. The text prompt carries a "load the ... skill
 now" line, and `goals next --json` has a `skills` list. A hand-built loop phase
 gets no skill line, even when it reuses an id such as `P1`.
+
+Phase one is the one conditional line. The model, not Goals, judges whether the
+goal is clear. For a goal that already says what to change and what the result
+should do, the line says to skip both skills and not to record a pain or a wanted
+property in P1, because either record makes Goals wait for your yes.
 
 The slash-command text names the same skills, plus the two that belong to no
 phase:
 
 | Command | File | Skills it names |
 |---|---|---|
-| `/goals:create` | `commands/create.md` | `goals-discovery` first, then `goals-plan`, then the phase loop |
+| `/goals:create` | `commands/create.md` | `goals-discovery` first when the goal is open-ended or vague, then `goals-plan`, then the phase loop |
 | `/goals:discover` | `commands/discover.md` | `goals-discovery` |
 | `/goals:next` | `commands/next.md` | `goals-plan` in P2, `goals-build` in P3, `goals-test` for checks, `goals-review` in P4, `goals-ship` when you want it published |
 | `/goals:critique` | `commands/critique.md` | `goals-reflect` (the old name of this step) |

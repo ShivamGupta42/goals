@@ -13,8 +13,10 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    `git -C <path> <args>` in a call of its own, because Claude Code refuses a call
    with both a `cd` and git. Edit files by absolute path, and write the evidence
    file with the Write tool, not a shell heredoc. The user never has to `cd`.
-2. **Understand the goal first — phase one.** Load the `goals:goals-discovery`
-   skill with the Skill tool and follow it. Before
+2. **Understand the goal first — phase one.** If the goal is open-ended or
+   vague, load the `goals:goals-discovery` skill with the Skill tool and follow
+   it. Record each question as a checkpoint before you ask it, the first one
+   included. Before
    framing or building, start from the user's **pain points and friction** (not
    features; `goals assess pain`), draw out the **properties and feel** of a good
    outcome (`goals assess want`, each with how it's proven), and **name
@@ -26,7 +28,10 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    **Don't build until the user confirms "yes, this is what I want."** Keep
    private details out of the breakdown (committed with `.goals/`); pain points
    and desired properties stay local, and Goals writes `DISCOVERY.md` next to the
-   goal's dashboard. Skip only if the goal is trivial and unambiguous.
+   goal's dashboard. If the goal already says what to change and what the result
+   should do, skip this step and do not ask for a yes: do not run
+   `goals assess pain` or `goals assess want` in phase one, because either one
+   makes Goals wait for the user's yes.
 3. **Pause + Assess the goal** (PACERS). Load the `goals:goals-plan` skill with
    the Skill tool and follow it; the old name `goals-problem-solving` now means
    `goals-plan`.

@@ -13,7 +13,7 @@ from goals import cli
 from goals.cli import app
 from goals.mode_a import build_mode_a_plan
 from goals.models import GoalSnapshot, WorktreeLease
-from goals.phase_skills import PHASE_SKILLS, skills_for_phase
+from goals.phase_skills import IF_UNCLEAR, PHASE_SKILLS, skills_for_phase
 from goals.runtime import default_phases
 from goals.skill_discovery import RETIRED_SKILL_NAMES
 from goals.workflows import WorkflowNext
@@ -73,7 +73,7 @@ def test_next_json_lists_the_skills_for_the_phase_claude(
     assert data["current_phase"] == phase_id
     assert [s["name"] for s in data["skills"]] == EXPECTED[phase_id]
     first = data["skills"][0]
-    assert first["when"] == "now"
+    assert first["when"] == (IF_UNCLEAR if phase_id == "P1" else "now")
     assert first["invoke"] == f"goals:{first['name']}"
     assert "Skill tool" in first["how"] and first["invoke"] in first["how"]
     assert Path(first["path"]).name == "SKILL.md" and Path(first["path"]).is_file()
@@ -137,7 +137,10 @@ def test_the_table_only_names_current_bundled_skills() -> None:
         assert (SKILLS / name / "SKILL.md").is_file(), f"{name} has no skill folder"
         assert name not in RETIRED_SKILL_NAMES, f"{name} is a retired name"
     assert {phase: [n for n, _ in e] for phase, e in PHASE_SKILLS.items()} == EXPECTED
-    assert all(entries[0][1] == "now" for entries in PHASE_SKILLS.values())
+    # Only phase one loads its main skill on a condition: a clear goal needs no questions.
+    assert {phase: entries[0][1] for phase, entries in PHASE_SKILLS.items()} == {
+        "P1": IF_UNCLEAR, "P2": "now", "P3": "now", "P4": "now",
+    }
 
 
 def test_the_table_agrees_with_the_phase_each_skill_says_it_serves() -> None:
@@ -172,6 +175,37 @@ def test_claude_prompt_adds_the_second_skill_in_the_same_line(tmp_path: Path) ->
         "Load the `goals:goals-build` skill now (Skill tool) and follow it for this phase. "
         "Also load `goals:goals-test` when you write the checks."
     ) in prompt
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_phase_one_asks_questions_only_for_an_unclear_goal(
+    tmp_path: Path, agent: str, full: bool
+) -> None:
+    plan = build_mode_a_plan(_snapshot(tmp_path, "P1"), agent, full=full)
+    invoke = plan.skills[0].invoke
+
+    assert f"If the goal is open-ended or vague, load the `{invoke}` skill now" in plan.prompt
+    assert f"Load the `{invoke}` skill now" not in plan.prompt  # never unconditionally
+    assert "already says what to change and what the result should do" in plan.prompt
+    assert "do not run `goals assess pain` or `goals assess want`" in plan.prompt
+
+
+def test_the_create_command_uses_the_same_condition() -> None:
+    create = " ".join((REPO / "commands" / "create.md").read_text(encoding="utf-8").split())
+
+    assert "If the goal is open-ended or vague, load the `goals:goals-discovery`" in create
+    assert "already says what to change and what the result should do" in create
+    assert "do not run `goals assess pain` or `goals assess want` in phase one" in create
+
+
+def test_discovery_records_its_first_question_before_asking_it() -> None:
+    skill = (SKILLS / "goals-discovery" / "SKILL.md").read_text(encoding="utf-8")
+    first_step = skill.split("**1. Start from the pain", 1)[1].split("**2. ", 1)[0]
+
+    assert "goals checkpoint record P1 alignment" in first_step
+    assert "--status needs_user" in first_step
+    assert first_step.index("Record it, then") < first_step.index("goals checkpoint record")
 
 
 def test_codex_prompt_names_the_skill_and_its_file(tmp_path: Path) -> None:
