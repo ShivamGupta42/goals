@@ -19,7 +19,7 @@ Advance the active Goals goal.
    check, or — if it's a premise you're relying on — record it as a load-bearing
    assumption. Then for each acceptance criterion AND each load-bearing assumption,
    write a runnable check that fails if it's wrong (a check that can't fail proves
-   nothing). List them in the evidence `verifications` (each `covers` a criterion or
+   nothing; see `/goals-test`). List them in the evidence `verifications` (each `covers` a criterion or
    an assumption id). Run `goals phase evidence <PHASE> --file <evidence.json>`,
    then `goals phase verify <PHASE>` — the engine runs your checks and records the
    real results; you cannot pass one yourself. Fix until every automated check
@@ -28,7 +28,8 @@ Advance the active Goals goal.
    `goals phase accept <PHASE>`.
 5. Run `goals check`. If it says you're waiting on the user, ask one
    plain-language question using its wording and stop. Otherwise continue to the
-   next phase.
+   next phase. When every phase is accepted and the user wants the work
+   published, follow `/goals-ship`; it stops at the pull request.
 6. Before you stop or hand off, run `goals note --stopped "…" --next "…"` (add
    `--tried "…"` or `--question "…"`, up to 3 each) so a fresh session starts where
    you left off. If `goals next` lists commits "Since the last record", name them

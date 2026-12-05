@@ -14,7 +14,7 @@ BLOCK_RE = re.compile(
 )
 
 # Workflow skills that must carry the shared unattended block from skills/README.md.
-WORKFLOW_SKILLS = ("goals-build", "goals-reflect")
+WORKFLOW_SKILLS = ("goals-build", "goals-test", "goals-ship", "goals-reflect")
 
 
 def _normalise(text: str) -> str:
@@ -68,3 +68,27 @@ def test_goals_build_keeps_its_guard_lines() -> None:
     assert "Finished means the engine's checks are green." in text
     assert "goals phase verify P3" in text
     assert "Fix the copies inside this goal's scope" in text
+
+
+def test_goals_test_keeps_its_guard_lines() -> None:
+    text = _normalise((SKILLS / "goals-test" / "SKILL.md").read_text(encoding="utf-8"))
+
+    assert "never the real working folder" in text
+    assert "Make two different, valid mistakes" in text
+    assert "It must fail both times." in text
+    assert "A syntax error, import error or setup crash does not count as caught." in text
+    assert "Fix the matches within this goal's scope; list the rest in `known_gaps`." in text
+
+
+def test_goals_ship_keeps_its_guard_lines() -> None:
+    text = _normalise((SKILLS / "goals-ship" / "SKILL.md").read_text(encoding="utf-8"))
+
+    assert "never `git add -A`" in text
+    assert "stop and name the file" in text
+    assert "never force" in text
+    assert "halt and report" in text
+    assert "`goals finish`" in text
+    assert "Never `--fill`" in text
+    assert "waiting for the user to read it and merge it" in text
+    assert "gh pr merge" not in text
+    assert "--force" not in text
