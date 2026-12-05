@@ -593,22 +593,29 @@ def _printable(text: str) -> str:
     return " ".join(_no_controls(text).replace("`", "").split())
 
 
-#: Bidirectional embedding, override and isolate characters: they can make text read
-#: differently from what it holds, so they are dropped like control characters.
-_BIDI_CONTROLS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+#: Format characters (Cf) that are kept: the zero-width non-joiner and joiner, which
+#: emoji and Indic or Persian text need. Every other Cf is dropped.
+_KEPT_FORMAT = frozenset("\u200c\u200d")
+#: Categories dropped outright: controls, surrogates, private use, unassigned.
+_DROPPED_CATEGORIES = frozenset({"Cc", "Cs", "Co", "Cn"})
 
 
 def _no_controls(text: str) -> str:
-    """Drop control characters (category Cc: ESC, BEL…) and bidi overrides.
+    """Deny by default: drop characters a reader cannot see but an agent still reads.
 
-    Whitespace controls (\\n, \\r, \\t, \\x1e…) become a space. Format characters
-    such as the zero-width joiner stay: emoji and Indic or Persian text need them.
+    Drops controls (ESC, BEL…), surrogates, private-use and unassigned code points, and
+    every format character (TAG characters, U+200B, U+FEFF, U+2060, direction marks, bidi
+    overrides) except ZWNJ and ZWJ. Whitespace controls (\\n, \\r, \\t, \\x1e…)
+    become a space.
     """
     out: list[str] = []
     for ch in text:
-        if ch in _BIDI_CONTROLS:
+        category = unicodedata.category(ch)
+        if category == "Cf":
+            if ch in _KEPT_FORMAT:
+                out.append(ch)
             continue
-        if unicodedata.category(ch) == "Cc":
+        if category in _DROPPED_CATEGORIES:
             if ch.isspace():
                 out.append(" ")
             continue

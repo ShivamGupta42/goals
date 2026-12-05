@@ -894,3 +894,36 @@ def test_a_full_length_note_starting_with_a_hash_is_shown_whole(tmp_path: Path) 
     lines = left_off_lines(_goal_dir(repo), repo)
     assert f"- Stopped: \\{stopped}" in lines  # escaped so it can't fake a heading, not cut
     assert "- Next: " + "n" * 200 in lines
+
+
+_INVISIBLE = (
+    "".join(chr(cp) for cp in (0xE0001, 0xE0049, 0xE0067, 0xE006E, 0xE007F))  # TAG characters
+    + "​﻿⁠‎‏؜\U000f0000"  # zero-width, marks, private use
+)
+
+
+def test_invisible_characters_are_stripped_from_notes(tmp_path: Path) -> None:
+    repo = _goal(tmp_path)
+    _note(repo, stopped=f"done{_INVISIBLE} here", next_step=f"go{_INVISIBLE}on")
+    saved = EventStore(_goal_dir(repo)).read_events()[-1].payload["note"]
+    assert saved["stopped"] == "done here" and saved["next"] == "goon"
+    lines = left_off_lines(_goal_dir(repo), repo)
+    assert "- Stopped: done here" in lines and "- Next: goon" in lines
+    text = (_goal_dir(repo) / FILENAME).read_text()
+    assert not any(ch in text for ch in _INVISIBLE)
+
+
+def test_invisible_characters_are_stripped_from_commit_subjects(tmp_path: Path) -> None:
+    repo = _goal(tmp_path)
+    short = _commit(repo, f"fix{_INVISIBLE} bug", "todo.py")
+    assert _fenced(left_off_lines(_goal_dir(repo), repo)) == [f"{short} fix bug (1 file)"]
+
+
+def test_joiners_still_survive_the_deny_by_default_filter(tmp_path: Path) -> None:
+    repo = _goal(tmp_path)
+    text = "क्‍ष family 👨‍👩‍👧 می‌خواهم"
+    assert "‍" in text and "‌" in text
+    short = _commit(repo, text, "todo.py")
+    _note(repo, stopped=text, next_step="go")
+    assert f"- Stopped: {text}" in left_off_lines(_goal_dir(repo), repo)
+    assert _fenced(left_off_lines(_goal_dir(repo), repo)) == [f"{short} {text} (1 file)"]

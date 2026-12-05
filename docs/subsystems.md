@@ -86,8 +86,10 @@ written by a model.
 - **`goals note --stopped "…" --next "…" [--tried "…"] [--question "…"]`** records
   where the session stopped and the next step (up to 3 `--tried` and 3
   `--question`). Each field is at most 200 characters; longer input is refused,
-  never cut. Control characters (ESC and the like) and bidi override characters
-  are removed; zero-width joiners and other format characters stay. It writes one
+  never cut. Characters a reader cannot see are removed (controls, private-use and
+  unassigned code points, and format characters such as TAG characters, U+200B,
+  U+FEFF and bidi overrides); only the zero-width joiner and non-joiner stay, for
+  emoji and Indic or Persian text. The same filter applies to commit subjects. It writes one
   event, `session_note_recorded` (the newest event type, added at the end). No
   field is added to `goal.json` or `.goals/goal-state.json`: the latest note is
   read back from the event log, and only the latest is shown, cleaned and clipped
