@@ -1,0 +1,146 @@
+# Proof: evidence, verify, review, accept
+
+[Back to the overview](../architecture.md)
+
+The core promise of Goals is that "done" is earned, not claimed. The agent can
+say what should be checked, but only the engine can say a check passed, and it
+says so by running the command and reading its real exit code.
+
+## How to read this
+
+- The sequence diagram shows the four commands an agent runs at the end of a
+  phase, in order, and what each one writes to the event log.
+- The flowchart shows when one recorded check counts as proof for an
+  acceptance criterion.
+- A **verification** (or "check") is one entry in the evidence file: what it
+  covers, its kind, and for an automated one the command to run.
+
+## The four steps
+
+```mermaid
+sequenceDiagram
+    participant Agent
+    participant CLI as goals CLI
+    participant RT as runtime
+    participant Gate as gates.review_phase
+    participant WT as goal worktree
+    participant Log as events.jsonl
+    Agent->>WT: write evidence-p3.json with verifications
+    Agent->>CLI: goals phase evidence P3 --file evidence-p3.json
+    CLI->>CLI: parse as Evidence, unknown keys rejected
+    CLI->>Log: phase_evidence
+    Note over Log: replay wipes any ran or passed the agent wrote, and clears reviews
+    Agent->>CLI: goals phase verify P3
+    CLI->>RT: verify_phase
+    RT->>WT: run each auto command in a shell, 120 s limit each
+    WT-->>RT: exit code and output
+    RT->>WT: hash each changed file
+    RT->>Log: phase_verified with ran, passed, exit_code, output hash
+    Agent->>CLI: goals phase review P3
+    CLI->>RT: run_gate
+    RT->>Gate: review_phase with attempt number and cap
+    Gate-->>RT: PASS, FAIL, BLOCKED or NEEDS_HUMAN, with findings
+    RT->>Log: phase_reviewed
+    Agent->>CLI: goals phase accept P3
+    CLI->>RT: transition_phase accept
+    RT->>Log: phase_accepted, only if every accept rule holds
+```
+
+Step by step:
+
+1. **Evidence** (`goals phase evidence`). The agent lists changed files, notes,
+   known gaps, and `verifications`. Each verification has `covers` (a criterion
+   id such as `P3.C1`, an assumption id such as `A-1234`, or a desired property
+   id), a `kind` (`auto`, `manual`, `production` or `waived`), and either a
+   `command` (for `auto`) or a `rationale` (for the other three). The model
+   rejects unknown keys. If the agent filled in `ran` or `passed`, the CLI
+   prints a note and replay throws those values away
+   (`derive_snapshot` in `src/goals/storage.py`).
+2. **Verify** (`goals phase verify`). `verify_phase` in `src/goals/runtime.py`
+   runs every `auto` check that has a command, in the goal's worktree, with a
+   120-second limit each. It records `ran`, `passed` (exit code 0), the exit
+   code, the final 600 characters printed, and a SHA-256 hash of the full
+   output. A command that could not start counts as not run. It also hashes each
+   file listed in `changed_files`. The command exits 1 when any check failed.
+3. **Review** (`goals phase review`). `run_gate` counts earlier failed reviews,
+   then `review_phase` in `src/goals/gates.py` returns a verdict with typed
+   findings. The CLI prints each finding with a plain category from
+   `src/goals/rubric.py` (gap, bug, verification miss).
+4. **Accept** (`goals phase accept`). `transition_phase` re-checks the rules
+   listed in [goal lifecycle](goal-lifecycle.md#the-gates-that-move-a-phase)
+   and only then writes `phase_accepted`.
+
+Recording new evidence or running the checks again both empty the phase's list
+of reviews, so a pass can never ride on older proof.
+
+## What the review looks for
+
+`_evidence_findings` in `src/goals/gates.py` returns one finding per problem.
+The phase passes only when the list is empty.
+
+| Finding (`GateFactType`) | When |
+|---|---|
+| `no_evidence` | nothing recorded for the phase |
+| `acceptance_not_met` | the evidence lists criteria as not met |
+| `ambiguous` | the evidence lists criteria as ambiguous |
+| `verification_unrunnable` | a check of kind `auto` lacks a command, or another kind lacks a rationale |
+| `check_failed` | a check of kind `auto` was run and exited non-zero |
+| `no_passing_check` | no check counts as proof at all (and none failed) |
+| `criterion_unverified` | an acceptance criterion has no check that counts as proof |
+| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed |
+
+## When does a check count as proof?
+
+```mermaid
+flowchart TB
+    v["One verification<br/>covers P3.C1"]
+    kind{"kind?"}
+    ran{"ran and passed<br/>in phase_verified?"}
+    unatt{"GOALS_UNATTENDED set?"}
+    why{"has a rationale?"}
+    yes["Counts for the criterion"]
+    no["Does not count"]
+    v --> kind
+    kind -->|"auto"| ran
+    ran -->|"yes"| yes
+    ran -->|"no"| no
+    kind -->|"manual, production, waived"| unatt
+    unatt -->|"yes"| no
+    unatt -->|"no"| why
+    why -->|"yes"| yes
+    why -->|"no"| no
+```
+
+For a load-bearing assumption or a `--proof auto` desired property only the
+`auto` branch ever counts. `covers` must equal the criterion id, or the exact
+criterion text (an older form still accepted by `criterion_cover_aliases` in
+`src/goals/criteria.py`).
+
+What the engine does not judge: whether a check is a good test. A command that
+always exits 0 passes. The `goals-test` skill exists to make agents write checks
+that fail when the work is wrong (see [skills](skills.md)).
+
+## Where the proof shows up
+
+- `goals check`, `goals brief`, `goals finish` and the dashboard each show one
+  line such as `Checks: 18 run by the engine, 1 by hand (P4.C3), 0 waived`
+  (`render_proof_line` in `src/goals/proof_summary.py`). It is for display
+  only; no gate reads it.
+- `goals lineage --phase P3` walks the cause links from accept back to review,
+  verify and evidence (`build_phase_lineage` in `src/goals/audit.py`).
+- `goals validate --strict` also checks that the hashes of changed files still
+  match (`build_audit_report` in `src/goals/audit.py`).
+
+## Box to file and function
+
+| Box | File | Function |
+|---|---|---|
+| Evidence command | `src/goals/cli.py` | `phase_evidence`, `_load_json_model` |
+| Record evidence | `src/goals/phase_workflows.py` | `record_phase_evidence` |
+| Evidence shape | `src/goals/models.py` | `Evidence`, `Verification`, `EvidenceArtifact` |
+| Run the checks | `src/goals/runtime.py` | `verify_phase`, `_hash_evidence_artifacts` |
+| Review | `src/goals/runtime.py`, `src/goals/gates.py` | `run_gate`, `review_phase`, `_evidence_findings`, `_criterion_coverage_findings` |
+| Plain categories | `src/goals/rubric.py` | `category_for` |
+| Accept | `src/goals/runtime.py` | `transition_phase` |
+| Proof line | `src/goals/proof_summary.py` | `render_proof_line` |
+| Evidence template in the prompt | `src/goals/mode_a.py` | `build_mode_a_plan` |
