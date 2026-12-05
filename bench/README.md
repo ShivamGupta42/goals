@@ -144,8 +144,7 @@ not the same code.
 ## What the isolation does not cover
 
 - **The permission list is not a sandbox.** `python`, `uv` and `git` can run any
-  code as you (`sort --compress-program` names a program too, and `sort -o` writes a
-  file), with your full environment, so a session could still read or write
+  code as you, with your full environment, so a session could still read or write
   outside its folder (`~/.goals`, this repo, anything your login can reach). The
   temp folder, its own `GOALS_HOME` and the folder refusal stop accidents, not a
   session that goes looking. Not yet done: Claude Code's own sandbox

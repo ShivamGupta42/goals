@@ -181,9 +181,9 @@ def test_command_never_turns_permission_checks_off(name: str) -> None:
 
 
 # What a command may run when it is on the list. These start another program, so one
-# entry for any of them would make the list mean nothing; `sed` and `find` can too
-# (`sed w` and `e`, `find -exec`), and `uv` and `python` are the old, known holes.
-RUNS_ANOTHER_PROGRAM = ("zsh", "bash", "sh", "dash", "fish", "env", "xargs", "sed", "find",
+# entry for any of them would make the list mean nothing; `sed`, `find` and `sort` can
+# too (`sed e`, `find -exec`, `sort --compress-program`).
+RUNS_ANOTHER_PROGRAM = ("zsh", "bash", "sh", "dash", "fish", "env", "xargs", "sed", "find", "sort",
                         "eval", "exec", "source", "nohup", "timeout", "sudo", "ssh", "curl", "wget")
 
 
@@ -195,7 +195,7 @@ def test_the_command_has_the_commands_added_after_the_2026_12_05_pass(name: str)
         plugin_dir=ROOT, run_dir=Path("/tmp/run"), budget_usd=1.0,
         extra_tools=instance["extra_allowed_tools"])
     allowed = cmd[cmd.index("--allowedTools") + 1:cmd.index("--output-format")]
-    for tool in ("head", "tail", "grep", "wc", "sort", "mkdir", "set"):
+    for tool in ("head", "tail", "grep", "wc", "mkdir", "set"):
         assert f"Bash({tool}:*)" in allowed
     commands = {entry[len("Bash("):-len(":*)")] for entry in allowed if entry.startswith("Bash(")}
     assert not commands & set(RUNS_ANOTHER_PROGRAM)
@@ -212,7 +212,7 @@ _HEAD = ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", 
 _TOOLS = ["--allowedTools", "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)",
           "Bash(python3:*)", "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
           "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)",
-          "Bash(sort:*)", "Bash(mkdir:*)", "Bash(set:*)",
+          "Bash(mkdir:*)", "Bash(set:*)",
           "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
 _TAIL = ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
 _RESUME = ["--resume", "SESSION-1"]

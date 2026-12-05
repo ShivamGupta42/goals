@@ -50,18 +50,17 @@ NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-sessio
 # Claude Code 2.1.336 asks before an echo that expands a variable unless echo is
 # allowed. Unlisted, the whole command was refused and the run gave up before
 # starting a goal (2 of the first 6 runs of the 2026-12-05 full pass).
-# The seven after `echo` (head to set) were added after the 2026-12-05 pass. Its
+# The six after `echo` (head to set) were added after the 2026-12-05 pass. Its
 # saved records show Haiku chaining them with `goals` and `cd`, and a refused
 # command makes Claude Code tell the session not to retry, so session one gave up
 # before a goal got anywhere. None of them runs another program, which is why `zsh`,
-# `bash`, `sh`, `env` and `xargs` stay out, and `sed` (`w`, `e`) and `find` (`-exec`)
-# too. This is still not a sandbox (see the README): `sort -o` writes a file and
-# `sort --compress-program` names a program.
+# `bash`, `sh`, `env` and `xargs` stay out, and `sed` (`w`, `e`), `find` (`-exec`) and
+# `sort` (`--compress-program` names a program) too. This is still not a sandbox
+# (see the README).
 #   head, tail, wc   read-only. `| head` and `| tail` already ran in the 2026-12-05
 #                    records, so these are listed to keep a chain from being
 #                    refused at them, not because they were seen refused alone.
 #   grep             read-only; `ls -R | grep -v ...` was in a refused chain.
-#   sort             read-only except `-o`. Asked for by name; no saved call uses it.
 #   mkdir            Haiku makes `.agent-workflow/goals/<goal>/` before it writes the
 #                    evidence file there; 6 refused commands held a `mkdir -p`.
 #   set              `set -e` and `set -x` opened refused multi-line `goals assess ...` scripts.
@@ -69,8 +68,7 @@ NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-sessio
 BASE_TOOLS = [
     "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)", "Bash(python3:*)",
     "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(echo:*)",
-    "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)", "Bash(sort:*)",
-    "Bash(mkdir:*)", "Bash(set:*)",
+    "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)", "Bash(mkdir:*)", "Bash(set:*)",
     "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ]
 HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its names
