@@ -1,3 +1,5 @@
+import pytest
+
 from goals.loop_builder import LoopDesign, LoopPhase
 from goals.loop_check import apply_fixes, check_loop
 from goals.skill_discovery import DiscoveredSkill
@@ -290,3 +292,48 @@ def test_fix_is_a_no_op_on_a_healthy_loop() -> None:
     fixed, changes = apply_fixes(healthy, skills=_skills())
     assert changes == []
     assert fixed == healthy
+
+
+def _new_skill(name: str) -> DiscoveredSkill:
+    return DiscoveredSkill(
+        name=name,
+        description="Renamed skill.",
+        sources=["claude", "codex"],
+        agents=["claude", "codex"],
+        path=f"/c/{name}/SKILL.md",
+    )
+
+
+def _design_with_skill(name: str) -> LoopDesign:
+    return LoopDesign(
+        phases=[
+            LoopPhase(
+                phase_id="P1",
+                title="P",
+                acceptance_criteria=["A test passes."],
+                termination_conditions=["Done."],
+                skills=[name],
+            )
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("goals-problem-solving", "goals-plan"), ("goals-critique", "goals-reflect")],
+)
+def test_retired_skill_name_counts_as_present_when_replacement_exists(old: str, new: str) -> None:
+    codes = _codes(_design_with_skill(old), skills=[_new_skill(new)])
+    assert "unknown-skill" not in codes
+    assert "skill-not-installed" not in codes
+
+
+def test_retired_skill_name_still_unknown_when_replacement_is_missing() -> None:
+    codes = _codes(_design_with_skill("goals-critique"), skills=_skills())
+    assert "unknown-skill" in codes
+
+
+def test_unrelated_unknown_skill_still_warns_next_to_renamed_skills() -> None:
+    skills = [_new_skill("goals-plan"), _new_skill("goals-reflect")]
+    design = _design_with_skill("ghost-skill")
+    assert "unknown-skill" in _codes(design, skills=skills)

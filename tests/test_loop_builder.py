@@ -127,6 +127,37 @@ def test_attach_unknown_skill_warns_but_attaches(tmp_path: Path) -> None:
     assert session.design.phases[0].skills == ["not-a-real-skill"]
 
 
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("goals-problem-solving", "goals-plan"), ("goals-critique", "goals-reflect")],
+)
+def test_attach_retired_skill_name_resolves_to_replacement(
+    tmp_path: Path, old: str, new: str
+) -> None:
+    skills = [
+        DiscoveredSkill(
+            name=new,
+            description="Renamed skill.",
+            sources=["claude", "codex"],
+            agents=["claude", "codex"],
+            path=f"/c/{new}/SKILL.md",
+        )
+    ]
+    session = BuilderSession(design=LoopDesign(), out_dir=tmp_path, skills=skills)
+    out = _drive(session, "add Plan", f"attach {old}")
+    assert "Warning" not in out[-1]
+    assert f"{old} is now {new}" in out[-1]
+    assert session.design.phases[0].skills == [old]
+    html = render_loop_html(session.design, skills=skills)
+    assert "not found in your agent dirs" not in html
+
+
+def test_attach_retired_skill_name_warns_when_replacement_missing(tmp_path: Path) -> None:
+    session = _session(tmp_path)
+    out = _drive(session, "add Plan", "attach goals-critique")
+    assert "Warning" in out[-1]
+
+
 def test_reorder_moves_phases(tmp_path: Path) -> None:
     session = _session(tmp_path)
     _drive(session, "add First", "add Second", "add Third")

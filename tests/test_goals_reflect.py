@@ -32,12 +32,14 @@ def test_completion_nudge_points_at_goals_reflect() -> None:
 
 def test_nothing_still_names_the_old_skill() -> None:
     stale = []
+    # The one place old names live on, so saved loop designs keep working.
+    alias_map = REPO / "src" / "goals" / "skill_discovery.py"
     for path in [
         *REPO.glob("skills/**/*.md"),
         *REPO.glob("commands/*.md"),
         *REPO.glob("src/**/*.py"),
     ]:
-        if "goals-critique" in path.read_text(encoding="utf-8"):
+        if path != alias_map and "goals-critique" in path.read_text(encoding="utf-8"):
             stale.append(str(path.relative_to(REPO)))
 
     assert stale == []

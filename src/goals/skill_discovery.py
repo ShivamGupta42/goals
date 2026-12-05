@@ -57,6 +57,19 @@ class DiscoveredSkill(BaseModel):
     path: str
 
 
+# Built-in skills that were renamed. Saved loop designs may still list the old
+# name, so it counts as present whenever its replacement is.
+RETIRED_SKILL_NAMES = {
+    "goals-problem-solving": "goals-plan",
+    "goals-critique": "goals-reflect",
+}
+
+
+def find_skill_by_name(by_name: dict[str, DiscoveredSkill], name: str) -> DiscoveredSkill | None:
+    """Look up ``name`` in ``by_name``, falling back to its replacement if retired."""
+    return by_name.get(name) or by_name.get(RETIRED_SKILL_NAMES.get(name, ""))
+
+
 class SkillInstallResult(BaseModel):
     """Outcome of installing one bundled skill into one target dir.
 
