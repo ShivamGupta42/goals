@@ -19,7 +19,7 @@ Advance the active Goals goal.
    check, or — if it's a premise you're relying on — record it as a load-bearing
    assumption. Then for each acceptance criterion AND each load-bearing assumption,
    write a runnable check that fails if it's wrong (a check that can't fail proves
-   nothing). List them in the evidence `verifications` (each `covers` a criterion or
+   nothing; see `/goals-test`). List them in the evidence `verifications` (each `covers` a criterion or
    an assumption id). Run `goals phase evidence <PHASE> --file <evidence.json>`,
    then `goals phase verify <PHASE>` — the engine runs your checks and records the
    real results; you cannot pass one yourself. Fix until every automated check
