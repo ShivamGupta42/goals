@@ -200,9 +200,12 @@ def record_checkpoint(
         and not required
         and not closing
     ):
+        otherwise = (
+            "" if replies_reach_goals(snapshot) else " (or --unverified, shown as not verified)"
+        )
         raise GoalsError(
             f"{phase_id} checkpoint {checkpoint_id} is the user's to answer; it can't be made "
-            "optional. Waive it on their reply instead (or --unverified, shown as not verified)."
+            f"optional. Waive it on their reply instead{otherwise}."
         )
     _refuse_early_property_check(snapshot, phase_id, checkpoint_id, asking=needs_user is True or status == CheckpointStatus.NEEDS_USER, closing=closing)
     explicitly_asked = status == CheckpointStatus.NEEDS_USER and asked_status_given
@@ -288,6 +291,21 @@ def current_host_session() -> str:
         if value:
             return value
     return ""
+
+
+def replies_reach_goals(snapshot: GoalSnapshot) -> bool:
+    """Whether the hook has already recorded a reply from this very session.
+
+    ``--unverified`` is for a host that cannot record the answer. This session
+    demonstrably can, so the flag would only let the agent answer for the user. Kept
+    where that is not shown: a shell with no session id (a person's terminal, some
+    hosts), and a session with no recorded reply of its own (perhaps no hook there).
+    """
+    here = current_host_session()
+    return bool(here) and any(
+        message.session_id == here and not is_automatic_notice(message.text)
+        for message in snapshot.user_messages
+    )
 
 
 def waive_checkpoint(
@@ -390,14 +408,20 @@ def _closing_provenance(
         return user_message_id, False
     if replies:
         return replies[-1].message_id, False
-    if unverified and existing is not None and checkpoint_is_asked(existing):
+    recorded_here = replies_reach_goals(snapshot)
+    if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
         return "", True  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
+        otherwise = (
+            "."
+            if recorded_here
+            else " (on a host without the Goals hook, --unverified then closes it, shown "
+            "as not verified)."
+        )
         raise GoalsError(
             f"{phase_id} checkpoint {checkpoint_id} is the user's to answer and hasn't been "
             "put to them yet. Record it with --status needs_user and ask them; close it after "
-            "they reply (on a host without the Goals hook, --unverified then closes it, shown "
-            "as not verified)."
+            f"they reply{otherwise}"
         )
     here = current_host_session()
     if existing.asked_session and here and existing.asked_session != here:
@@ -406,11 +430,16 @@ def _closing_provenance(
             "replies typed there count. Re-ask it here with `--status needs_user`, ask the "
             "user, and close it after they answer."
         )
+    otherwise = (
+        "Goals has recorded their replies from this session, so --unverified is not accepted: "
+        "ask, then end your turn."
+        if recorded_here
+        else "On a host without the Goals hook, pass --unverified (it will show as not verified)."
+    )
     raise GoalsError(
         f"{phase_id} checkpoint {checkpoint_id} waits on the user, and no reply from them has "
         "been recorded since it was asked. Ask them and wait for their answer — Goals records "
-        "it when they reply. On a host without the Goals hook, pass --unverified (it will show "
-        "as not verified)."
+        f"it when they reply. {otherwise}"
     )
 
 

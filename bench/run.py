@@ -187,7 +187,12 @@ def session_request(
     resume: str | None = None,
     system_note: str | None = None,
 ):
-    """One bench session: the narrow tool list, with the run folder as the extra folder."""
+    """One bench session: the narrow tool list, with the run folder as the extra folder.
+
+    Helpers are held to the model under test, also when the session names another on the
+    call, so a run measures one model.
+    """
+    env = {**env, "CLAUDE_CODE_SUBAGENT_MODEL": model, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}
     return claude.SessionRequest(
         prompt=prompt, cwd=cwd, model=model, plugin_dir=plugin_dir, add_dir=run_dir,
         allowed_tools=[*BASE_TOOLS, *extra_tools], budget_usd=budget_usd,

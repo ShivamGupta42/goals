@@ -313,6 +313,16 @@ def test_refuses_to_run_inside_the_repo_p_code_or_documents(tmp_path: Path) -> N
     assert bench.assert_isolated(tmp_path / "run") == (tmp_path / "run").resolve()
 
 
+def test_a_session_holds_its_helpers_to_the_model_under_test(tmp_path) -> None:
+    """A weak model once named a stronger one on the helper call; the run then measured both."""
+    request = bench.session_request(
+        "claude", "x", model="haiku", plugin_dir=ROOT, run_dir=tmp_path, budget_usd=1,
+        cwd=tmp_path, env={"PATH": "p"}, log_path=tmp_path / "s.jsonl", timeout=2)
+
+    assert request.env == {"PATH": "p", "CLAUDE_CODE_SUBAGENT_MODEL": "haiku",
+                           "CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}
+
+
 def test_run_env_is_private_and_leaves_the_opt_in_limits_off(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("GOALS_ENFORCE", "1")
     monkeypatch.setenv("GOALS_MAX_TOKENS", "5")

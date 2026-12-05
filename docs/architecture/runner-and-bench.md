@@ -62,7 +62,8 @@ What happens, in order:
 3. The first step sends `/goals:create <goal sentence>`. Each later scripted
    reply goes through `next_move`, which can send it, hold it until a question is
    open, nudge a session that stopped too early, or end the run.
-4. Each step is one call to `run_session`. It runs `claude -p` with a narrow
+4. Each step is one call to `run_session`, with helper agents held to the model
+   under test (`session_request`). It runs `claude -p` with a narrow
    list of allowed tools, `--plugin-dir` set to the Goals checkout under test,
    a dollar budget and a clock. A reply resumes the same session; a step marked
    `fresh_session` starts a new one. When the clock runs out, the whole process

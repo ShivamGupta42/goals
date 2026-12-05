@@ -18,7 +18,8 @@ it should feel. Start there, not with features.
    it (step 1): one that is only in chat does not tell Goals it is waiting.
    Offer your suggested answer and the choices with their costs. What you suggest stays a suggestion until the user
    says yes to it, and no reply means "not yet". If one reply answers several
-   steps, record all of it and move on; do not re-ask.
+   steps, record all of it and move on; do not re-ask them. The final yes (step
+   6) is still its own question: no earlier reply is it.
 3. **Check the project for facts yourself**; ask the user only what only they
    know: wants, priorities, trade-offs. A search in the wrong or partial place
    proves nothing: log the gap as an open question, do not conclude it is missing.
@@ -104,8 +105,9 @@ goals checkpoint record P1 alignment --kind understanding --status needs_user \
 
 Only a reply to this final question closes it, never an earlier answer. The Goals
 hook records their reply and `--status passed` cites it. Without the hook,
-`--unverified` closes it and every view says so. Do not run `goals phase review
-P1` while it waits.
+`--unverified` closes it and every view says so; once Goals has recorded a reply
+from your session, you are refused it. Ask, end your turn, and do not run
+`goals phase review P1` while it waits.
 
 When they confirm, flip it and log the approach as their decision:
 
