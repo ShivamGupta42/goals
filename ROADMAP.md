@@ -297,13 +297,14 @@ as a fallback.
 
 ## Portable goal-state spec v2
 
-**Status:** Forward-looking. v1 exists today. `goals export` writes
+**Status:** Partly shipped. `goals export` writes
 `.goals/GOAL.md` plus `.goals/goal-state.json` — a sanitized, committable,
 vendor-neutral portable goal spec (the "AGENTS.md for task state"), versioned by
-`PORTABLE_SPEC_VERSION` (currently 1). `goals view` runs it automatically.
+`PORTABLE_SPEC_VERSION` (currently 2). `goals view` runs it automatically.
 
-The v1 spec is an export-only snapshot. v2 should make it a richer, round-trip
-format so a portable goal can move between tools and repos without losing intent.
+The spec is still an export-only snapshot. The remaining work is to make it a
+richer, round-trip format so a portable goal can move between tools and repos
+without losing intent.
 
 ### Direction
 
