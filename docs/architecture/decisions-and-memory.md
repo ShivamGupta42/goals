@@ -91,8 +91,8 @@ The policies in this repo's `registries/permissions.yml`:
 | `external-service` | github, remote, connector, pull request, ci | `ask_user` |
 | `destructive-or-costly` | delete, production, paid, force, irreversible | `deny` |
 
-The file is read from the goal's folder first. When the goal's folder has none,
-the code falls back to `registries/permissions.yml` two folders above the
+The file is read from `registries/` in the folder the command runs in. When
+that folder has none, the code falls back to `registries/permissions.yml` two folders above the
 module (`_registry_path`), which is this repo's copy when Goals runs from a
 source checkout. With no file at all, every request gets the no-match answer.
 

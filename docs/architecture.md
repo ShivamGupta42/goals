@@ -39,6 +39,19 @@ Every change to a goal is one new line in its event log, and every other file
 (the snapshot, the handoff note, the dashboard, the portable `.goals/` copy) is
 rebuilt from that log.
 
+Box to file, with the page that explains each:
+
+| Box | File and function | Detail page |
+|---|---|---|
+| Plugin | `.claude-plugin/plugin.json`, `commands/*.md`, `skills/*/SKILL.md`, `hooks/hooks.json` | [system context](architecture/system-context.md), [skills](architecture/skills.md), [hooks](architecture/hooks.md) |
+| goals CLI | `src/goals/cli.py`, `app` | [module map](architecture/module-map.md) |
+| Workflows | `src/goals/workflows.py` (`next_workflow`), `src/goals/phase_workflows.py` | [walkthrough](architecture/walkthrough-next.md) |
+| Core | `src/goals/runtime.py` (`append_event`, `run_gate`), `src/goals/gates.py` (`review_phase`), `src/goals/storage.py` (`EventStore`) | [goal lifecycle](architecture/goal-lifecycle.md), [proof](architecture/proof.md) |
+| events.jsonl | `.agent-workflow/goals/<id>/events.jsonl`, written by `EventStore.append` | [storage and events](architecture/storage-and-events.md) |
+| Derived files | `src/goals/projections.py`, `src/goals/handoff.py`, `src/goals/portability.py` | [storage and events](architecture/storage-and-events.md) |
+| Private memory | `src/goals/user_memory.py` | [decisions and memory](architecture/decisions-and-memory.md) |
+| registries | `registries/*.yml`, read by `src/goals/permission_policy.py` and `src/goals/validation_profiles.py` | [decisions and memory](architecture/decisions-and-memory.md) |
+
 Four ideas carry the design:
 
 1. **The log is the record.** `events.jsonl` is only ever appended to; the
@@ -47,9 +60,11 @@ Four ideas carry the design:
 2. **Proof is run, not reported.** The agent declares checks;
    `goals phase verify` runs them and stores the real exit codes; the review
    passes only on checks that ran and passed.
-3. **Your yes is recorded, not claimed.** A hook saves what you type, and the
-   first phase can close only on a reply it recorded (or a check labelled "not
-   verified").
+3. **Your yes is recorded, not claimed.** A hook saves what you type. Once the
+   agent has recorded what you want, the first phase cannot be accepted until
+   your checkpoint is closed on a reply that hook saved (or closed with a "not
+   verified" label). With `GOALS_UNATTENDED` set, the saved reply is required
+   in every case.
 4. **Limits are plain code.** An opt-in Stop hook keeps the agent working, and
    hands control back after too many failed reviews or a token budget. No model
    judges anything.

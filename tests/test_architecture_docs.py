@@ -164,6 +164,11 @@ def _goals_imports(path: Path, module: str) -> dict[str, bool]:
     module_level = {id(node) for node in tree.body}
     found: dict[str, bool] = {}
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            raise AssertionError(
+                f"{path.relative_to(REPO)}:{node.lineno} uses a relative import, which this "
+                "test does not map to a module. Write it as `from goals.<module> import ...`."
+            )
         if isinstance(node, ast.ImportFrom) and node.module:
             names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
         elif isinstance(node, ast.Import):

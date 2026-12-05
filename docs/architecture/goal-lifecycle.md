@@ -151,7 +151,7 @@ zero value falls back to 3, so a typo never turns the cap off).
 The `/goals:next` command text adds a working rule on top: when a review prints
 `BLOCKED`, stop, record a checkpoint for the user, and do not retry.
 
-## The first phase needs your yes
+## When the first phase needs your yes
 
 The first phase is where you confirm that the goal is the right one.
 
@@ -165,6 +165,11 @@ The first phase is where you confirm that the goal is the right one.
   after the question went out (`_closing_provenance` in `src/goals/checkpoint_workflows.py`). On a
   host with no reply hook, `--unverified` closes it, and it is labelled "not
   verified" everywhere it is shown.
+- What this does not cover: if the agent records no pain point or desired
+  property and no checkpoint, the first phase has no checkpoint at all, and in
+  a normal run it can be accepted on its review alone. Only `GOALS_UNATTENDED`
+  demands your recorded yes in every case. Recording the question is the
+  agent's job; `/goals:create` and `/goals:discover` ask it to.
 
 ## `GOALS_UNATTENDED`: a run with nobody watching
 

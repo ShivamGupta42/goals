@@ -49,7 +49,7 @@ sequenceDiagram
         else several in progress
             AH->>AH: list up to 5 and ask which one
         else none
-            AH-->>CLI: empty, nothing is added
+            AH-->>CLI: this folder's finished goal block, or nothing if there is no goal
         end
     end
     AH-->>CLI: JSON with hookSpecificOutput.additionalContext

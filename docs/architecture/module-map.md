@@ -50,8 +50,9 @@ flowchart TB
 ### What the arrows tell you
 
 - **Most arrows point down to Core.** `models.py` sits at the very bottom: it
-  imports no other Goals module. Every write goes through `storage.py` (the
-  event log) via `runtime.py`.
+  imports no other Goals module. Almost every write goes through
+  `runtime.append_event` into `storage.py` (the event log); the reply hook is
+  the exception and calls `EventStore.append` directly.
 - **Core reaches up only lazily.** `runtime.append_event` (in
   `src/goals/runtime.py`) refreshes the `.goals/` export, `DISCOVERY.md` and
   `HANDOFF.md` after each event. It imports `projections.py`,
