@@ -120,6 +120,8 @@ def render_mode_a_prompt(snapshot: GoalSnapshot, plan: ModeAPlan, *, full: bool 
     sources = render_source_summary(snapshot)
     claims = render_claim_summary(snapshot)
     reviewer_line = _reviewer_line(snapshot, plan.current_phase)
+    # Only claim learnings when this goal holds some: nothing records new ones.
+    learnings_owned = "learnings, " if snapshot.learnings else ""
     return f"""/goal Finish this Goals-managed task: {snapshot.objective}
 
 Mode A adapter: {plan.adapter}
@@ -204,7 +206,7 @@ Portable handoff (works across agents):
 - Run `goals context sync` to keep this goal's managed block current in `AGENTS.md` and `CLAUDE.md` without touching human-authored content.
 - Run `goals emit --agent {plan.adapter}` to get a transcript-verifiable native stop-condition derived from this phase's acceptance criteria.
 
-Goals is the durable state and review layer. The native agent goal loop owns persistence of attention; Goals owns phases, evidence, gates, decisions, learnings, memory, the dashboard, and the portable goal spec other agents can read.
+Goals is the durable state and review layer. The native agent goal loop owns persistence of attention; Goals owns phases, evidence, gates, decisions, {learnings_owned}memory, the dashboard, and the portable goal spec other agents can read.
 """
 
 

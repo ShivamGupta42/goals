@@ -222,6 +222,13 @@ def render_goal_markdown(snapshot: GoalSnapshot) -> str:
             toward = f" — toward {assumption.toward}" if assumption.toward else ""
             lines.append(f"- [{assumption.status}]{flag} {assumption.statement}{toward}")
 
+    known_gaps = _known_gaps(snapshot)
+    if known_gaps:
+        lines += ["", "## Known gaps", *_bullets(known_gaps)]
+    open_questions = _open_questions(snapshot)
+    if open_questions:
+        lines += ["", "## Open questions", *_bullets(open_questions)]
+
     for title, items in (
         ("Blockers", snapshot.blockers),
         ("Risks", snapshot.risks),
@@ -237,6 +244,39 @@ def render_goal_markdown(snapshot: GoalSnapshot) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _known_gaps(snapshot: GoalSnapshot) -> list[str]:
+    """Gaps phases recorded in their evidence, each once, tagged with its phase."""
+    gaps: list[str] = []
+    seen: set[str] = set()
+    for phase in snapshot.phases:
+        if phase.evidence is None:
+            continue
+        for gap in phase.evidence.known_gaps:
+            text = " ".join(gap.split())
+            if text and text not in seen:
+                seen.add(text)
+                gaps.append(f"{phase.phase_id}: {text}")
+    return gaps
+
+
+def _open_questions(snapshot: GoalSnapshot) -> list[str]:
+    """Questions the agent left open while breaking the problem down.
+
+    Breakdowns a Discovery revision replaced belong to the old framing, so their
+    questions are left out (the same rule as DISCOVERY.md).
+    """
+    latest = snapshot.discovery_revisions[-1] if snapshot.discovery_revisions else None
+    replaced = set(latest.earlier_breakdowns) if latest else set()
+    questions = (
+        " ".join(question.split())
+        for breakdown in snapshot.breakdowns
+        if breakdown.breakdown_id not in replaced
+        for sub in breakdown.subproblems
+        for question in sub.open_questions
+    )
+    return list(dict.fromkeys(question for question in questions if question))
 
 
 def export_snapshot(snapshot: GoalSnapshot) -> PortableExport:
