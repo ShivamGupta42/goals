@@ -26,8 +26,12 @@ Advance the active Goals goal.
    then `goals phase verify <PHASE>` — the engine runs your checks and records the
    real results; you cannot pass one yourself. Fix until every automated check
    passes.
-4. Run `goals phase review <PHASE>`; fix anything it flags; when it passes, run
-   `goals phase accept <PHASE>`.
+4. In P4 Review, follow `/goals-review`: before any engine review, hand a fresh
+   helper agent (`Task`/`Agent`) only the diff, the criteria and the evidence,
+   ask it to break the change, fix its serious findings and re-review, for at
+   most 3 rounds. Then run `goals phase review <PHASE>`; fix anything it flags;
+   when it passes, run `goals phase accept <PHASE>`. If a review prints BLOCKED,
+   stop: record a `needs_user` checkpoint listing what must change; never retry.
 5. Run `goals check`. If it says you're waiting on the user, ask one
    plain-language question using its wording and stop. Otherwise continue to the
    next phase. When every phase is accepted and the user wants the work
