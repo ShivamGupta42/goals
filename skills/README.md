@@ -49,16 +49,16 @@ text into every workflow skill. `tests/test_workflow_skills.py` fails if a
 workflow skill's copy drifts from this one.
 
 <!-- unattended-block:start -->
-- Never leave a question hanging in chat. Look facts up yourself.
+- An open question must never just sit in chat. Find facts on your own.
 - For a routine choice, take the safe default that can be undone and log it:
   `goals decision record "<question>" --choice "<what you chose>" --by agent`.
-- For a choice only the user can make, save the question before asking it:
+- If the decision belongs to the user, write the question down before you ask:
   `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --summary "<question, your recommended answer, what it blocks>"`.
   Use `--kind understanding` when the question is what they meant.
-- Then finish all work that does not depend on the answer, and end your turn.
-- Never close that checkpoint yourself, and never take silence as a yes.
-- Use `--unverified` only when the user tells you to, for example on a host
-  that cannot record their reply.
+- Next, complete everything the answer cannot change, then hand the turn back.
+- Only the user's reply closes that checkpoint. Silence never counts as agreement.
+- Reach for `--unverified` only on the user's instruction, such as when the
+  host has no way to record their answer.
 <!-- unattended-block:end -->
 
 ## Validation

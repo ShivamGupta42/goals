@@ -1,52 +1,53 @@
 ---
 name: goals-build
-description: "Phase P3 (Execute) of a Goals goal: make the smallest complete change and prove every P3 criterion with checks the engine runs. Use when `goals next` shows P3 or a fix is needed inside an active goal. Not for finding what the user wants (P1), choosing the approach (P2) or reviewing the result (P4)."
+description: "Goals phase P3 (Execute): make the smallest complete change and back every P3 criterion with checks Goals runs itself. Use when `goals next` shows P3 or a fix is needed inside an active goal. Not for finding what the user wants (P1), choosing the approach (P2) or reviewing the result (P4)."
 ---
 
 # Goals Build
 
-Change as little as possible, finish what you change, and let the engine
-decide whether it works.
+Change as little as you can, finish it, and let the engine judge it.
 
 ## Outcome rules, never traded away
 
 | Rule | Measured by |
 |---|---|
-| 1. Every P3 criterion and every `DP-` or `A-` id bound to P3 has an `auto` check that passed. | `goals phase verify P3` and `goals phase review P3` both pass. |
+| 1. Every P3 criterion and P3-bound `DP-` or `A-` id has a passing `auto` check. | `goals phase verify P3` and `goals phase review P3` both pass. |
 | 2. Every check can fail. | Each new check was seen failing once, or `notes` says why not. |
-| 3. The change stays inside the goal. | Every path in `git diff --name-only` is in `changed_files`. |
+| 3. The change stays inside the goal. | Every path `git status --short` lists outside `.goals/` is in `changed_files`. |
 | 4. Nothing only the user can decide is decided silently. | Each such choice is a `needs_user` checkpoint shown by `goals check`. |
 | 5. Gaps are written down. | Unfinished work and out-of-scope findings are in `known_gaps`. |
 
 ## Steps
 
 1. **Load the phase.** Read the P3 criteria and `DP-` ids from `goals next`,
-   and the assumptions from `goals assess journey`. If a task hangs on an open
-   product choice, record a checkpoint (last section) and build what does not
-   depend on it. Routine coding choices are yours.
-2. **Order the work.** Start only tasks whose inputs are settled. Risky or
-   shared pieces first, then a thin end-to-end path, then details. Parallel
-   helpers each get their own files.
-3. **Invert before you build.** List how the change could break (edges,
-   empty or huge input, time zones, concurrency, failing dependencies). Fix
-   each, add a check for it, or record it as a load-bearing assumption with
+   and the `A-` ids from `goals assess journey --json`. A product question
+   still open gets a checkpoint (last section); build around it. Coding calls
+   are yours.
+2. **Order the work.** Start a task once its inputs are known.
+   Build the parts most likely to fail, or that others lean on, first; then one
+   slim path from input to output; polish last. Parallel helpers get separate
+   files.
+3. **Invert before you build.** Ask how the change might break (edge values,
+   empty or huge input, concurrency, failing dependencies). Each
+   answer ends as a fix, a test that exercises it, or a load-bearing assumption:
    `goals assess assume "I'm assuming ..." --depends --phase P3`.
 4. **Make the smallest complete change.** No side refactors, no abstraction for
    a need nobody stated. Error paths and tests are part of the change.
 5. **For every fix:** write down what will prove it, make the change, run that
-   proof, and check the code around it still works. Then search the repo for
+   proof, and confirm nearby code still works. Then search the repo for
    the same root cause. Fix the copies inside this goal's scope; list the rest
    in `known_gaps` and leave them alone.
-6. **When the evidence says the plan is wrong,** stop only the affected work.
+6. **If evidence shows the plan won't work,** pause just the tasks it touches.
    Mark the assumption broken
    (`goals assess assume "<statement>" --id <A-id> --status broken`) and log the
    new approach with `goals decision record`. If the agreed outcome itself must
    change, ask the user through a checkpoint; only after their yes run
    `goals assess revise --reason "<what changed>"`.
-7. **Not done until its checks pass.** Record proof (next section), run
-   `goals phase review P3`, fix what it flags, then `goals phase accept P3`.
-8. **Commit carefully.** Stage only your changed files, by name. Never
-   `git add -A`; never stash, reset or discard others' work.
+7. **Finished means the engine's checks are green.** Record proof (next
+   section), run `goals phase review P3`, fix what it flags, then accept with
+   `goals phase accept P3`.
+8. **Commit carefully.** Stage your own files by name, not `git add -A`.
+   Don't stash, reset or discard someone else's uncommitted work.
 
 ## Recording proof
 
@@ -77,13 +78,13 @@ goals phase verify P3
 
 ## When nobody is watching
 
-- Never leave a question hanging in chat. Look facts up yourself.
+- An open question must never just sit in chat. Find facts on your own.
 - For a routine choice, take the safe default that can be undone and log it:
   `goals decision record "<question>" --choice "<what you chose>" --by agent`.
-- For a choice only the user can make, save the question before asking it:
+- If the decision belongs to the user, write the question down before you ask:
   `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --summary "<question, your recommended answer, what it blocks>"`.
   Use `--kind understanding` when the question is what they meant.
-- Then finish all work that does not depend on the answer, and end your turn.
-- Never close that checkpoint yourself, and never take silence as a yes.
-- Use `--unverified` only when the user tells you to, for example on a host
-  that cannot record their reply.
+- Next, complete everything the answer cannot change, then hand the turn back.
+- Only the user's reply closes that checkpoint. Silence never counts as agreement.
+- Reach for `--unverified` only on the user's instruction, such as when the
+  host has no way to record their answer.

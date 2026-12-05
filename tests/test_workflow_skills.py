@@ -36,8 +36,8 @@ def test_shared_block_keeps_its_core_rules() -> None:
     assert "--status needs_user --needs-user" in block
     assert "goals decision record" in block
     assert "--by agent" in block
-    assert "end your turn" in block
-    assert "never take silence as a yes" in block
+    assert "hand the turn back" in block
+    assert "Silence never counts as agreement" in block
     assert "--unverified" in block
 
 
@@ -64,6 +64,6 @@ def test_workflow_skill_carries_the_shared_unattended_block(name: str) -> None:
 def test_goals_build_keeps_its_guard_lines() -> None:
     text = _normalise((SKILLS / "goals-build" / "SKILL.md").read_text(encoding="utf-8"))
 
-    assert "Not done until its checks pass." in text
+    assert "Finished means the engine's checks are green." in text
     assert "goals phase verify P3" in text
     assert "Fix the copies inside this goal's scope" in text
