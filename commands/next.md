@@ -12,7 +12,8 @@ Advance the active Goals goal.
    `goals assess assume "I'm assuming X" --building "…" --toward "…" --depends
    --phase <PHASE>` for each, and `goals assess breakdown --file breakdown.json`.
    Keep each `statement` plain enough for a high-school reader.
-3. Make the change, then **prove it by execution, not description**. First
+3. Make the change (when the current phase is P3 Execute, follow
+   `/goals-build`), then **prove it by execution, not description**. First
    **invert** — try to break it: how could it fail (boundaries/signs, time/locale,
    empty/huge, concurrency, storage or network failing)? Fix each, guard it with a
    check, or — if it's a premise you're relying on — record it as a load-bearing

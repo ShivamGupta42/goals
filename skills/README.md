@@ -30,9 +30,40 @@ what happened once.
 - Do not add README, install guide, changelog, or other auxiliary docs inside an
   individual skill folder.
 
+## Workflow Skills
+
+These skills carry an agent through a goal's phases. Each one names its phase
+in its `description`.
+
+| Skill | Phase | Job |
+|---|---|---|
+| `goals-build` | P3 Execute | Make the smallest complete change and prove every criterion with checks the engine runs. |
+
+## Shared Unattended Block
+
+Every workflow skill ends with a section headed `## When nobody is watching`
+that holds the text below, word for word. It tells the agent how to behave when
+no person is there to answer: save the question as a checkpoint, finish what
+does not depend on it, and end the turn. Edit it here first, then copy the same
+text into every workflow skill. `tests/test_workflow_skills.py` fails if a
+workflow skill's copy drifts from this one.
+
+<!-- unattended-block:start -->
+- Never leave a question hanging in chat. Look facts up yourself.
+- For a routine choice, take the safe default that can be undone and log it:
+  `goals decision record "<question>" --choice "<what you chose>" --by agent`.
+- For a choice only the user can make, save the question before asking it:
+  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --summary "<question, your recommended answer, what it blocks>"`.
+  Use `--kind understanding` when the question is what they meant.
+- Then finish all work that does not depend on the answer, and end your turn.
+- Never close that checkpoint yourself, and never take silence as a yes.
+- Use `--unverified` only when the user tells you to, for example on a host
+  that cannot record their reply.
+<!-- unattended-block:end -->
+
 ## Validation
 
-- Run `uv run pytest tests/test_skill_hygiene.py tests/test_skill_discovery.py -q`
+- Run `uv run pytest tests/test_skill_hygiene.py tests/test_skill_discovery.py tests/test_workflow_skills.py -q`
   after changing bundled skills.
 - Command references such as `goals loop improve` must resolve to real CLI
   commands.
