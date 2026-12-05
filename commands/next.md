@@ -28,7 +28,8 @@ Advance the active Goals goal.
    `goals phase accept <PHASE>`.
 5. Run `goals check`. If it says you're waiting on the user, ask one
    plain-language question using its wording and stop. Otherwise continue to the
-   next phase.
+   next phase. When every phase is accepted and the user wants the work
+   published, follow `/goals-ship`; it stops at the pull request.
 6. Before you stop or hand off, run `goals note --stopped "…" --next "…"` (add
    `--tried "…"` or `--question "…"`, up to 3 each) so a fresh session starts where
    you left off. If `goals next` lists commits "Since the last record", name them
