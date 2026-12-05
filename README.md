@@ -199,6 +199,7 @@ Most people only need these:
 | --- | --- |
 | `goals start "add login and payments to my site"` | Turn a goal into a tracked plan and open a workspace for it |
 | `goals next` | Get the next step, ready to hand to your AI |
+| `goals note --stopped "…" --next "…"` | Leave a handoff note so a fresh session starts where this one stopped |
 | `goals check` | Plain-language status: progress, proof, and what needs you |
 | `goals view` | Open the dashboard — your goal at a glance, for humans |
 | `goals loop import <source>` | Import a loop/catalog from a URL, file, directory, or builder script |

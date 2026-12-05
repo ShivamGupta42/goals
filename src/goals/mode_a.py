@@ -24,8 +24,14 @@ def adapter_check(name: str) -> tuple[bool, str]:
 
 
 def build_mode_a_plan(
-    snapshot: GoalSnapshot, adapter: ModeAAdapter = "auto", *, full: bool = True
+    snapshot: GoalSnapshot,
+    adapter: ModeAAdapter = "auto",
+    *,
+    full: bool = True,
+    left_off: list[str] | None = None,
 ) -> ModeAPlan:
+    """The plan and its prompt. ``left_off`` is the "Where we left off" section
+    (see ``goals.handoff.left_off_lines``), computed by the caller so this stays pure."""
     selected, ready, detail = resolve_mode_a_adapter(adapter)
     phase = _current_phase(snapshot)
     worktree = Path(snapshot.topology.worktree_path)
@@ -69,7 +75,8 @@ def build_mode_a_plan(
         evidence_template=evidence,
         prompt="",
     )
-    return plan.model_copy(update={"prompt": render_mode_a_prompt(snapshot, plan, full=full)})
+    prompt = render_mode_a_prompt(snapshot, plan, full=full, left_off=left_off)
+    return plan.model_copy(update={"prompt": prompt})
 
 
 def resolve_mode_a_adapter(adapter: ModeAAdapter) -> tuple[Literal["claude", "codex"], bool, str]:
@@ -106,11 +113,17 @@ def recommended_checks(worktree: Path) -> list[str]:
     return checks
 
 
-def render_mode_a_prompt(snapshot: GoalSnapshot, plan: ModeAPlan, *, full: bool = True) -> str:
+def render_mode_a_prompt(
+    snapshot: GoalSnapshot,
+    plan: ModeAPlan,
+    *,
+    full: bool = True,
+    left_off: list[str] | None = None,
+) -> str:
     adapter_notes = _adapter_notes(plan.adapter, plan.adapter_ready, plan.adapter_detail)
     criteria = _criteria_bullets(_current_phase(snapshot)) + _desired_bullets(
         snapshot, plan.current_phase
-    )
+    ) + _left_off_block(left_off)
     evidence_json = json.dumps(plan.evidence_template.model_dump(mode="json"), indent=2)
     if not full:
         return _render_short_prompt(snapshot, plan, criteria, evidence_json, adapter_notes)
@@ -158,6 +171,7 @@ Required loop:
 13. Run `goals phase review {plan.current_phase}`.
 14. Only after the review passes, run `goals phase accept {plan.current_phase}`.
 15. Run `goals run --adapter {plan.adapter}` before moving to the next phase.
+16. {NOTE_STEP}
 
 Parallel worktree merge gate:
 - `goals merge-check` scans sibling worktrees when Git exposes them, then reports dirty worktrees, branch drift, file overlap, and migration-ordering risk as agent repair actions unless an explicit high-risk user approval is missing.
@@ -208,6 +222,20 @@ Portable handoff (works across agents):
 
 Goals is the durable state and review layer. The native agent goal loop owns persistence of attention; Goals owns phases, evidence, gates, decisions, {learnings_owned}memory, the dashboard, and the portable goal spec other agents can read.
 """
+
+
+NOTE_STEP = (
+    'Before you stop or hand off, run `goals note --stopped "where you stopped" --next '
+    '"the next step"` (add `--tried "…"` or `--question "…"`, up to 3 each, 200 characters '
+    "per field), so a fresh session starts where you left off."
+)
+
+
+def _left_off_block(lines: list[str] | None) -> str:
+    """The "Where we left off" section, after the acceptance list (or "" when empty)."""
+    if not lines:
+        return ""
+    return "\n\n" + "\n".join(lines)
 
 
 def _desired_bullets(snapshot: GoalSnapshot, phase_id: str | None) -> str:
@@ -276,6 +304,7 @@ check yourself). Fix until all pass.
 4. Run `goals brief`. If it says `Waiting on: you`, ask one plain-language question in its \
 wording and stop. Otherwise continue.
 5. Run `goals phase review {phase}`; once it passes, `goals phase accept {phase}`.
+6. {NOTE_STEP}
 
 Evidence JSON shape:
 ```json

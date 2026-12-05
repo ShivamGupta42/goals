@@ -44,7 +44,7 @@ flowchart TB
 
     subgraph state["File-backed state (in your repo, you own it)"]
         goalstate[".goals/GOAL.md<br/>.goals/goal-state.json"]
-        wf[".agent-workflow/goals/&lt;slug&gt;/<br/>evidence-*.json · events.jsonl<br/>dashboard.html · architecture.md"]
+        wf[".agent-workflow/goals/&lt;slug&gt;/<br/>evidence-*.json · events.jsonl<br/>dashboard.html · architecture.md · HANDOFF.md"]
         usermem["~/.goals/user/<br/>preferences.md · observations.md<br/>(private, hand-editable)"]
     end
 

@@ -44,6 +44,7 @@ from goals.portability import render_context_block
 from goals.runtime import (
     MAX_PHASE_ATTEMPTS_ENV,
     load_active_snapshot,
+    refresh_handoff_quietly,
     resolve_max_phase_attempts,
 )
 from goals.storage import EventStore
@@ -98,6 +99,12 @@ _LINE_CHARS = 160
 
 _NEXT_COMMAND = "goals next --agent claude"
 
+#: Most characters of HANDOFF.md the session-start block carries.
+MAX_HANDOFF_EXCERPT_CHARS = 1200
+#: Most characters of the whole session-start block once the handoff is added (the
+#: handoff shrinks or is left out to fit; the goal block itself is never cut).
+MAX_SESSION_START_CHARS = 2200
+
 
 def session_start_payload(cwd: Path) -> str:
     """JSON that injects the goal this session should work from, or "" when there is none.
@@ -134,23 +141,47 @@ def _session_start_text(cwd: Path, own: GoalSnapshot | None) -> str:
     """The block to inject, or "" to keep today's (own folder's goal, or nothing)."""
     if own is not None and own.status in _RECORDING_STATUSES:
         # Already in the right folder: the same block as ever, plus where things stand.
-        return "\n".join([render_context_block(own), "", *_status_lines(own)])
+        head = [render_context_block(own)]
+        tail = _status_lines(own)
+        return _with_handoff(head, tail, Path(own.topology.worktree_path), own)
     live = _live_goals_elsewhere(cwd)
     if not live:
         return ""
     if len(live) > 1:
         return _several_goals_text(live)
     folder, snapshot = live[0]
-    return "\n".join(
-        [
-            render_context_block(snapshot),
-            "",
-            f"Goal folder: {folder} — work in this folder, run `goals` commands from it, and read "
-            f"{folder}/.goals/GOAL.md (not the session folder's). This session's own goal is "
-            "finished, missing or unreadable.",
-            *_status_lines(snapshot, folder=folder),
-        ]
-    )
+    head = [
+        render_context_block(snapshot),
+        "",
+        f"Goal folder: {folder} — work in this folder, run `goals` commands from it, and read "
+        f"{folder}/.goals/GOAL.md (not the session folder's). This session's own goal is "
+        "finished, missing or unreadable.",
+    ]
+    tail = _status_lines(snapshot, folder=folder)
+    return _with_handoff(head, tail, folder, snapshot, gap=False)
+
+
+def _with_handoff(
+    head: list[str], tail: list[str], folder: Path, snapshot: GoalSnapshot, *, gap: bool = True
+) -> str:
+    """The block with the top of the goal's HANDOFF.md between the goal and the status lines.
+
+    The status lines stay last ("Next:" is the action, read last). The excerpt gets at most
+    MAX_HANDOFF_EXCERPT_CHARS and only what fits under MAX_SESSION_START_CHARS for the
+    whole block; today's block is never cut to make room. Reads one file: no git, no writes.
+    """
+    base = "\n".join([*head, *([""] if gap else []), *tail])
+    try:
+        from goals.handoff import handoff_excerpt
+
+        goal_dir = folder / ".agent-workflow" / "goals" / snapshot.goal_id
+        room = MAX_SESSION_START_CHARS - len(base) - 3  # the blank lines around the excerpt
+        excerpt = handoff_excerpt(goal_dir, min(MAX_HANDOFF_EXCERPT_CHARS, room))
+    except Exception:  # noqa: BLE001 - the handoff is an extra: keep the block without it
+        excerpt = ""
+    if not excerpt:
+        return base
+    return "\n".join([*head, "", excerpt, "", *tail])
 
 
 def _live_goals_elsewhere(cwd: Path) -> list[tuple[Path, GoalSnapshot]]:
@@ -474,6 +505,9 @@ def record_user_prompt(cwd: Path, prompt: str, *, session_id: str = "") -> int:
             )
         except Exception:  # noqa: BLE001 - e.g. a lock timeout: skip this goal, keep going
             continue
+        # A reply is not a record of the agent's work: it rebuilds HANDOFF.md but does
+        # not move the commit `goals next` counts new commits from (and runs no git).
+        refresh_handoff_quietly(store.goal_dir, record_head=False)
         recorded += 1
     return recorded
 

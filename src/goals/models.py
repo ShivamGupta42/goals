@@ -93,6 +93,25 @@ class EventType(StrEnum):
     PAIN_POINT_RECORDED = "pain_point_recorded"
     DESIRED_PROPERTY_RECORDED = "desired_property_recorded"
     DISCOVERY_REVISED = "discovery_revised"
+    # Keep new members at the end: an older Goals skips an event type it does not know.
+    SESSION_NOTE_RECORDED = "session_note_recorded"
+
+
+class SessionNote(BaseModel):
+    """Where a session stopped and what comes next, written by `goals note` for the next session.
+
+    Lives only in the event log (``session_note_recorded``). The snapshot does not
+    keep it, so goal.json and goal-state.json are unchanged; HANDOFF.md and
+    `goals next` read the latest one back from the log.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stopped: str
+    next: str
+    tried: list[str] = Field(default_factory=list)
+    questions: list[str] = Field(default_factory=list)
+    phase_id: str | None = None
 
 
 class Event(BaseModel):

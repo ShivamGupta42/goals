@@ -28,6 +28,10 @@ Advance the active Goals goal.
 5. Run `goals check`. If it says you're waiting on the user, ask one
    plain-language question using its wording and stop. Otherwise continue to the
    next phase.
+6. Before you stop or hand off, run `goals note --stopped "…" --next "…"` (add
+   `--tried "…"` or `--question "…"`, up to 3 each) so a fresh session starts where
+   you left off. If `goals next` lists commits "Since the last record", name them
+   by hash and build on them instead of redoing that work.
 
 End every turn with the goal pin (~4 lines), sourced from `goals check`, so the
 dashboard link and status stay on screen:

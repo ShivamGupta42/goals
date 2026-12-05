@@ -5,6 +5,7 @@ from pathlib import Path
 
 from goals.checkpoint_workflows import confirmation_lines
 from goals.discovery_notes import render_wants_offer
+from goals.handoff import left_off_lines
 from goals.health import GoalHealthReport, build_goal_health
 from goals.loop_builder import load_design, profile_root_for_loop_path, to_snapshot
 from goals.mode_a import ModeAAdapter, build_mode_a_plan
@@ -144,7 +145,10 @@ def next_workflow(cwd: Path, *, agent: ModeAAdapter = "auto", full: bool = False
     claim_worktree(cwd)
     dashboard_path = emit_dashboard(cwd)
     snapshot = load_active_snapshot(cwd)
-    plan = build_mode_a_plan(snapshot, agent, full=full)
+    worktree = Path(snapshot.topology.worktree_path)
+    goal_dir = worktree / ".agent-workflow" / "goals" / snapshot.goal_id
+    left_off = left_off_lines(goal_dir, worktree)  # never raises; [] when nothing to say
+    plan = build_mode_a_plan(snapshot, agent, full=full, left_off=left_off)
     return WorkflowNext(snapshot=snapshot, plan=plan, dashboard_path=dashboard_path)
 
 

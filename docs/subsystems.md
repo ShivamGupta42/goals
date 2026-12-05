@@ -76,6 +76,43 @@ shows the current validation point in plain language: what is checked, who is
 waiting, what proof exists, what remains, and the next safe step. Required
 checkpoints must pass or be waived before a phase can be reviewed or accepted.
 
+## Handoff notes
+
+A session that starts mid-goal needs more than the phase name: where the last
+session stopped, what it tried, why the last review failed, and any work committed
+with no Goals record. Three pieces carry that across sessions; nothing in them is
+written by a model.
+
+- **`goals note --stopped "…" --next "…" [--tried "…"] [--question "…"]`** records
+  where the session stopped and the next step (up to 3 `--tried` and 3
+  `--question`). Each field is at most 200 characters; longer input is refused,
+  never cut. It writes one event, `session_note_recorded` (the newest event type,
+  added at the end). No field is added to `goal.json` or `.goals/goal-state.json`:
+  the latest note is read back from the event log, and only the latest is shown.
+  An older Goals skips the event, as it skips any event type it does not know.
+- **`HANDOFF.md`** (in `.agent-workflow/goals/<slug>/`, local, not committed) is
+  rebuilt from the event log after every event, never appended to, and kept under
+  3,000 characters. Its sections, newest first: where we left off (the latest
+  note); the last 5 events; why the latest review failed (read from the log, so it
+  survives a later `goals phase verify`); the latest evidence's known gaps and
+  changed files; open breakdown questions and decisions made; the time of the last
+  record. The session-start hook adds its top (at most 1,200 characters, and the
+  whole block at most 2,200) between the goal and the "Next:" line. The hook only
+  reads the file: no git and no writes. The goal block itself is never cut to make
+  room; when it leaves too little, the handoff is left out.
+- **"Where we left off" in `goals next`** shows the latest note, then the commits
+  made in the goal's folder since the last Goals record, for example
+  `Since the last record: 1 commit: a3b5105 Add TodoList.remove(title) (1 file)`.
+  Goals records `HEAD` in a local file (`handoff-head.json`) each time it writes an
+  event, and lists `git log <recorded>..HEAD`. A recorded commit is exact where a
+  time (`git log --since`) is not: git dates have one-second steps, so a commit made
+  in the same second as the record could land on either side. A reply recorded by
+  the reply hook does not move the record (the user talking is not a record of the
+  agent's work). When git fails, the record is missing, or it belongs to an older
+  event, the commit lines are left out; `goals next` never fails over them.
+
+Implementation: `src/goals/handoff.py`.
+
 ## Enforced stop gate
 
 The native `/goal` checker reads only the transcript, so "done" — and "keep
