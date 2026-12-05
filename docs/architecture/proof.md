@@ -96,14 +96,17 @@ flowchart TB
     v["One verification<br/>covers P3.C1"]
     kind{"kind?"}
     ran{"ran and passed<br/>in phase_verified?"}
+    empty{"GOALS_UNATTENDED set and<br/>the command always succeeds?"}
     unatt{"GOALS_UNATTENDED set?"}
     why{"has a rationale?"}
     yes["Counts for the criterion"]
     no["Does not count"]
     v --> kind
     kind -->|"auto"| ran
-    ran -->|"yes"| yes
+    ran -->|"yes"| empty
     ran -->|"no"| no
+    empty -->|"yes"| no
+    empty -->|"no"| yes
     kind -->|"manual, production, waived"| unatt
     unatt -->|"yes"| no
     unatt -->|"no"| why
@@ -116,9 +119,17 @@ For a load-bearing assumption or a `--proof auto` desired property only the
 criterion text (an older form still accepted by `criterion_cover_aliases` in
 `src/goals/criteria.py`).
 
-What the engine does not judge: whether a check is a good test. A command that
-always exits 0 passes. The `goals-test` skill exists to make agents write checks
-that fail when the work is wrong (see [skills](skills.md)).
+What the engine does not judge: whether a check is a good test. It does read the
+command text for a check that can never fail: `true`, `:`, `exit 0`, `echo` or
+`printf` alone, `test 1`, `[ 1 ]`, any of these joined with `;`, `&&` or `||`, or
+any command that ends in `|| true` (`is_empty_check` in
+`src/goals/empty_checks.py`). It is computed when read and never stored. Under
+`GOALS_UNATTENDED` such a check does not cover a criterion, and the finding names
+it. In a normal run it still counts, and the review and accept output, `goals
+check` and `goals brief` warn about it. A pipe, a redirect or `$(...)` keeps a
+command from being flagged, and nothing here looks at run time or empty output.
+The `goals-test` skill exists to make agents write checks that fail when the work
+is wrong (see [skills](skills.md)).
 
 ## Where the proof shows up
 
@@ -126,6 +137,9 @@ that fail when the work is wrong (see [skills](skills.md)).
   line such as `Checks: 18 run by the engine, 1 by hand (P4.C3), 0 waived`
   (`render_proof_line` in `src/goals/proof_summary.py`). It is for display
   only; no gate reads it.
+- A check that always succeeds is warned about in the output of `goals phase
+  review` and `goals phase accept`, in `goals check` (an advisory issue), and in
+  `goals brief` (under "Progress and Proof"). The warning never blocks a normal run.
 - `goals lineage --phase P3` walks the cause links from accept back to review,
   verify and evidence (`build_phase_lineage` in `src/goals/audit.py`).
 - `goals validate --strict` also checks that the hashes of changed files still
@@ -143,4 +157,5 @@ that fail when the work is wrong (see [skills](skills.md)).
 | Plain categories | `src/goals/rubric.py` | `category_for` |
 | Accept | `src/goals/runtime.py` | `transition_phase` |
 | Proof line | `src/goals/proof_summary.py` | `render_proof_line` |
+| Check that always succeeds | `src/goals/empty_checks.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings` |
 | Evidence template in the prompt | `src/goals/mode_a.py` | `build_mode_a_plan` |

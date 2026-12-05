@@ -1,0 +1,201 @@
+"""Spot a check command that can never fail, so it proves nothing.
+
+Goals runs each ``auto`` check itself and records the real exit code. That only
+means something when the command *can* fail. ``true``, ``echo ok`` and
+``pytest || true`` always exit 0, so a check made of them passes whatever the
+work looks like.
+
+``is_empty_check`` reads the command text and nothing else: no model, no file,
+no process, and it is never stored. Callers compute it whenever they read a
+check (the gate under ``GOALS_UNATTENDED``, ``goals check``, the brief, and the
+review and accept output), so no saved format carries it.
+
+The rule is deliberately narrow. It flags only commands built from:
+
+- an always-succeeding word: ``true``, ``:``, ``/bin/true``, ``exit 0``;
+- ``echo`` or ``printf`` on its own;
+- a test of a plain constant: ``test 1``, ``[ 1 ]``;
+- any of those joined with ``;``, ``&&`` or ``||``;
+- or anything at all that ends in ``|| true`` (or ``|| :``, ``|| exit 0``), which
+  makes every check before it always pass.
+
+A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
+flagged, unless it ends in ``|| true``. Unknown commands, scripts and test
+runners are never flagged. A rule about run time or missing output is
+deliberately not included.
+
+This module imports nothing from ``goals``: the bench judge loads it by file
+path so it always runs the code beside the bench.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from goals.models import Verification
+
+#: Words that exit 0 whatever they are given.
+_ALWAYS_ZERO = frozenset({"true", ":", "/bin/true", "/usr/bin/true"})
+#: Words that print and exit 0.
+_PRINTERS = frozenset(
+    {"echo", "printf", "/bin/echo", "/bin/printf", "/usr/bin/echo", "/usr/bin/printf"}
+)
+#: The one-argument form of ``test`` and ``[`` is true for any non-empty word.
+_CONSTANT = re.compile(r"[\w.+-]+")
+_CLOSERS = {"[": "]", "[[": "]]"}
+_SHOWN_COMMAND = 60
+_WARNINGS_SHOWN = 3
+
+#: One piece of a command: the separator before it, its text, and whether it holds
+#: anything that makes its exit status depend on more than the words themselves
+#: (a pipe, a redirect, a subshell, a backtick, ``$(``).
+_Part = tuple[str, str, bool]
+
+
+def is_empty_check(command: str) -> bool:
+    """True when this check command always succeeds, so a pass proves nothing."""
+    parts = _split(command)
+    if not parts:
+        return False
+    last_separator, last_text, last_opaque = parts[-1]
+    if last_separator == "||" and not last_opaque and _exits_zero(last_text):
+        return True
+    return all(not opaque and _is_trivial(text) for _, text, opaque in parts)
+
+
+def empty_checks(verifications: Iterable[Verification]) -> list[Verification]:
+    """The automatic checks among ``verifications`` whose command proves nothing."""
+    return [v for v in verifications if v.kind == "auto" and is_empty_check(v.command)]
+
+
+def shown_command(command: str) -> str:
+    """The command as one short line that is safe inside a Markdown code span."""
+    text = " ".join(command.replace("`", "'").split())
+    if len(text) > _SHOWN_COMMAND:
+        text = text[: _SHOWN_COMMAND - 1] + "…"
+    return text
+
+
+def empty_check_line(check: Verification) -> str:
+    """Plain sentence for a watched run: which check, and why it proves nothing."""
+    return (
+        f"Warning: check {check.verification_id} (covers {check.covers or 'nothing'}) runs "
+        f"`{shown_command(check.command)}`, which always succeeds, so it proves nothing. "
+        "Replace it with a command that fails when the work is wrong."
+    )
+
+
+def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_SHOWN) -> list[str]:
+    """One warning line per check, cut to ``limit`` lines plus a count of the rest."""
+    lines = [empty_check_line(check) for check in checks[:limit]]
+    if len(checks) > limit:
+        lines.append(
+            f"Warning: {len(checks) - limit} more check(s) always succeed too, so they prove nothing."
+        )
+    return lines
+
+
+def _exits_zero(text: str) -> bool:
+    tokens = _tokens(text)
+    if not tokens:
+        return False
+    return tokens[0] in _ALWAYS_ZERO or tokens == ["exit", "0"]
+
+
+def _is_trivial(text: str) -> bool:
+    """One simple command that cannot fail."""
+    tokens = _tokens(text)
+    if not tokens:
+        return False
+    word = tokens[0]
+    if word in _ALWAYS_ZERO or word in _PRINTERS or tokens == ["exit", "0"]:
+        return True
+    if word == "test":
+        return len(tokens) == 2 and _CONSTANT.fullmatch(tokens[1]) is not None
+    closer = _CLOSERS.get(word)
+    if closer:
+        return (
+            len(tokens) == 3
+            and tokens[2] == closer
+            and _CONSTANT.fullmatch(tokens[1]) is not None
+        )
+    return False
+
+
+def _tokens(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:  # an unbalanced quote: not something to judge
+        return []
+
+
+def _split(command: str) -> list[_Part]:
+    """Cut a command at ``;``, newlines, ``&&`` and ``||`` outside quotes.
+
+    Returns an empty list for anything that does not parse the plain way (an open
+    quote, a separator with nothing on one side), so the caller flags nothing.
+    """
+    command = command.strip()
+    parts: list[_Part] = []
+    separator, buffer, opaque = "", [], False
+    quote = ""
+    i, size = 0, len(command)
+
+    def close(next_separator: str) -> bool:
+        nonlocal separator, buffer, opaque
+        text = "".join(buffer).strip()
+        if text:
+            parts.append((separator, text, opaque))
+        elif not (parts and separator in {";", "\n"}):
+            return False  # nothing between two separators, or nothing before the first
+        separator, buffer, opaque = next_separator, [], False
+        return True
+
+    while i < size:
+        char = command[i]
+        following = command[i + 1] if i + 1 < size else ""
+        if quote:
+            buffer.append(char)
+            if char == "\\" and quote == '"' and following:
+                buffer.append(following)
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            elif quote == '"' and (char == "`" or (char == "$" and following == "(")):
+                opaque = True
+            i += 1
+            continue
+        if char == "\\" and following:
+            buffer.append(" " if following == "\n" else char + following)
+            i += 2
+            continue
+        if char in "'\"":
+            quote = char
+            buffer.append(char)
+        elif char == "#" and (not buffer or buffer[-1].isspace()):
+            while i < size and command[i] != "\n":
+                i += 1
+            continue
+        elif char in ";\n":
+            if not close(char):
+                return []
+        elif char == "&" and following == "&" or char == "|" and following == "|":
+            if not close(char + following):
+                return []
+            i += 2
+            continue
+        else:
+            if char in "|&<>()`" or (char == "$" and following == "("):
+                opaque = True
+            buffer.append(char)
+        i += 1
+    if quote:
+        return []
+    if not close(""):
+        return []
+    return parts

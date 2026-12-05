@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from goals.checkpoints import build_current_checkpoint_brief, render_current_checkpoint_brief
 from goals.decisions import build_decision_brief
+from goals.empty_checks import empty_check_warnings, empty_checks
 from goals.issues import analyze_goal_issues
 from goals.models import (
     GoalBrief,
@@ -66,6 +67,7 @@ def build_goal_brief(snapshot: GoalSnapshot) -> GoalBrief:
         progress=progress,
         proof=proof,
         proof_mix=render_proof_line(snapshot),
+        proof_warnings=_proof_warnings(snapshot),
         current_checkpoint=current_checkpoint,
         user_actions=user_actions,
         agent_actions=agent_actions,
@@ -101,11 +103,24 @@ def render_goal_brief(brief: GoalBrief) -> str:
         f"- {brief.progress}",
         f"- {brief.proof}",
         *([f"- {brief.proof_mix}"] if brief.proof_mix else []),
+        *[f"- {warning}" for warning in brief.proof_warnings],
         "",
         "## Technical Details",
         _bullets(brief.technical_details),
     ]
     return "\n".join(lines) + "\n"
+
+
+def _proof_warnings(snapshot: GoalSnapshot) -> list[str]:
+    """Warnings about checks that prove nothing, across every phase with evidence."""
+    return empty_check_warnings(
+        [
+            check
+            for phase in snapshot.phases
+            if phase.evidence is not None
+            for check in empty_checks(phase.evidence.verifications)
+        ]
+    )
 
 
 def _issue_user_action(issue: GoalIssue) -> GoalBriefAction:

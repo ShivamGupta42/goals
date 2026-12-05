@@ -139,6 +139,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `verify_phase` (runs the checks) and `run_gate`. |
 | `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the `GOALS_UNATTENDED` rules. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
+| `empty_checks.py` | core | empty checks | Says whether a check command always succeeds (`true`, `echo ok`, `cmd \|\| true`), so a pass proves nothing. Pure text rule: no model, no file, nothing stored. |
 | `checkpoints.py` | core | checkpoint rules | Which checkpoints block a phase, which wait on the user, which replies came after a question. |
 | `git_ops.py` | core | git | Repo root, branches, worktrees, clean-tree checks, slugs. |
 | `token_budget.py` | core | token budget | Sums the token usage in a Claude Code transcript, for the Stop gate. |

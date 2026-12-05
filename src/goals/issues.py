@@ -7,6 +7,7 @@ from goals.architecture import analyze_code_architecture
 from goals.capabilities import analyze_capabilities
 from goals.checkpoints import checkpoint_is_asked, checkpoint_waits_on_user, is_future_phase
 from goals.decisions import should_surface_decision
+from goals.empty_checks import empty_checks, shown_command
 from goals.gates import proof_targets, review_phase, revision_blocks, unattended_run
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
@@ -436,6 +437,20 @@ def _evidence_issues(phase_id: str, evidence, refs: list[str]) -> list[GoalIssue
                 summary=f"{phase_id} evidence confidence is below 0.7.",
                 detail=f"confidence={evidence.confidence:.0%}",
                 suggested_action="Add proof or record the known gap before accepting this phase.",
+                evidence_refs=refs,
+            )
+        )
+    for check in empty_checks(evidence.verifications):
+        issues.append(
+            GoalIssue(
+                severity="p2",
+                area="evidence",
+                summary=f"{phase_id} check {check.verification_id} always succeeds, so it proves nothing.",
+                detail=f"It runs `{shown_command(check.command)}` and covers {check.covers}.",
+                suggested_action=(
+                    "Replace it with a command that fails when the work is wrong (run the tests, "
+                    f"or assert the output you expect), then run `goals phase verify {phase_id}`."
+                ),
                 evidence_refs=refs,
             )
         )

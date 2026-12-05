@@ -36,6 +36,7 @@ from goals.checkpoint_workflows import (
     waive_checkpoint as waive_checkpoint_workflow,
 )
 from goals.decisions import render_decision_brief
+from goals.empty_checks import empty_check_warnings, empty_checks
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,
@@ -2319,6 +2320,7 @@ def phase_review(phase_id: str) -> None:
         result = review_phase_workflow(Path.cwd(), phase_id)
         typer.echo(f"{result.verdict}: {result.summary}")
         _echo_unverified_closes(phase_id)
+        _echo_empty_checks(phase_id)
         if result.verdict != GateVerdict.PASS:
             if result.findings:
                 for finding in result.findings:
@@ -2339,6 +2341,16 @@ def _echo_unverified_closes(phase_id: str, snapshot: GoalSnapshot | None = None)
         typer.echo(f"  {line}")
 
 
+def _echo_empty_checks(phase_id: str, snapshot: GoalSnapshot | None = None) -> None:
+    """Say so when a check can never fail. A watched run is warned, never blocked."""
+    snapshot = snapshot or load_active_snapshot(Path.cwd())
+    phase = next((p for p in snapshot.phases if p.phase_id == phase_id), None)
+    if phase is None or phase.evidence is None:
+        return
+    for line in empty_check_warnings(empty_checks(phase.evidence.verifications)):
+        typer.echo(f"  {line}")
+
+
 @phase_app.command("accept")
 def phase_accept(phase_id: str) -> None:
     """Accept a reviewed phase."""
@@ -2347,6 +2359,7 @@ def phase_accept(phase_id: str) -> None:
         report = accept_phase(Path.cwd(), phase_id)
         typer.echo(f"Accepted phase {phase_id}")
         _echo_unverified_closes(phase_id, report.snapshot)
+        _echo_empty_checks(phase_id, report.snapshot)
         if report.warning:
             typer.echo(report.warning, err=True)
         if report.completion_note:
