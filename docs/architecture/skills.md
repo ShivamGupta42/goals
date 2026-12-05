@@ -97,8 +97,24 @@ flowchart TB
 
 ## Who points the agent at a skill
 
-The engine does not attach skills to the four default phases. The pointers live
-in the slash-command text:
+For the four default phases, `goals next` names the skill to load.
+`PHASE_SKILLS` in `src/goals/phase_skills.py` is the one table:
+
+| Phase | Load now | Load later in the phase |
+|---|---|---|
+| P1 Confirm | `goals-discovery` | `goals-test`, when writing the criteria |
+| P2 Inspect | `goals-plan` | none |
+| P3 Execute | `goals-build` | `goals-test`, when writing the checks |
+| P4 Review | `goals-review` | `goals-test`, when testing that the checks catch bugs |
+
+`skills_for_phase` names each skill the way the agent can load it. For Claude
+Code that is `goals:NAME` with the Skill tool. For Codex it is `$NAME`, with the
+`SKILL.md` path as a fallback. The text prompt carries a "Load the ... skill
+now" line, and `goals next --json` has a `skills` list. A hand-built loop phase
+gets no skill line, even when it reuses an id such as `P1`.
+
+The slash-command text names the same skills, plus the two that belong to no
+phase:
 
 | Command | File | Skills it names |
 |---|---|---|
@@ -138,6 +154,7 @@ dashboard.
 | Skill files | `skills/*/SKILL.md` | frontmatter `name` and `description` only |
 | Shared unattended section | `skills/README.md` | between the `unattended-block` markers |
 | Bundled into the wheel | `pyproject.toml` | `[tool.hatch.build.targets.wheel.force-include]` |
+| Skill per phase | `src/goals/phase_skills.py` | `PHASE_SKILLS`, `skills_for_phase` |
 | Bundled folder lookup | `src/goals/skill_discovery.py` | `bundled_skills_root` |
 | Discovery | `src/goals/skill_discovery.py` | `discover_skills` |
 | Install copies | `src/goals/skill_discovery.py`, `src/goals/setup.py` | `install_bundled_skills`, `_install_skills` |

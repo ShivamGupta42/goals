@@ -130,6 +130,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `capabilities.py` | features | capabilities | Compares what the goal needs (browser, skill, tool, service) with what is installed. |
 | `skill_discovery.py` | features | skills | Finds `SKILL.md` files in the agents' skill folders and the bundled skills; installs bundled skills. |
 | `skill_capabilities.py` | features | skills | The skill capability report, and quarantining a skill. |
+| `phase_skills.py` | features | skills | `PHASE_SKILLS`, the one table of which bundled skill each standard phase loads, and how to name it for Claude Code or Codex. |
 | `adapter_inventory.py` | features | agent tools | Detects the Claude Code and Codex command-line tools and builds a tool-health report. |
 | `adapters.py` | features | agent tools | `goals adapter check`, and a helper that builds the native prompt. |
 | `tools.py` | features | tool health | The tool-health report; can record it as an event. |
