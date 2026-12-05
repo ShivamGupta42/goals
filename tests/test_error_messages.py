@@ -6,10 +6,12 @@ import pytest
 from goals import runtime
 from goals.cli import _phase_or_error
 from goals.git_ops import (
+    NO_CARRY_OVER,
     create_worktree,
     current_branch,
     git_root,
     goal_worktrees,
+    goals_in,
     require_clean_repo,
 )
 from goals.models import GoalSnapshot, Phase, WorktreeLease
@@ -35,8 +37,20 @@ def test_git_root_outside_a_repo_raises_clear_goals_error(tmp_path: Path, monkey
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    with pytest.raises(GoalsError, match="Not inside a git repository"):
+    with pytest.raises(GoalsError, match="Not inside a git repository") as exc:
         git_root(sandbox)
+    # Says how to run goals from the repo in the one call that works.
+    assert f"`cd <repo> && goals <command>` ({NO_CARRY_OVER})" in str(exc.value)
+
+
+def test_an_existing_worktree_is_pointed_at_in_the_one_call_form(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    existing = tmp_path / "repo-demo"
+    existing.mkdir()
+    with pytest.raises(GoalsError) as exc:
+        create_worktree(repo, "demo", "Demo")
+    assert f"`{goals_in(existing, 'goals next')}`" in str(exc.value)
 
 
 def test_no_active_goal_suggests_goals_start(tmp_path: Path) -> None:
@@ -46,6 +60,7 @@ def test_no_active_goal_suggests_goals_start(tmp_path: Path) -> None:
     message = str(exc.value)
     assert "No active goal" in message
     assert "goals start" in message
+    assert f"`cd <worktree> && goals next` ({NO_CARRY_OVER})" in message
 
 
 def test_no_active_goal_points_at_the_goal_worktree(tmp_path: Path, monkeypatch) -> None:
@@ -59,6 +74,9 @@ def test_no_active_goal_points_at_the_goal_worktree(tmp_path: Path, monkeypatch)
     message = str(exc.value)
     assert str(fake_worktree) in message
     assert "cd " in message and "worktree" in message.lower()
+    # The one call that works from the base checkout, not a bare `cd` to run next.
+    assert goals_in(fake_worktree, "goals <command>") in message
+    assert NO_CARRY_OVER in message
 
 
 def test_goal_worktrees_finds_worktree_holding_state(tmp_path: Path) -> None:

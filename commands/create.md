@@ -7,8 +7,12 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
 
 1. Run `goals start "$ARGUMENTS" --agent claude`. On `main`/`master` this creates
    an isolated worktree (it prints the path); on a feature branch it may work
-   in place. **Do all work for this goal in the path it printed** — if it created
-   a worktree, run commands and edit files there; the user never has to `cd`.
+   in place. **Do all work for this goal in the path it printed.** If it created
+   a worktree, run each Goals command as one call, for example
+   `cd <path> && goals check` (a separate `cd` does not carry over to the next command). Run git as
+   `git -C <path> <args>` in a call of its own, because Claude Code refuses a call
+   with both a `cd` and git. Edit files by absolute path, and write the evidence
+   file with the Write tool, not a shell heredoc. The user never has to `cd`.
 2. **Understand the goal first — phase one.** Load the `goals:goals-discovery`
    skill with the Skill tool and follow it. Before
    framing or building, start from the user's **pain points and friction** (not
@@ -32,7 +36,7 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    phases themselves.) Record the goal-level breakdown so the user can trace the
    framing: `goals assess breakdown --file breakdown.json` (problem, whys,
    sub-problems). Skip only if the goal is trivial and unambiguous.
-4. Run `goals next --agent claude` (from that path) and follow the phase loop it
+4. Run `cd <path> && goals next --agent claude` (one call, from that path) and follow the phase loop it
    prints: work only the current phase, and load the skill it names with the Skill
    tool first (`goals:goals-plan` in P2 Inspect), then record evidence with
    `goals phase evidence <PHASE> --file <evidence.json>`, run

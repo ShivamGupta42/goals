@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from goals.git_ops import untracked_paths
+from goals.git_ops import NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     active_goal_dir,
     create_goal,
@@ -208,6 +208,19 @@ def test_start_message_names_the_files_left_behind(tmp_path: Path) -> None:
 
     assert "Not copied into the new folder" in text
     assert "notes.txt" in text and "docs/plan.md" in text
+
+
+def test_start_message_prints_the_one_call_form_for_a_worktree(tmp_path: Path) -> None:
+    _git_repo(tmp_path)
+
+    report = start_workflow("one call form", tmp_path, agent="claude", workspace="worktree")
+    text = render_start_workflow(report)
+    worktree = report.snapshot.topology.worktree_path
+
+    assert f"`{goals_in(worktree, 'goals next --agent claude')}`" in text
+    assert NO_CARRY_OVER in text
+    assert f"`{git_in(worktree)} <args>`" in text
+    assert "`cd` there yourself" not in text
 
 
 def test_start_message_has_no_left_behind_line_on_a_clean_tree(tmp_path: Path) -> None:

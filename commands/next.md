@@ -8,6 +8,10 @@ Advance the active Goals goal.
    acceptance criteria. Work **only** the current phase. It also names the
    skill to load for this phase: load it with the Skill tool before you start
    (`goals next --json` lists them under `skills`).
+   Run each Goals command as one call, for example `cd <goal folder> && goals check` (a separate
+   `cd` does not carry over to the next command). Run git as `git -C <goal folder> <args>`
+   in a call of its own, because Claude Code refuses a call with both a `cd` and git.
+   No `$var` or `( )` groups; write evidence with the Write tool, not a heredoc.
 2. **Assess the phase before building** (PACERS). In P2 Inspect, load the
    `goals:goals-plan` skill with the Skill tool and follow it in full; the old
    name `goals-problem-solving` now means `goals-plan`.

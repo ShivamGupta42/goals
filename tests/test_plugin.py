@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 from goals.agent_hooks import session_start_payload, stop_payload
 from goals.checkpoint_workflows import record_checkpoint
 from goals.cli import app
+from goals.git_ops import NO_CARRY_OVER, git_in, goals_in
 from goals.models import CheckpointKind, CheckpointStatus, Event, EventType, GoalStatus
 from goals.portability import render_context_block
 from goals.runtime import create_goal, load_active_snapshot
@@ -301,6 +302,10 @@ def test_session_in_base_checkout_is_pointed_at_the_goal_in_a_worktree(tmp_path:
     assert "build the real thing" in context
     assert f"Goal folder: {live}" in context
     assert "Waiting on:" in context
+    # The one call that works for `goals`, and git without a `cd` in front of it.
+    assert f"`{goals_in(live, 'goals <args>')}`" in context
+    assert f"`{git_in(live)} <args>`" in context
+    assert f"`{goals_in(live, 'goals next --agent claude')}` ({NO_CARRY_OVER})" in context
     # Goal first, next action last (a long block loses its middle).
     assert context.index("build the real thing") < context.index("Waiting on:")
     assert context.rstrip().splitlines()[-1].startswith("Next:")
@@ -351,6 +356,7 @@ def test_several_live_goals_are_listed_and_the_user_is_asked_which(tmp_path: Pat
     assert "goals:context:start" not in context  # no single goal is named as the active one
     last = context.rstrip().splitlines()[-1]
     assert last.startswith("Next:") and "ask the user which" in last
+    assert f"`cd <folder> && goals next --agent claude` ({NO_CARRY_OVER})" in last
     # Re-injected after every /compact: must not interrupt work already settled in the chat.
     assert "already" in last
 

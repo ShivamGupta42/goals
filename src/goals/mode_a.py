@@ -6,6 +6,7 @@ from typing import Literal
 
 from goals.adapter_inventory import check_adapter
 from goals.criteria import criterion_refs
+from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in
 from goals.memory import derive_memory_suggestions, load_memory, render_memory_suggestions
 from goals.models import Evidence, GoalSnapshot, ModeAPlan, Phase, Verification
 from goals.phase_skills import render_skill_line, skills_for_phase
@@ -151,6 +152,8 @@ State files:
 - Evidence draft: `{plan.evidence_file}`
 - Portable spec: `{snapshot.topology.worktree_path}/.goals/GOAL.md` (+ `goal-state.json`)
 
+Running commands: {command_rules(snapshot.topology.worktree_path)}
+
 Current phase: {plan.current_phase} - {plan.phase_title}
 Phase goal: {plan.phase_goal}
 {skill_block}
@@ -233,6 +236,25 @@ NOTE_STEP = (
     '"the next step"` (add `--tried "…"` or `--question "…"`, up to 3 each, 200 characters '
     "per field), so a fresh session starts where you left off."
 )
+
+
+def command_rules(worktree: str | Path) -> str:
+    """How to run commands in the goal worktree so the agent's shell does not refuse them.
+
+    Claude Code refuses a command that changes folder before running git, `sh -c`,
+    `env -C`, a command with a variable or a `( )` group it cannot check, and a heredoc
+    holding JSON. Goals cannot allow any of these, so the handoff steers around them: one
+    `cd <worktree> && goals ...` call for `goals`, `git -C` for git. Shown after the
+    worktree path in both the short and the full handoff.
+    """
+    return (
+        "Run each `goals` command as one call from the goal worktree: "
+        f"`{goals_in(worktree, 'goals <args>')}` ({NO_CARRY_OVER}). Run tests the same way: "
+        f"`{goals_in(worktree, 'python3 -m pytest -q')}`. Run git as "
+        f"`{git_in(worktree)} <args>` {GIT_ALONE}. Use absolute paths for files, and skip "
+        "`VAR=x` prefixes, `$var`, `( )` groups, `sh -c` and `env -C`. Create the evidence "
+        "file with your file-writing tool, not a shell heredoc."
+    )
 
 
 def _left_off_block(lines: list[str] | None) -> str:
@@ -318,6 +340,7 @@ Evidence JSON shape:
 ```
 
 Paths above are relative to the goal worktree: {worktree}
+{command_rules(worktree)}
 For the complete protocol (architecture, merge, permission, source, and memory gates, plus the \
 portable cross-agent handoff), run `goals next --full`. For a plain-language status any time, run \
 `goals check`.

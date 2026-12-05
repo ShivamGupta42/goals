@@ -56,8 +56,8 @@ Step by step:
 4. **`claim_worktree`** (`src/goals/runtime.py`) finds the goal folder
    (`active_goal_dir` looks for `.agent-workflow/goals/*/` in this checkout),
    checks the folder still exists, and checks that git is on the goal's branch.
-   If you ran it from the base checkout, the error names the worktree to `cd`
-   into.
+   If you ran it from the base checkout, the error names the worktree and prints
+   the one-call form to run there, `cd <worktree> && goals <command>`.
 5. **`emit_dashboard`** (`src/goals/projections.py`) replays the log, writes the
    goal's own `architecture.md`, runs the read-only health checks
    (`build_goal_health` in `src/goals/health.py`: capabilities, architecture
