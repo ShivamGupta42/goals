@@ -1,0 +1,208 @@
+# Goal lifecycle: phases, gates and caps
+
+[Back to the overview](../architecture.md)
+
+Every goal moves through phases. A new goal gets four default phases, built by
+`default_phases` in `src/goals/runtime.py`:
+
+| Title in the code | Id | Short name |
+|---|---|---|
+| Confirm outcome and plan | P1 | Confirm |
+| Inspect project and choose approach | P2 | Inspect |
+| Execute the core change | P3 | Execute |
+| Review, explain, and close | P4 | Review |
+
+A loop design (`goals start --loop` or `goals loop activate`) can replace these
+four with its own phases. Rules below that say "the first phase" mean whatever
+phase comes first, not the id `P1`.
+
+## How to read this
+
+- A state is where the goal (or one phase) is now. An arrow is what moves it,
+  labelled with the event written to the log or the command that writes it.
+- Nothing here is held in memory between commands. Each command replays the
+  event log into a snapshot (see [storage and events](storage-and-events.md)),
+  so "the state" is always what the log says.
+
+## 1. The goal, phase by phase
+
+```mermaid
+stateDiagram-v2
+    [*] --> P1: goals start writes goal_created
+    P1: P1 Confirm
+    P2: P2 Inspect
+    P3: P3 Execute
+    P4: P4 Review
+    Complete: Goal complete
+    P1 --> P2: phase_accepted P1
+    P2 --> P3: phase_accepted P2
+    P3 --> P4: phase_accepted P3
+    P4 --> Complete: phase_accepted P4
+    P2 --> P1: discovery_revised
+    P3 --> P1: discovery_revised
+    P4 --> P1: discovery_revised
+    Complete --> P1: discovery_revised
+    Complete --> [*]
+```
+
+- **The current phase is computed, not stored by hand.** After each accept,
+  `derive_snapshot` sets it to the earliest phase still waiting for acceptance
+  (`_next_pending_phase_id` in `src/goals/storage.py`). When none is left, the
+  goal's status becomes `complete`. The phase commands (evidence, verify,
+  review, accept) do not refuse a later phase; the order comes from
+  `goals next`, which always hands over the current phase.
+- **A Discovery revision sends the goal back to the first phase.**
+  `goals assess revise --reason ...` writes `discovery_revised`. On replay
+  (`_apply_discovery_revision`), every phase loses its reviews, the first phase
+  goes back to in progress and must be confirmed with you again, and any later
+  phase that was accepted drops back to needing review. Until the first phase is
+  accepted again, `revision_blocks` in `src/goals/gates.py` refuses to review or
+  accept any later phase.
+
+## 2. Inside one phase: from building to accepted
+
+```mermaid
+stateDiagram-v2
+    [*] --> Building
+    Building --> Recorded: goals phase evidence
+    Recorded --> Verified: goals phase verify
+    Verified --> Verified: verify again
+    Recorded --> Review: goals phase review
+    Verified --> Review: goals phase review
+    state Review <<choice>>
+    Review --> Passed: PASS
+    Review --> Building: FAIL, under the cap
+    Review --> Blocked: BLOCKED, failed reviews reached the cap
+    Review --> Waiting: NEEDS_HUMAN, a required checkpoint waits on the user
+    Waiting --> Building: the user replies and the checkpoint is closed
+    Blocked --> Building: only after help, the engine does not lock the phase
+    Passed --> Recorded: new evidence clears the pass
+    Passed --> Accepted: goals phase accept
+    Accepted --> [*]
+```
+
+The stored phase status is simpler than this picture. `derive_snapshot` only
+ever sets four values:
+
+| Stored status | Set by |
+|---|---|
+| `pending` | the start value of every phase |
+| `in_progress` | `phase_started`, or the first phase after a Discovery revision |
+| `needs_review` | `phase_evidence`, or an accepted later phase after a Discovery revision |
+| `accepted` | `phase_accepted` |
+
+Review verdicts (`PASS`, `FAIL`, `BLOCKED`, `NEEDS_HUMAN`) are not a status. They
+are kept in the phase's list of reviews, and two events empty that list:
+recording evidence and running the checks. So a pass always belongs to the
+evidence and check results that exist right now.
+
+`PhaseStatus.BLOCKED` and the goal statuses `failed` and `paused` are defined in
+`src/goals/models.py`, but no event sets them today. The goal status `blocked`
+is set only by a `decision_requested` event, and no current command writes that
+event; older logs may still hold one.
+
+## The gates that move a phase
+
+**Review** (`run_gate` in `src/goals/runtime.py`, which calls `review_phase` in
+`src/goals/gates.py`) checks, in this order:
+
+1. A Discovery revision is still open and this is not the first phase: refused
+   with an error, no review is recorded.
+2. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
+   on the user, otherwise `FAIL` (or `BLOCKED` at the cap).
+3. No evidence recorded: `FAIL` (or `BLOCKED`).
+4. The evidence is not proven by execution: `FAIL` (or `BLOCKED`). See
+   [proof](proof.md) for the exact findings.
+5. Otherwise `PASS`.
+
+**Accept** (`transition_phase(..., "accept")` in `src/goals/runtime.py`)
+refuses unless all of these hold:
+
+1. No open Discovery revision blocks this phase.
+2. Every required checkpoint is passed or waived.
+3. The latest review is `PASS`.
+4. Every load-bearing assumption and every `--proof auto` desired property bound
+   to this phase has an automated check that ran and passed. This catches one
+   bound to the phase after its review passed.
+5. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
+   was closed on a reply the hook recorded (see below).
+
+## The failed-review cap
+
+Without a cap, an agent could loop on review, fix, review forever. Two pieces
+share one number, `GOALS_MAX_PHASE_ATTEMPTS` (default 3, read by
+`resolve_max_phase_attempts` in `src/goals/runtime.py`; a missing, non-number or
+zero value falls back to 3, so a typo never turns the cap off).
+
+- **The gate** counts this phase's failed reviews in the event log since the
+  phase was last accepted (`_failed_review_count`). It counts from the log
+  because new evidence empties the phase's review list, which would otherwise
+  reset the count every round. `PASS` and `NEEDS_HUMAN` are not failures. The
+  review that would be failure number 3 (with the default cap) is recorded as
+  `BLOCKED` instead of `FAIL` (`_blocked_after_cap`). A later review can still
+  pass if the proof is fixed.
+- **The Stop hook** (only with `GOALS_ENFORCE` set) reads the phase's current
+  review list instead. It stops holding the agent in the session when the latest
+  review is `BLOCKED`, or when the latest is `FAIL` and either its attempt number
+  or the number of `FAIL` reviews in the list has reached the cap
+  (`_circuit_breaker_tripped` in `src/goals/agent_hooks.py`). A latest `PASS`
+  never trips it. See [hooks](hooks.md).
+
+The `/goals:next` command text adds a working rule on top: when a review prints
+`BLOCKED`, stop, record a checkpoint for the user, and do not retry.
+
+## The first phase needs your yes
+
+The first phase is where you confirm that the goal is the right one.
+
+- The first `goals assess pain` or `goals assess want` creates a required
+  checkpoint named `alignment` of kind `understanding` on the first phase
+  (`_ensure_alignment_check` in `src/goals/cli.py`). It belongs to you: the
+  agent cannot close it on its own.
+- The agent asks you by recording it with `--status needs_user`. That stamps
+  when (and, in Claude Code, in which session) it was asked.
+- To close it, the UserPromptSubmit hook must have saved one of your replies
+  after the question went out (`_closing_provenance` in `src/goals/checkpoint_workflows.py`). On a
+  host with no reply hook, `--unverified` closes it, and it is labelled "not
+  verified" everywhere it is shown.
+
+## `GOALS_UNATTENDED`: a run with nobody watching
+
+Set `GOALS_UNATTENDED` to any non-empty value (read only by `unattended_run` in
+`src/goals/gates.py`). Two rules get stricter:
+
+| Rule | Normal run | With `GOALS_UNATTENDED` |
+|---|---|---|
+| What covers an acceptance criterion at review | an `auto` check that ran and passed, or any `manual`, `production` or `waived` entry that states why | only an `auto` check that ran and passed (`_verification_counts_as_coverage`) |
+| Accepting the first phase | the usual accept rules | also needs a user checkpoint whose closing cites a reply the hook saved; one closed with `--unverified` does not count (`unattended_confirmation_blocks`) |
+
+`goals check` uses the same flag when it previews review findings
+(`analyze_goal_issues` in `src/goals/issues.py`). What it does not catch: an
+automated check whose command always succeeds still passes.
+
+## Box to file and function
+
+| Box or rule | File | Function |
+|---|---|---|
+| Default phases | `src/goals/runtime.py` | `default_phases` |
+| Phase status changes | `src/goals/storage.py` | `derive_snapshot`, `_next_pending_phase_id` |
+| Discovery revision | `src/goals/storage.py`, `src/goals/gates.py` | `_apply_discovery_revision`, `revision_blocks` |
+| Review | `src/goals/runtime.py`, `src/goals/gates.py` | `run_gate`, `review_phase` |
+| Accept | `src/goals/runtime.py` | `transition_phase` |
+| Failed-review count and cap | `src/goals/runtime.py`, `src/goals/gates.py` | `_failed_review_count`, `resolve_max_phase_attempts`, `_blocked_after_cap` |
+| Stop-hook breaker | `src/goals/agent_hooks.py` | `_circuit_breaker_tripped` |
+| Alignment checkpoint | `src/goals/cli.py`, `src/goals/checkpoint_workflows.py` | `_ensure_alignment_check`, `record_checkpoint`, `_closing_provenance` |
+| Checkpoint rules | `src/goals/checkpoints.py` | `phase_checkpoint_blockers`, `checkpoint_waits_on_user` |
+| Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
+
+## Terms
+
+- **Checkpoint**: a named point inside a phase that must be passed or waived,
+  for example "the user confirmed the plan". Required checkpoints block review
+  and accept.
+- **Load-bearing assumption**: an assumption recorded with
+  `goals assess assume ... --depends`. The phase needs an automated check that
+  would fail if the assumption were false.
+- **Desired property**: something you want the result to be, recorded with
+  `goals assess want`. With `--proof auto` a check must prove it; with
+  `--proof user` you judge it on a checkpoint.

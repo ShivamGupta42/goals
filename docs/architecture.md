@@ -1,202 +1,107 @@
-# How Goals works — architecture
+# How Goals works: architecture
 
-Four diagrams that explain Goals to a newcomer. Every node maps to a real module
-in `src/goals/`, a real `goals` command, or a real file in `registries/` /
-`.claude-plugin/`. GitHub renders Mermaid natively, so these display inline.
+Goals runs the workflow; your AI agent does the work. Goals is a Python CLI
+(`goals`) plus a plugin for Claude Code. It keeps each goal's plan, decisions
+and proof in plain files in your repository, and it accepts a step only after
+the engine itself has run the checks for it.
 
-> Honest line: **Goals runs the workflow; your AI does the work.** The agent
-> executes each step; Goals keeps the plan, the decisions, and the proof.
+This page is the map. Each topic has its own page under
+[`architecture/`](architecture/), with diagrams, a plain-English guide to
+reading them, and a table from each box to the file and function behind it.
 
----
-
-## 1. System architecture (what's in the box)
-
-A small Python CLI + a Claude Code / Codex plugin, sitting over plain files you
-own. No server, no database.
+## The whole system on one screen
 
 ```mermaid
----
-config:
-  theme: default
----
 flowchart TB
-    user([You — plain English goal])
-    agent([Your AI agent<br/>Claude Code / Codex])
-
-    subgraph plugin["Plugin surface (.claude-plugin/, commands/, hooks/, skills/)"]
-        cmds["/goals:create · /goals:import<br>/goals:next · /goals:check · /goals:diagram"]
-        sk["bundled skills/<br>SKILL.md files"]
-    end
-
-    subgraph cli["Goals CLI (src/goals/, entrypoint cli.py)"]
-        runtime["runtime.py<br/>orchestration"]
-        gates["gates.py + rubric.py<br/>executed-proof gate"]
-        skill["skill_discovery.py<br/>skill_capabilities.py"]
-        cap["capabilities.py<br/>capability-gap (Trust V1)"]
-        loopimport["loop_catalog.py<br/>loop import adapters"]
-        journey["journey.py + decisions.py<br/>building journey (PACERS)"]
-        mem["user_memory.py<br/>goal-execution memory"]
-        stop["agent_hooks.py + token_budget.py<br/>enforced stop gate"]
-        port["portability.py<br/>cross-agent spec"]
-        merge["merge_readiness.py<br/>git_ops.py"]
-        dash["dashboard.py<br/>human-readable HTML"]
-    end
-
-    subgraph state["File-backed state (in your repo, you own it)"]
-        goalstate[".goals/GOAL.md<br/>.goals/goal-state.json"]
-        wf[".agent-workflow/goals/&lt;slug&gt;/<br/>evidence-*.json · events.jsonl<br/>dashboard.html · architecture.md · HANDOFF.md"]
-        usermem["~/.goals/user/<br/>preferences.md · observations.md<br/>(private, hand-editable)"]
-    end
-
-    subgraph reg["registries/ (declarative config)"]
-        regfiles["profiles · permissions<br/>adapters · gates · agents"]
-    end
-
-    user --> agent --> plugin --> cli
-    user -.terminal.-> cli
-    cli --> state
-    cli --> reg
-    skill --> sk
-    dash --> goalstate
-    mem --> usermem
-    runtime --> gates & skill & cap & loopimport & journey & mem & stop & port & merge & dash
+    you(["You"])
+    agent(["Agent tool<br/>Claude Code or Codex"])
+    plugin["Plugin<br/>slash commands, skills, hooks"]
+    cli(["goals CLI<br/>src/goals/cli.py"])
+    wf["Workflows<br/>start, next, phase steps, check"]
+    core["Core<br/>event log, review gate"]
+    log["events.jsonl<br/>the record, append-only"]
+    derived["Derived files<br/>goal.json, HANDOFF.md, dashboard, .goals"]
+    mem["Private memory<br/>~/.goals/user"]
+    reg["registries/<br/>permissions, profiles"]
+    you -->|"goal, replies, yes"| agent
+    agent --> plugin
+    agent -->|"runs the CLI"| cli
+    plugin -->|"hooks"| cli
+    cli --> wf --> core --> log
+    log --> derived
+    wf --> mem
+    core -.-> reg
 ```
 
-**Why it's shaped this way:** state lives in *your* repo as plain files, so a goal
-survives `/clear`, a new session, or even a different agent. The registries make
-behaviour declarative; the plugin is just a thin command surface over the CLI.
+How to read it: you talk to your agent tool. The agent reads the plugin's
+command text and runs `goals` commands; the plugin's hooks also call `goals`.
+Every change to a goal is one new line in its event log, and every other file
+(the snapshot, the handoff note, the dashboard, the portable `.goals/` copy) is
+rebuilt from that log.
 
----
+Four ideas carry the design:
 
-## 2. The goal lifecycle (start → done)
+1. **The log is the record.** `events.jsonl` is only ever appended to; the
+   current state is rebuilt by replaying it. A goal survives `/clear`, a new
+   session, or a different agent.
+2. **Proof is run, not reported.** The agent declares checks;
+   `goals phase verify` runs them and stores the real exit codes; the review
+   passes only on checks that ran and passed.
+3. **Your yes is recorded, not claimed.** A hook saves what you type, and the
+   first phase can close only on a reply it recorded (or a check labelled "not
+   verified").
+4. **Limits are plain code.** An opt-in Stop hook keeps the agent working, and
+   hands control back after too many failed reviews or a token budget. No model
+   judges anything.
 
-The loop every goal runs through. PACERS (Pause, Assess, Choose, Execute, Review,
-Systemize) is recorded as a readable *building journey*; a phase is accepted only
-after its checks **actually run**.
+## Reading order
 
-```mermaid
----
-config:
-  theme: default
----
-flowchart TD
-    start["goals start 'a goal'<br/>isolated worktree on main"] --> assess
+1. [System context](architecture/system-context.md): you, the agent tool, the
+   plugin, the CLI, the files on disk, registries and private memory.
+2. [Module map](architecture/module-map.md): the 60-odd modules in `src/goals/`,
+   grouped into six layers, with arrows checked against the real imports.
+3. [Goal lifecycle](architecture/goal-lifecycle.md): phases P1 Confirm, P2
+   Inspect, P3 Execute and P4 Review, the gates between them, the failed-review
+   cap and `GOALS_UNATTENDED`.
+4. [Storage and events](architecture/storage-and-events.md): what lives in
+   `.goals/` and `.agent-workflow/goals/<id>/`, the 20 event types, and how the
+   state, `HANDOFF.md` and the brief are rebuilt.
+5. [Proof](architecture/proof.md): evidence, verify, review, accept.
+6. [Hooks](architecture/hooks.md): SessionStart, UserPromptSubmit and Stop as
+   sequence diagrams.
+7. [Skills](architecture/skills.md): which skill serves which phase, and how
+   each one reaches the agent.
+8. [Decisions, permissions and memory](architecture/decisions-and-memory.md):
+   when the agent must ask you, and what Goals remembers about you.
+9. [Runner and bench](architecture/runner-and-bench.md): the headless session
+   starter and the test bench, with what is built and what is planned.
+10. [Walkthrough of `/goals:next`](architecture/walkthrough-next.md): one path
+    through the code, file by file.
 
-    subgraph assess["Assess — PACERS (goals assess)"]
-        bd["breakdown: problem → sub-problems"]
-        asm["assumptions: the load-bearing ones"]
-        bd --> asm
-    end
+For behaviour details (the memory loop, handoff notes, the Stop gate) see
+[`subsystems.md`](subsystems.md).
 
-    assess --> loop
-
-    subgraph loop["Phase loop (repeat per phase)"]
-        direction TB
-        nextp["goals next → current phase + acceptance"]
-        build["agent builds ONLY this phase"]
-        ev["goals phase evidence<br/>runnable checks per criterion + assumption"]
-        verify{"goals phase verify<br/>checks executed, real exit codes"}
-        review{"goals phase review<br/>proof, not narration"}
-        accept["goals phase accept"]
-        nextp --> build --> ev --> verify
-        verify -- "any check fails" --> build
-        verify -- "all pass" --> review
-        review -- "fail" --> build
-        review -- "pass" --> accept
-        accept --> nextp
-    end
-
-    loop --> finish["goals finish<br/>closeout + portable spec"]
-
-    brief["goals check / goals brief<br/>plain-language status"] -.reads.-> loop
-    dash["goals view → dashboard.html"] -.renders.-> loop
-```
-
-**The differentiator:** between `verify` and `accept`, the engine *runs* your
-checks and records real exit codes (`gates.py`). A passing result can't be
-asserted by the agent — it has to be earned.
-
-A real completed goal's dashboard, showing the building journey:
+A real goal's dashboard, showing its building journey:
 
 ![Goal dashboard](assets/dashboard-hero.png)
 
----
+## Checking and rendering the diagrams
 
-## 3. Skill-first discovery + capability-gap (Trust V1)
+The diagrams are Mermaid code blocks. GitHub draws them when it shows the
+Markdown, so there are no image files to keep in sync.
 
-Before working, Goals checks it actually *has* the skills/tools a goal needs.
-
-```mermaid
----
-config:
-  theme: default
----
-flowchart LR
-    goal[Goal + phase text] --> infer["capabilities.py<br/>infer needs (e.g. browser/UI)"]
-    subgraph disc["skill_discovery.py"]
-        scan["scan SKILL.md files"]
-        roots["agent skill roots<br/>+ bundled skills/ (in wheel)"]
-        scan --> roots
-    end
-    infer --> compare{"compare needs<br/>vs discovered skills"}
-    disc --> compare
-    compare -- missing --> gapM["report: missing skill"]
-    compare -- "bundled, not installed" --> gapB["report: install it"]
-    compare -- "wrong agent" --> gapW["report: wrong agent"]
-    compare -- "all covered" --> ok["proceed"]
-    gapM & gapB & gapW --> surface["surfaced in:<br/>goals issues · brief · check<br/>dashboard · next --full"]
-```
-
-**Why it matters:** an agent that starts a UI task with no browser skill wastes a
-session. Goals catches the gap up front and tells you, in plain language, what's
-missing (`goals capability check`).
-
----
-
-## 4. The portability layer (why a goal outlives one session)
-
-Native agents own the fast inner loop but their goal/task primitives are
-vendor-locked and short-lived. Goals owns the durable, portable state.
-
-```mermaid
----
-config:
-  theme: default
----
-flowchart TB
-    subgraph native["Native agent (vendor-locked, short-lived)"]
-        loopN["inner loop: edit, run, test"]
-    end
-    subgraph goals["Goals (durable, portable, in your repo)"]
-        spec[".goals/ portable spec<br/>goals export"]
-        emit["goals emit → native /goal stop-condition"]
-        ctx["goals context sync<br/>AGENTS.md / CLAUDE.md blocks"]
-        stopgate["agent_hooks.py<br/>enforced Stop hook (GOALS_ENFORCE)"]
-        adapt["adapters.py + registries/adapters.yml<br/>claude · codex"]
-    end
-    loopN <-->|"goals next handoff"| adapt
-    spec --> emit --> loopN
-    stopgate -.->|"halts on token budget or failed-review cap"| loopN
-    ctx --> native
-    spec -.survives /clear, new session, agent switch.-> spec
-```
-
-**The wedge in one sentence:** your agent forgets the plan on `/clear`; Goals
-keeps the goal, the decisions, and the evidence in files you own — and any agent
-can pick the goal back up.
-
----
-
-## Regenerating the diagrams
-
-The Mermaid blocks above are the source of truth. To re-render the static SVGs in
-[`assets/`](assets/):
+To render them on your own machine (for example to catch a syntax error before
+you push), point the Mermaid CLI at a page and an output folder outside the
+repo:
 
 ```bash
-npx -y @mermaid-js/mermaid-cli -i docs/architecture.md -o docs/assets/architecture.svg
-# produces docs/assets/architecture-1.svg … architecture-4.svg (one per diagram)
+npx -y @mermaid-js/mermaid-cli -i docs/architecture/hooks.md -o /tmp/arch-check/hooks.md
 ```
 
-Every component above is verifiable against the codebase: each named module
-exists in `src/goals/`, each `goals` command exists in `goals --help`, and each
-registry file exists in `registries/`.
+It writes one SVG per diagram next to the output file and exits non-zero when a
+diagram does not parse. Do not commit the SVGs.
+
+`tests/test_architecture_docs.py` keeps these pages honest. It fails when a
+page names a `src/goals/` path that does not exist or a `goals` command that the
+CLI does not have, when a module in `src/goals/` is missing from the module
+map, or when the module map's layer arrows disagree with the real imports.

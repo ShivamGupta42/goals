@@ -90,9 +90,10 @@ proof — at a glance (click to view full size):
 
 <sub>Diagram source: [`docs/assets/lifecycle.mmd`](docs/assets/lifecycle.mmd) — regenerate with `npx -y @mermaid-js/mermaid-cli -i docs/assets/lifecycle.mmd -o docs/assets/lifecycle.png -b white -s 2`.</sub>
 
-See [**docs/architecture.md**](docs/architecture.md) for the full set: system
-architecture, the goal lifecycle, skill-first discovery + capability gaps, and the
-portability layer that lets a goal survive `/clear`.
+See [**docs/architecture.md**](docs/architecture.md) for how it is built: a
+one-screen overview, then a page each on the module map, the goal lifecycle,
+storage and events, proof, hooks, skills, decisions and memory, the runner and
+test bench, and a walkthrough of `/goals:next`.
 
 ## Get started
 

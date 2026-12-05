@@ -1,0 +1,196 @@
+# Hooks: SessionStart, UserPromptSubmit and Stop
+
+[Back to the overview](../architecture.md)
+
+A hook is a command the agent tool runs at a fixed moment. Goals uses three,
+all declared in `hooks/hooks.json`. Each runs
+`scripts/plugin-bootstrap.sh hooks <name>`, which installs the CLI on first use
+and then runs `goals hooks session-start`, `goals hooks user-prompt` or
+`goals hooks stop`. The logic for all three is in `src/goals/agent_hooks.py`.
+
+Two rules hold for every hook:
+
+- **Fail open.** Any error means "do nothing": no context added, no reply
+  recorded, the stop allowed. The bootstrap script also exits 0 for hooks, so
+  an old or broken CLI can never block your prompt.
+- **No model calls.** Each hook reads files and decides with plain code.
+
+## How to read this
+
+These are sequence diagrams. Time runs downward. Each column is a program or a
+file; each arrow is a call, a read or a write. `alt` boxes show branches.
+
+## 1. SessionStart: tell the agent which goal it is in
+
+Runs whenever Claude Code fires SessionStart (the hook has no filter, so that
+includes a new session, a resume, `/clear` and a compaction). It adds a short
+block to the conversation: the goal, its current phase, the top of
+`HANDOFF.md`, and what to do next.
+
+```mermaid
+sequenceDiagram
+    participant CC as Claude Code
+    participant CLI as goals hooks session-start
+    participant AH as agent_hooks.session_start_payload
+    participant Own as this folder's goal
+    participant Other as other worktrees
+    participant HF as HANDOFF.md
+    CC->>CLI: run the hook
+    CLI->>AH: session_start_payload(cwd)
+    AH->>Own: load_active_snapshot
+    alt own goal is active or blocked
+        AH->>AH: render_context_block plus Waiting on and Next lines
+        AH->>HF: handoff_excerpt, read only
+    else no goal here, or it is finished
+        AH->>Other: list git worktrees, replay each goal
+        alt exactly one goal in progress
+            AH->>AH: the same block, naming that goal's folder
+            AH->>HF: handoff_excerpt
+        else several in progress
+            AH->>AH: list up to 5 and ask which one
+        else none
+            AH-->>CLI: empty, nothing is added
+        end
+    end
+    AH-->>CLI: JSON with hookSpecificOutput.additionalContext
+    CLI-->>CC: printed on stdout
+```
+
+- The block is at most 2,200 characters once the handoff excerpt is added, and
+  the excerpt at most 1,200. The goal part is never cut; the excerpt shrinks or
+  is left out (`MAX_SESSION_START_CHARS`, `MAX_HANDOFF_EXCERPT_CHARS`).
+- When `HANDOFF.md` was written at a different event count than the log now
+  has, its first heading says "(may be out of date)".
+- The block always ends with the action: running `goals next --agent claude`,
+  or asking you the open question when a checkpoint is waiting on you.
+- It writes nothing. It does run git, to list the repo's worktrees, when the
+  session's own folder has no goal in progress.
+
+## 2. UserPromptSubmit: record your reply
+
+Runs every time you send a message. Its only job is to save your own words in
+any goal that is waiting on your answer, so a checkpoint can later cite the
+exact reply. It prints nothing (anything printed would be added to the
+conversation) and never blocks the prompt.
+
+```mermaid
+sequenceDiagram
+    participant You
+    participant CC as Claude Code
+    participant CLI as goals hooks user-prompt
+    participant AH as agent_hooks.record_user_prompt
+    participant GJ as goal.json
+    participant ES as EventStore
+    participant HF as HANDOFF.md
+    You->>CC: type a message
+    CC->>CLI: JSON on stdin with prompt, cwd, session_id
+    CLI->>AH: only if hook_event_name is UserPromptSubmit
+    alt GOALS_RUNNER_STEP is set
+        AH-->>CLI: record nothing
+    else the text is empty, a slash command, or a host notice
+        AH-->>CLI: record nothing
+    else
+        AH->>GJ: quick check, is any checkpoint waiting on the user
+        AH->>ES: replay each goal that might be waiting
+        AH->>AH: pick which goal gets this reply
+        AH->>ES: append user_message_recorded, actor user-prompt-hook
+        AH->>HF: rebuild, without moving the commit record
+    end
+```
+
+Which goals get the reply (`record_user_prompt`):
+
+1. Only goals that are active or blocked and have a checkpoint put to you.
+2. If a checkpoint was asked from this same Claude Code session, the reply goes
+   to the goals that asked it, wherever they are.
+3. Otherwise the nearest place decides: every waiting goal in this session's own
+   checkout; or, from a base checkout whose goals live in worktrees, a waiting
+   worktree goal only when it is the only one. With two it is unclear which
+   question you are answering, so the reply is recorded nowhere.
+
+Messages longer than 2,000 characters are clipped. A host notice is text the
+tool sends on its own, such as a background task reporting back
+(`is_automatic_notice` in `src/goals/checkpoints.py`).
+
+**`GOALS_RUNNER_STEP`.** A program that drives agent sessions for you would set
+this (any non-empty value) for those sessions. While it is set, the hook records
+nothing, because what such a runner types is never your answer and must not
+close your question. Today nothing in this repository sets it. The test bench
+removes it from each run's environment (`DROP_ENV` in `bench/run.py`), because
+the bench's scripted "yes" must be recorded like a real reply. See
+[runner and bench](runner-and-bench.md).
+
+## 3. Stop: keep the agent working, within limits
+
+Runs when the agent is about to end its turn. It is **off unless
+`GOALS_ENFORCE` is set** to a non-empty value. When on, it blocks the stop only
+while the current phase still has work for the agent, and two circuit breakers
+hand control back to you so the loop cannot run forever.
+
+```mermaid
+sequenceDiagram
+    participant CC as Claude Code
+    participant CLI as goals hooks stop
+    participant AH as agent_hooks.stop_payload
+    participant Log as the goal's event log
+    participant TR as session transcript
+    CC->>CLI: JSON on stdin with transcript_path, session_id
+    CLI->>AH: stop_payload(cwd, transcript_path, session_id)
+    alt GOALS_ENFORCE is not set
+        AH-->>CC: empty, the stop is allowed
+    else enforced
+        AH->>Log: _goal_to_guard replays the goal
+        Note over AH: allow if there is no goal to guard
+        Note over AH: allow if the goal is complete, failed, paused or blocked
+        Note over AH: allow unless build_goal_brief says waiting on the agent
+        AH->>TR: transcript_token_usage, only if GOALS_MAX_TOKENS is set
+        Note over AH: allow if the token total reached GOALS_MAX_TOKENS
+        Note over AH: allow if _circuit_breaker_tripped for the current phase
+        AH-->>CC: decision block, with a reason naming the phase
+    end
+```
+
+The checks run in exactly that order. Details:
+
+- **Which goal is guarded** (`_goal_to_guard`): the session folder's own goal
+  while it is active or blocked; otherwise the one goal in progress in another
+  worktree. With several, none is guarded. A goal elsewhere whose recorded
+  questions and replies all come from other sessions is someone else's, and is
+  not guarded either.
+- **Waiting on you** means the brief has something for you to answer. Then the
+  agent must be free to stop and ask.
+- **Token budget** (`GOALS_MAX_TOKENS`, no default): `transcript_token_usage` in
+  `src/goals/token_budget.py` adds up input, output and cache tokens over every
+  turn in the transcript file. A missing or unreadable transcript, or a value
+  that is not a positive whole number, means "no budget".
+- **Review breaker** (`GOALS_MAX_PHASE_ATTEMPTS`, default 3): trips when the
+  latest review is `BLOCKED`, or the latest is `FAIL` and the attempt count has
+  reached the cap. See [goal lifecycle](goal-lifecycle.md#the-failed-review-cap).
+- **Block** prints `{"decision": "block", "reason": ...}`. The reason tells the
+  agent to run `goals check`, record evidence and accept the phase.
+
+## Box to file and function
+
+| Box | File | Function |
+|---|---|---|
+| Hook wiring | `hooks/hooks.json` | three entries |
+| First-run install, never block | `scripts/plugin-bootstrap.sh` | `ensure_goals` |
+| Hook commands | `src/goals/cli.py` | `hooks_session_start`, `hooks_user_prompt`, `hooks_stop`, `_hook_stdin_payload` |
+| SessionStart | `src/goals/agent_hooks.py` | `session_start_payload`, `_session_start_text`, `_live_goals_elsewhere`, `_with_handoff` |
+| Context block | `src/goals/portability.py` | `render_context_block` |
+| Handoff excerpt | `src/goals/handoff.py` | `handoff_excerpt` |
+| Reply recording | `src/goals/agent_hooks.py` | `record_user_prompt`, `_candidate_goal_dirs`, `_might_be_waiting` |
+| Stop gate | `src/goals/agent_hooks.py` | `stop_payload`, `_goal_to_guard`, `_token_budget_exceeded`, `_circuit_breaker_tripped` |
+| Token count | `src/goals/token_budget.py` | `transcript_token_usage` |
+| Codex reply hook | `src/goals/setup.py` | `_install_codex_user_prompt_hook` |
+
+## Environment settings
+
+| Setting | Read by | Effect |
+|---|---|---|
+| `GOALS_ENFORCE` | `stop_payload` | Turns the Stop gate on |
+| `GOALS_MAX_TOKENS` | `_max_tokens` | Token budget for the Stop gate |
+| `GOALS_MAX_PHASE_ATTEMPTS` | `resolve_max_phase_attempts` | Failed-review cap, shared by the gate and the Stop hook |
+| `GOALS_RUNNER_STEP` | `record_user_prompt` | While set, no reply is recorded |
+| `GOALS_UNATTENDED` | `unattended_run` | Stricter proof rules; see [goal lifecycle](goal-lifecycle.md) |
+| `CLAUDE_CODE_SESSION_ID` | `current_host_session` | Ties a question to the session that asked it |
