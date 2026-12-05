@@ -37,14 +37,14 @@ in its `description`.
 
 | Skill | Phase | Job |
 |---|---|---|
-| `goals-build` | P3 Execute | Make the smallest complete change and prove every criterion with checks the engine runs. |
+| `goals-build` | P3 Execute | Make the smallest complete change and back each criterion with a check Goals runs itself. |
 
 ## Shared Unattended Block
 
 Every workflow skill ends with a section headed `## When nobody is watching`
-that holds the text below, word for word. It tells the agent how to behave when
-no person is there to answer: save the question as a checkpoint, finish what
-does not depend on it, and end the turn. Edit it here first, then copy the same
+that holds the text below, word for word. It covers runs where nobody is around
+to reply: the question is stored as a checkpoint first, unblocked work carries
+on, and the agent then stops. Edit it here first, then copy the same
 text into every workflow skill. `tests/test_workflow_skills.py` fails if a
 workflow skill's copy drifts from this one.
 
@@ -53,8 +53,8 @@ workflow skill's copy drifts from this one.
 - For a routine choice, take the safe default that can be undone and log it:
   `goals decision record "<question>" --choice "<what you chose>" --by agent`.
 - If the decision belongs to the user, write the question down before you ask:
-  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --summary "<question, your recommended answer, what it blocks>"`.
-  Use `--kind understanding` when the question is what they meant.
+  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --title "<the question>" --summary "<your recommended answer; what it blocks>"`.
+  Use `--kind understanding` for questions about meaning.
 - Next, complete everything the answer cannot change, then hand the turn back.
 - Only the user's reply closes that checkpoint. Silence never counts as agreement.
 - Reach for `--unverified` only on the user's instruction, such as when the

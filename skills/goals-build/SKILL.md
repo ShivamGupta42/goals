@@ -29,7 +29,7 @@ Change as little as you can, finish it, and let the engine judge it.
    files.
 3. **Invert before you build.** Ask how the change might break (edge values,
    empty or huge input, concurrency, failing dependencies). Each
-   answer ends as a fix, a test that exercises it, or a load-bearing assumption:
+   one gets a fix, a test that exercises it, or a load-bearing assumption:
    `goals assess assume "I'm assuming ..." --depends --phase P3`.
 4. **Make the smallest complete change.** No side refactors, no abstraction for
    a need nobody stated. Error paths and tests are part of the change.
@@ -51,6 +51,8 @@ Change as little as you can, finish it, and let the engine judge it.
 
 ## Recording proof
 
+Fill in the evidence draft whose path `goals next` prints:
+
 ```json
 {
   "changed_files": ["src/dates.py", "tests/test_dates.py"],
@@ -64,7 +66,7 @@ Change as little as you can, finish it, and let the engine judge it.
 ```
 
 ```bash
-goals phase evidence P3 --file evidence.json
+goals phase evidence P3 --file <evidence-draft>
 goals phase verify P3
 ```
 
@@ -82,8 +84,8 @@ goals phase verify P3
 - For a routine choice, take the safe default that can be undone and log it:
   `goals decision record "<question>" --choice "<what you chose>" --by agent`.
 - If the decision belongs to the user, write the question down before you ask:
-  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --summary "<question, your recommended answer, what it blocks>"`.
-  Use `--kind understanding` when the question is what they meant.
+  `goals checkpoint record <PHASE> <id> --kind approval --status needs_user --needs-user --title "<the question>" --summary "<your recommended answer; what it blocks>"`.
+  Use `--kind understanding` for questions about meaning.
 - Next, complete everything the answer cannot change, then hand the turn back.
 - Only the user's reply closes that checkpoint. Silence never counts as agreement.
 - Reach for `--unverified` only on the user's instruction, such as when the

@@ -34,6 +34,7 @@ def test_shared_block_keeps_its_core_rules() -> None:
 
     assert "goals checkpoint record" in block
     assert "--status needs_user --needs-user" in block
+    assert "--title" in block
     assert "goals decision record" in block
     assert "--by agent" in block
     assert "hand the turn back" in block
