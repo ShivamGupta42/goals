@@ -64,6 +64,15 @@ MUST_FLAG = [
     "cd app && ./run-tests.sh || true",
     "pytest | tee out.txt || true",
     "a; b && c || true",
+    "set +e; pytest -q || true",
+    "set -e; pytest || true",
+    "set -e; set +e; pytest; ruff check . || true",
+    "set -o pipefail; pytest; ruff check . || true",
+    "pytest -k exit || true",
+    "pytest -k return -x || true",
+    "grep -r trap src || true",
+    "pytest || exit 0; make lint || true",
+    "pytest || return 0; make lint || true",
 ]
 
 MUST_NOT_FLAG = [
@@ -105,6 +114,11 @@ MUST_NOT_FLAG = [
     "set -e; pytest; ruff check . || true",
     "pytest || exit 1; echo done || true",
     "set -e\npytest -q\nrm -rf build || true",
+    "set -eu; pytest; ruff check . || true",
+    "set -euo pipefail; pytest; ruff check . || true",
+    "set -o errexit; pytest; ruff check . || true",
+    "pytest || exit; x || true",
+    "pytest || return 2; x || true",
     "",
     "   ",
 ]

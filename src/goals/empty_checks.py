@@ -48,8 +48,6 @@ _PRINTERS = frozenset(
 #: The one-argument form of ``test`` and ``[`` is true for any non-empty word.
 _CONSTANT = re.compile(r"[\w.+-]+")
 _CLOSERS = {"[": "]", "[[": "]]"}
-#: Words that can end the shell early, so a later `|| true` does not decide the exit status.
-_STOPPERS = frozenset({"set", "exit", "return", "trap"})
 _SHOWN_COMMAND = 60
 _WARNINGS_SHOWN = 3
 
@@ -69,7 +67,7 @@ def is_empty_check(command: str) -> bool:
         last_separator == "||"
         and not last_opaque
         and _exits_zero(last_text)
-        and not any(_may_stop_early(text) for _, text, _ in parts[:-1])
+        and not _can_stop_early(parts)
     ):
         return True
     return all(not opaque and _is_trivial(text) for _, text, opaque in parts)
@@ -107,13 +105,47 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
     return lines
 
 
-def _may_stop_early(text: str) -> bool:
-    """True when this part could end the whole command before a later `|| true` runs.
+def _can_stop_early(parts: list[_Part]) -> bool:
+    """True when something before the last part could end the command with a failure.
 
-    `set -e; pytest; lint || true` stops at a failing `pytest`, and `pytest || exit 1; x || true`
-    exits 1 on purpose, so neither can be called empty.
+    A trailing `|| true` decides the exit status only if the command gets that far. Two forms
+    stop it first: an `exit` or `return` that is not `exit 0` (`pytest || exit 1; x || true`),
+    and a failing step while `set -e` is on (`set -e; pytest; lint || true`). Only the first
+    word of a part counts, so `pytest -k exit || true` is still flagged. `set +e` turns it
+    off again. A step joined to the next by `&&` or `||` does not trigger `set -e`.
     """
-    return any(token in _STOPPERS for token in _tokens(text))
+    errexit = False
+    for index, (_, text, _) in enumerate(parts[:-1]):
+        tokens = _tokens(text)
+        word = tokens[0] if tokens else ""
+        if word == "set":
+            errexit = _errexit_after_set(tokens[1:], errexit)
+        elif word in {"exit", "return"}:
+            if tokens[1:] != ["0"]:
+                return True
+        elif errexit and parts[index + 1][0] in {";", "\n"} and not _is_trivial(text):
+            return True
+    return False
+
+
+def _errexit_after_set(args: list[str], errexit: bool) -> bool:
+    """Whether `set -e` is on after `set <args>`; `-e`, `-eu` and `-o errexit` turn it on."""
+    skip_next = False
+    for position, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if len(arg) < 2 or arg[0] not in "+-" or arg.startswith("--"):
+            continue
+        flags = arg[1:]
+        if "e" in flags:
+            errexit = arg[0] == "-"
+        if "o" in flags:
+            option = args[position + 1] if position + 1 < len(args) else ""
+            skip_next = bool(option)
+            if option == "errexit":
+                errexit = arg[0] == "-"
+    return errexit
 
 
 def _exits_zero(text: str) -> bool:
