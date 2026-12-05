@@ -19,11 +19,13 @@ second code path.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
 
 from goals.brief import build_goal_brief
+from goals.checkpoint_workflows import note_hook_session
 from goals.checkpoints import (
     checkpoint_is_asked,
     checkpoint_waits_on_user,
@@ -461,10 +463,14 @@ def record_user_prompt(cwd: Path, prompt: str, *, session_id: str = "") -> int:
     slash commands (``/goals:next``) are commands, not answers. Neither are the
     host's own notices (a background task reporting back), which arrive through
     the same hook. Nothing is recorded while ``GOALS_RUNNER_STEP`` is set: the
-    runner's prompts aren't the user's words. Returns how many goals recorded it.
+    runner's prompts aren't the user's words. Otherwise every prompt, recorded or
+    not, marks the session as one the hook runs in (``note_hook_session``).
+    Returns how many goals recorded it.
     """
     if os.environ.get(RUNNER_STEP_ENV):
         return 0
+    with contextlib.suppress(OSError):  # an unwritable home must not cost the reply
+        note_hook_session(session_id)
     text = prompt.strip()
     if not text or text.startswith("/") or is_automatic_notice(text):
         return 0

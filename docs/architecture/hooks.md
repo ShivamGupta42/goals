@@ -87,7 +87,9 @@ sequenceDiagram
     CLI->>AH: only if hook_event_name is UserPromptSubmit
     alt GOALS_RUNNER_STEP is set
         AH-->>CLI: record nothing
-    else the text is empty, a slash command, or a host notice
+    end
+    AH->>AH: mark this session as one the hook runs in
+    alt the text is empty, a slash command, or a host notice
         AH-->>CLI: record nothing
     else
         AH->>GJ: quick check, is any checkpoint waiting on the user
@@ -97,6 +99,12 @@ sequenceDiagram
         AH->>HF: rebuild, without moving the commit record
     end
 ```
+
+**The session mark.** On every prompt outside a runner step, recorded or not, the
+hook leaves an empty file for the session under `hook-sessions/` in the Goals
+home (`note_hook_session` in `src/goals/checkpoint_workflows.py`). A session with
+that mark is refused `--unverified` on your checkpoints, because your answer can
+be recorded there.
 
 Which goals get the reply (`record_user_prompt`):
 

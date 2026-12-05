@@ -164,9 +164,10 @@ The first phase is where you confirm that the goal is the right one.
 - To close it, the UserPromptSubmit hook must have saved one of your replies
   after the question went out (`_closing_provenance` in `src/goals/checkpoint_workflows.py`). On a
   host with no reply hook, `--unverified` closes it, and it is labelled "not
-  verified" everywhere it is shown. A session the hook has saved a reply from
-  (it must report its id, as Claude Code does) is refused the flag
-  (`replies_reach_goals`).
+  verified" everywhere it is shown. A session the hook runs in is refused the
+  flag (`replies_reach_goals`): the hook leaves an empty file for the session
+  under `hook-sessions/` in the Goals home. The session must report its id, as
+  Claude Code does.
 - What this does not cover: if the agent records no pain point or desired
   property and no checkpoint, the first phase has no checkpoint at all, and in
   a normal run it can be accepted on its review alone. Only `GOALS_UNATTENDED`
