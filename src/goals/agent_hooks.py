@@ -30,7 +30,14 @@ from goals.checkpoints import (
     is_automatic_notice,
     is_future_phase,
 )
-from goals.git_ops import find_git_root, goal_worktrees
+from goals.git_ops import (
+    GIT_ALONE,
+    NO_CARRY_OVER,
+    find_git_root,
+    git_in,
+    goal_worktrees,
+    goals_in,
+)
 from goals.models import (
     Event,
     EventType,
@@ -153,8 +160,10 @@ def _session_start_text(cwd: Path, own: GoalSnapshot | None) -> str:
     head = [
         render_context_block(snapshot),
         "",
-        f"Goal folder: {folder} — work in this folder, run `goals` commands from it, and read "
-        f"{folder}/.goals/GOAL.md (not the session folder's). This session's own goal is "
+        f"Goal folder: {folder} — work in this folder and read "
+        f"{folder}/.goals/GOAL.md (not the session folder's). Run `goals` commands as one "
+        f"call: `{goals_in(folder, 'goals <args>')}` ({NO_CARRY_OVER}). Run git as "
+        f"`{git_in(folder)} <args>` {GIT_ALONE}. This session's own goal is "
         "finished, missing or unreadable.",
     ]
     tail = _status_lines(snapshot, folder=folder)
@@ -210,12 +219,15 @@ def _live_goals_elsewhere(cwd: Path) -> list[tuple[Path, GoalSnapshot]]:
 def _status_lines(snapshot: GoalSnapshot, *, folder: Path | None = None) -> list[str]:
     """"Waiting on" and "Next" lines: the last thing in the block, so the action is the last read."""
     where = f" (in {folder})" if folder is not None else ""
+    run = f"`{_NEXT_COMMAND}`"
+    if folder is not None:  # the one call that works from another folder
+        run = f"`{goals_in(folder, _NEXT_COMMAND)}` ({NO_CARRY_OVER})"
     question = _open_question(snapshot)
     if question is not None:
         return [f"Waiting on: you — {question}", f"Next: ask the user: {question}{where}"]
     return [
         "Waiting on: the agent (nothing needed from the user)",
-        f"Next: run `{_NEXT_COMMAND}`{where}",
+        f"Next: run {run}",
     ]
 
 
@@ -257,7 +269,8 @@ def _several_goals_text(live: list[tuple[Path, GoalSnapshot]]) -> str:
     lines += [
         "",
         "Next: if this conversation has not already settled which goal we are working on, ask "
-        f"the user which one; then work in that goal's folder and run `{_NEXT_COMMAND}` there.",
+        "the user which one; then work in that goal's folder and run "
+        f"`cd <folder> && {_NEXT_COMMAND}` ({NO_CARRY_OVER}).",
     ]
     return "\n".join(lines)
 

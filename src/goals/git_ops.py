@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -29,8 +30,9 @@ def git_root(cwd: Path) -> Path:
     if "not a git repository" in detail.lower():
         raise GoalsError(
             f"Not inside a git repository: {cwd}\n"
-            "Goals tracks work per git repo. cd into your project's repo (or run "
-            "`git init` and make a first commit), then try again."
+            "Goals tracks work per git repo. Run goals from your project's repo as one call, "
+            f"`cd <repo> && goals <command>` ({NO_CARRY_OVER}), or run `git init` and make "
+            "a first commit, then try again."
         )
     raise GoalsError(f"git could not resolve the repository at {cwd}: {detail or 'unknown error'}")
 
@@ -38,6 +40,30 @@ def git_root(cwd: Path) -> Path:
 #: Branch names goals treats as a protected base checkout — never worked in
 #: place; a goal on one of these always gets its own worktree.
 DEFAULT_BRANCHES = frozenset({"main", "master"})
+
+#: Said next to every one-call `goals` command, because an agent's shell does not keep a
+#: bare `cd` for its next command.
+NO_CARRY_OVER = "a separate `cd` does not carry over to the next command"
+
+#: Said next to every `git -C` form: Claude Code refuses a call holding both a `cd` and git,
+#: and `git -C` does not help (a refused call in the 2026-12-05 bench pass held both).
+GIT_ALONE = "in a call of its own, because Claude Code refuses a call with both a `cd` and git"
+
+
+def goals_in(folder: Path | str, command: str) -> str:
+    """The one-call form that runs a `goals` command in ``folder``: ``cd <folder> && <command>``.
+
+    This is the one form that works under Claude Code. `goals` acts on the folder it runs
+    in, and a bare `cd` in an earlier call is gone by the next one; `sh -c`, `env -C` and a
+    `( )` group are refused. Never use it for git: Claude Code refuses a `cd` ahead of
+    `git`, so git runs as ``git -C <folder> ...`` in a call without any `cd`.
+    """
+    return f"cd {shlex.quote(str(folder))} && {command}"
+
+
+def git_in(folder: Path | str) -> str:
+    """``git -C <folder>``: git in another folder with no `cd` (see :func:`goals_in`)."""
+    return f"git -C {shlex.quote(str(folder))}"
 
 
 def find_git_root(cwd: Path) -> Path | None:
@@ -236,8 +262,9 @@ def create_worktree(repo: Path, goal_id: str, objective: str) -> tuple[Path, str
     if worktree.exists():
         raise GoalsError(
             f"Worktree path already exists: {worktree}\n"
-            "A goal for this objective may already exist — cd into it, or remove it "
-            f"with `git worktree remove {worktree}`."
+            "A goal for this objective may already exist: run "
+            f"`{goals_in(worktree, 'goals next')}`, or remove it with "
+            f"`git worktree remove {worktree}`."
         )
     existing = run_git(["branch", "--list", branch], repo).stdout.strip()
     if existing:

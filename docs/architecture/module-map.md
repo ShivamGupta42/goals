@@ -140,7 +140,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the `GOALS_UNATTENDED` rules. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
 | `checkpoints.py` | core | checkpoint rules | Which checkpoints block a phase, which wait on the user, which replies came after a question. |
-| `git_ops.py` | core | git | Repo root, branches, worktrees, clean-tree checks, slugs. |
+| `git_ops.py` | core | git | Repo root, branches, worktrees, clean-tree checks, slugs, and the one-call `cd` and `git -C` forms goals prints. |
 | `token_budget.py` | core | token budget | Sums the token usage in a Claude Code transcript, for the Stop gate. |
 | `schemas/core.py` | core | schema re-exports | Re-exports the core types from `models.py` (events, snapshot, phases). |
 | `schemas/architecture.py` | core | schema re-exports | Re-exports the architecture-map types from `models.py`. |

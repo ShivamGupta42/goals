@@ -9,12 +9,14 @@ from typing import Literal
 from goals.checkpoints import phase_checkpoint_blockers
 from goals.git_ops import (
     DEFAULT_BRANCHES,
+    NO_CARRY_OVER,
     create_worktree,
     current_branch,
     find_git_root,
     git_path,
     git_root,
     goal_worktrees,
+    goals_in,
     has_commits,
     require_clean_repo,
     slugify,
@@ -296,12 +298,13 @@ def _goal_location_hint(repo: Path) -> str:
     if not worktrees:
         return (
             ' No goal exists for this repo yet. Run `goals start "<objective>"` to '
-            "create one, then cd into the worktree it prints."
+            "create one, then run each `goals` command as one call from the worktree it "
+            f"prints: `cd <worktree> && goals next` ({NO_CARRY_OVER})."
         )
-    listing = "\n".join(f"  cd {path}" for path in worktrees)
+    listing = "\n".join(f"  {goals_in(path, 'goals <command>')}" for path in worktrees)
     return (
-        " A goal's state lives in its own worktree, not here. cd into it and re-run:\n"
-        + listing
+        " A goal's state lives in its own worktree, not here. Re-run your command as one "
+        f"call from there ({NO_CARRY_OVER}):\n" + listing
     )
 
 

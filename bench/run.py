@@ -66,10 +66,20 @@ NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-sessio
 #                    evidence file there; 6 refused commands held a `mkdir -p`.
 #   set              `set -e` and `set -x` opened refused multi-line `goals assess ...` scripts.
 #                    Unconfirmed: the record names the whole chain, not `set` alone.
+#   shasum           read-only; a `weak-test` run had `shasum -a 256 pricing.py` refused. It runs no
+#                    other program.
+# `git -C <folder>` needs no entry: `Bash(git:*)` covers it, and 15 commands that start
+# with `git -C` ran in the 2026-12-05 records without a refusal. Most refusals there were
+# not a missing entry. Claude Code's own guard refused `cd` in a call with git (even
+# `git -C`), `env -C`, `( )` groups, `$var` and `$(...)`, and a heredoc holding JSON; no
+# entry on this list changes that. A `VAR=x` prefix, `sed -i`, `rm` and `xargs` matched
+# no entry, and stay unlisted. Goals' handoff text steers around all of them
+# (`command_rules` in src/goals/mode_a.py).
 BASE_TOOLS = [
     "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)", "Bash(python3:*)",
     "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(echo:*)",
     "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)", "Bash(mkdir:*)", "Bash(set:*)",
+    "Bash(shasum:*)",
     "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ]
 HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its names
