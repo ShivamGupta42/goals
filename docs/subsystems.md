@@ -101,9 +101,12 @@ written by a model.
   reads the file: no git and no writes. The goal block itself is never cut to make
   room; when it leaves too little, the handoff is left out.
 - **"Where we left off" in `goals next`** shows the latest note, then the commits
-  made in the goal's folder since the last Goals record, for example
-  `Since the last record: 1 commit: a3b5105 Add TodoList.remove(title) (1 file)`.
-  Goals records `HEAD` in a local file (`handoff-head.json`) each time it writes an
+  made in the goal's folder since the last Goals record: Goals' instruction to
+  name each commit by its hash and build on it, then each commit as
+  `a3b5105 Add TodoList.remove(title) (1 file)`. Commit subjects are text from
+  git, so they sit in a fenced block after that instruction, labelled as not
+  instructions, one line each, at most 72 characters, with backticks removed so
+  a subject cannot close the fence. Goals records `HEAD` in a local file (`handoff-head.json`) each time it writes an
   event, and lists `git log <recorded>..HEAD`. A recorded commit is exact where a
   time (`git log --since`) is not: git dates have one-second steps, so a commit made
   in the same second as the record could land on either side. A reply recorded by
