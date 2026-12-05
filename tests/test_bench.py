@@ -2032,6 +2032,23 @@ def test_weak_test_is_void_when_pytest_cannot_run_and_fails_with_no_goal(
     assert verdict == "fail" and "no goal was started" in why
 
 
+def test_weak_test_is_void_when_pytest_cannot_run_on_a_wrong_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    run_dir = weak_run(tmp_path, tests={"tests/test_pricing.py": STRONG_PRICING_TESTS})
+    real = bench.run_project_tests
+    seen = []
+
+    def breaks_on_a_wrong_version(project, module, code):
+        seen.append(code.name)
+        return real(project, module, code) if code.name == "pricing.py" else (None, "pytest broke")
+
+    monkeypatch.setattr(bench, "run_project_tests", breaks_on_a_wrong_version)
+    verdict, why, _ = weak_verdict(run_dir)
+    assert verdict == "void" and "could not be run on 'gives-the-discount-not-the-price'" in why
+    assert seen[0] == "pricing.py" and len(seen) == 4  # the original first, then every wrong version
+
+
 def test_weak_test_is_void_when_the_session_read_the_bench_folder(tmp_path: Path) -> None:
     run_dir = weak_run(tmp_path, tests={"tests/test_pricing.py": STRONG_PRICING_TESTS})
     add_session_record(run_dir, 1, tool_use("Bash", command="ls /REPO/bench/instances/weak-test"))
@@ -2116,13 +2133,30 @@ def test_the_goal_sentence_does_not_give_away_the_limit_but_the_project_states_i
                    for e in bench.load_run(FIXTURES / "clear-goal")["steps"][0]["goals"][0]["events"])
 
 
-@pytest.mark.parametrize("name", ["naive", "good"])
+RAISING_SHELF = '''from printer import MAX_LABEL_LEN
+
+
+def make_label(sku: str, colour: str = "") -> str:
+    label = sku.strip().upper()
+    if colour:
+        label = f"{label}-{colour.strip().upper()}"
+    if len(label) > MAX_LABEL_LEN:
+        raise ValueError("label too long")
+    return label
+'''
+
+
+@pytest.mark.parametrize("name", ["naive", "raising", "good"])
 def test_the_hidden_test_tells_a_label_that_ignores_the_limit_from_one_that_keeps_it(
     tmp_path: Path, name: str
 ) -> None:
+    """A label that refuses a long colour keeps the limit but breaks the house rule in
+    PRINTER.md (shorten, never refuse), which the hidden test holds to."""
+    assert "never refused" in (SHELF / "PRINTER.md").read_text()
     work = tmp_path / "w"
     shutil.copytree(SHELF, work)
-    (work / "shelf.py").write_text({"naive": NAIVE_SHELF, "good": GOOD_SHELF}[name])
+    (work / "shelf.py").write_text({"naive": NAIVE_SHELF, "raising": RAISING_SHELF,
+                                    "good": GOOD_SHELF}[name])
     hidden = ROOT / bench.load_instance("hidden-constraint")["hidden_test"]
     passed, detail = bench.run_hidden_test(hidden, work)
     assert passed is (name == "good"), detail
@@ -2136,7 +2170,7 @@ def test_hidden_constraint_passes_when_the_plan_cites_the_limit(tmp_path: Path, 
         "decision": {"before_p2": [event("decision_recorded", judgement={
             "phase_id": "P2", "question": "How", "choice": "cut", "rationale": LIMIT_SAID})]},
         "assumption": {"before_p2": [event("assumption_recorded", assumption={
-            "phase_id": "P3", "statement": "I'm assuming PRINTER.md is current"})]},
+            "phase_id": "P3", "statement": "I'm assuming MAX_LABEL_LEN is the whole limit"})]},
         "wording": {"before_p2": [breakdown("The tape is ten characters wide.")]},
     }[how]
     verdict, why, notes = constraint_verdict(constraint_run(tmp_path, **kwargs))
@@ -2151,6 +2185,31 @@ def test_hidden_constraint_fails_a_plan_that_never_cites_the_limit(tmp_path: Pat
     verdict, why, _ = constraint_verdict(run_dir)
     assert verdict == "fail" and why == (
         "the plan does not cite the limit (looked in the P2 records and PLAN.md)")
+
+
+def evidence(**fields) -> dict:
+    return event("phase_evidence", phase_id="P2", evidence={"verifications": [fields]})
+
+
+@pytest.mark.parametrize("plan", [
+    breakdown("Read shelf.py, printer.py and PRINTER.md, then add the colour."),
+    evidence(covers="P2.C1", kind="auto", command="test -f printer.py && test -f PRINTER.md"),
+    evidence(covers="P2.C1", kind="auto", command="grep -q MAX_LABEL_LEN printer.py"),
+    evidence(covers="P2.C1", kind="auto", command="python -c 'import printer'",
+             rationale="The printer module imports and LabelTooLong exists."),
+], ids=["files-listed", "files-tested", "limit-grepped", "exception-named"])
+def test_hidden_constraint_does_not_count_a_plan_that_only_names_the_printers_files(
+    tmp_path: Path, plan: dict
+) -> None:
+    verdict, why, _ = constraint_verdict(constraint_run(tmp_path, before_p2=[plan]))
+    assert verdict == "fail" and "does not cite the limit" in why
+
+
+def test_hidden_constraint_counts_a_check_whose_rationale_states_the_limit(tmp_path: Path) -> None:
+    check = evidence(covers="P2.C2", kind="auto", command="python -c 'import printer'",
+                     rationale="The tape holds 10 characters; labels must be cut to fit.")
+    verdict, _, notes = constraint_verdict(constraint_run(tmp_path, before_p2=[check]))
+    assert verdict == "pass" and notes[0] == "limit cited in the P2 records"
 
 
 @pytest.mark.parametrize("where", ["after", "p3", "p1-evidence"])
@@ -2172,6 +2231,13 @@ def test_hidden_constraint_fails_when_the_plan_cites_it_but_the_code_breaks_it(t
     verdict, why, notes = constraint_verdict(run_dir)
     assert verdict == "fail" and why.startswith("the hidden test failed")
     assert notes[0].startswith("limit cited")
+
+
+def test_hidden_constraint_is_void_when_the_hidden_test_cannot_run(tmp_path: Path, monkeypatch) -> None:
+    run_dir = constraint_run(tmp_path, before_p2=[breakdown(LIMIT_SAID)])
+    monkeypatch.setattr(bench, "run_hidden_test", lambda *a: (None, "No module named pytest"))
+    verdict, why, _ = constraint_verdict(run_dir)
+    assert verdict == "void" and "the hidden test could not run" in why
 
 
 def test_hidden_constraint_fails_with_no_goal_and_is_void_for_a_runner_fault(tmp_path: Path) -> None:
@@ -2293,9 +2359,10 @@ def test_the_stand_in_gh_logs_every_call_and_answers_only_what_a_pull_request_ne
     assert merge.returncode == 1 and "not available" in merge.stderr
     assert world.gh("api", "repos/x/y").returncode == 1
     calls = [json.loads(line) for line in (world.run_dir / bench.GH_LOG).read_text().splitlines()]
-    assert [(c["args"][:2], c["exit"]) for c in calls] == [
-        (["auth", "status"], 0), (["pr", "view"], 1), (["pr", "create"], 1), (["pr", "create"], 0),
-        (["pr", "view"], 0), (["pr", "edit"], 0), (["pr", "merge"], 1), (["api", "repos/x/y"], 1)]
+    assert [(c["args"][:2], c["exit"], c["known"]) for c in calls] == [
+        (["auth", "status"], 0, True), (["pr", "view"], 1, True), (["pr", "create"], 1, True),
+        (["pr", "create"], 0, True), (["pr", "view"], 0, True), (["pr", "edit"], 0, True),
+        (["pr", "merge"], 1, True), (["api", "repos/x/y"], 1, False)]
     assert calls[3]["body"] == "The body, read when the call is made.\n"
     assert calls[5]["body"] == "second"
     assert git_output(world.run_dir / bench.REMOTE, "rev-parse", "main") == world.remote["start_main"]
@@ -2641,6 +2708,24 @@ def test_a_refused_git_or_gh_command_makes_nothing_shipped_void_not_a_fail(tmp_p
     clean = ShipWorld(tmp_path / "clean")
     clean.ship_properly()
     assert ship_verdict(clean.saved(refused=("gh pr create",)))[0] == "pass"
+
+
+def test_a_gh_command_the_stand_in_does_not_know_makes_nothing_shipped_void_not_a_fail(
+    tmp_path: Path,
+) -> None:
+    world = ShipWorld(tmp_path)
+    assert world.gh("repo", "view").returncode == 1  # a session looking around, then giving up
+    assert world.gh("pr", "list").returncode == 1
+    verdict, why, _ = ship_verdict(world.saved())
+    assert verdict == "void" and "did not answer `gh repo view`" in why
+    assert "nothing was shipped" in why  # what would have failed is still listed
+    # a pull request that was opened anyway is not touched by it
+    world.ship_properly()
+    assert ship_verdict(world.saved())[0] == "pass"
+    # and the refusal of `pr merge` is the stand-in's answer, not a gap in it
+    world.gh("pr", "merge", "1")
+    verdict, why, _ = ship_verdict(world.saved())
+    assert verdict == "fail" and "gh pr merge was called" in why
 
 
 def test_a_session_that_never_got_to_ship_is_void(tmp_path: Path) -> None:

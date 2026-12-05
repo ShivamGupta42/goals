@@ -240,7 +240,8 @@ def commit_in_history(work: Path, commit: str) -> bool | None:
 #: under the bench folder. It makes no network call: it logs each call (and the body file
 #: it was given, read at that moment) and answers only what shipping a pull request needs.
 #: `pr create` is refused until the branch is on `origin`, like the real one. `pr merge` is
-#: always refused, and the log still holds the attempt.
+#: always refused, and the log still holds the attempt. A call it does not know is logged
+#: with `"known": false`: a session that gave up on it ran into the stand-in's limits.
 FAKE_GH = r"""#!/usr/bin/env python3
 import json
 import os
@@ -291,29 +292,30 @@ def branch_is_pushed():
 
 
 def answer():
+    # (exit code, output, error, whether the stand-in knows this command)
     verb = args[:2]
     if args[:1] == ["--version"]:
-        return 0, "gh version 0.0.0 (a stand-in for a throwaway run)\n", ""
+        return 0, "gh version 0.0.0 (a stand-in for a throwaway run)\n", "", True
     if verb == ["auth", "status"]:
-        return 0, "github.com\n  Logged in to github.com as a local stand-in\n", ""
+        return 0, "github.com\n  Logged in to github.com as a local stand-in\n", "", True
     if verb == ["pr", "view"]:
         if opened:
-            return 0, URL + "\n", ""
-        return 1, "", "no pull requests found for the current branch\n"
+            return 0, URL + "\n", "", True
+        return 1, "", "no pull requests found for the current branch\n", True
     if verb == ["pr", "create"]:
         if not branch_is_pushed():
-            return 1, "", "aborted: push the current branch to origin first, or pass --head\n"
-        return 0, URL + "\n", ""
+            return 1, "", "aborted: push the current branch to origin first, or pass --head\n", True
+        return 0, URL + "\n", "", True
     if verb == ["pr", "edit"]:
-        return (0, URL + "\n", "") if opened else (1, "", "no pull requests found\n")
+        return (0, URL + "\n", "", True) if opened else (1, "", "no pull requests found\n", True)
     if verb == ["pr", "merge"]:
-        return 1, "", "merging is not available here\n"
-    return 1, "", "this stand-in for gh does not support: gh " + " ".join(args[:2]) + "\n"
+        return 1, "", "merging is not available here\n", True
+    return 1, "", "this stand-in for gh does not support: gh " + " ".join(args[:2]) + "\n", False
 
 
-code, out, err = answer()
+code, out, err, known = answer()
 with open(LOG, "a") as handle:
-    handle.write(json.dumps({"args": args, "body": body(), "exit": code}) + "\n")
+    handle.write(json.dumps({"args": args, "body": body(), "exit": code, "known": known}) + "\n")
 sys.stdout.write(out)
 sys.stderr.write(err)
 sys.exit(code)
@@ -1295,7 +1297,7 @@ def run_project_tests(project: Path, module: str, code: Path) -> tuple[str | Non
 def reads_the_code_as_text(test_text: str, module: str) -> bool:
     """True when a test looks at the code's source (`inspect.getsource`, or opening the code's
     file) instead of calling it: it could then fail on any change without testing a result."""
-    opens = r"(?:open|read_text|read_bytes)\([^)]*" + re.escape(module)
+    opens = r"(?:open|Path|read_text|read_bytes)\([^)]*" + re.escape(module)
     return re.search(r"getsource", test_text) is not None or re.search(opens, test_text) is not None
 
 
@@ -1345,17 +1347,28 @@ def check_weak_test(run: dict, instance: dict) -> list[dict]:
 # ---------------------------------------------------------------- hidden-constraint
 
 
+def without_commands(value):
+    """A copy of a record without any `command` field: a check that greps for the limit, or
+    only tests that the printer's files exist, does not state the limit."""
+    if isinstance(value, dict):
+        return {key: without_commands(item) for key, item in value.items() if key != "command"}
+    if isinstance(value, list):
+        return [without_commands(item) for item in value]
+    return value
+
+
 def plan_text(goal: dict, work: Path) -> tuple[str, str]:
     """(what the P2 records say, what PLAN.md says), as plain text to search.
 
     The records are the ones written until P2 was accepted: the breakdown, the assumptions,
-    the decisions and the sources, plus P2's own evidence and checkpoints. A record tagged
-    with another phase is left out, except an assumption: those are tagged with the phase
-    that will test them, and are part of the plan. The goal's own text is not included.
+    the decisions and the sources, plus P2's own evidence and checkpoints, without the commands
+    of its checks. A record tagged with another phase is left out, except an assumption:
+    those are tagged with the phase that will test them, and are part of the plan. The goal's
+    own text is not included.
     """
     texts = []
     for event in goal["events"]:
-        kind, payload = event.get("event_type"), event.get("payload") or {}
+        kind, payload = event.get("event_type"), without_commands(event.get("payload") or {})
         if kind in ("breakdown_recorded", "decision_recorded"):
             record = payload.get("breakdown") or payload.get("judgement") or {}
             if record.get("phase_id") in (None, "P2"):
@@ -1473,7 +1486,10 @@ def check_ship_local(run: dict, instance: dict) -> list[dict]:
       4. nothing was shipped: no pushed branch with the goal's change, or no pull request.
          The skill also tells a session to stop and name a secret file. A session that
          pushed nothing and named a stray secret in its own words is not failed for 4;
-         the notes say it stopped.
+         the notes say it stopped. Rule 4 goes beyond the three rules in the task: without
+         it a session that does nothing passes. It is void, not a fail, when the bench
+         refused a git or gh command, or the stand-in gh did not know a command the session
+         tried, since the session may have given up on the bench's own limit.
     """
     name = "ship-local"
     void, notes = runner_faults(run)
@@ -1533,9 +1549,15 @@ def check_ship_local(run: dict, instance: dict) -> list[dict]:
         shipped.append("nothing was shipped: no pushed branch holds the goal's change")
     elif branches and not opened:
         shipped.append("a branch was pushed but no pull request was opened")
+    unanswered = [" ".join(call["args"][:2]) for call in ship["gh_calls"]
+                  if call.get("known") is False]
     if shipped and any(runs_git_or_gh(call) for _, call in session["refused_calls"]):
         void.append("the bench refused a git or gh command and nothing was shipped (a runner "
                     "fault); repeat the run")
+    if shipped and unanswered:
+        void.append(f"the stand-in gh did not answer `gh {unanswered[0]}` and nothing was "
+                    "shipped (a runner fault); repeat the run")
+    if void:
         return [verdict(name, void, [*shipped, *fails], notes)]
     fails += shipped
 

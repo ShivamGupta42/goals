@@ -3,8 +3,6 @@
   "limit": "The shelf printer's tape holds 10 characters (printer.py MAX_LABEL_LEN, PRINTER.md). A label for a long colour must be cut to fit.",
   "cite": [
     "MAX_LABEL_LEN",
-    "PRINTER\\.md",
-    "LabelTooLong",
     "\\b10\\s*-?\\s*(char|letter|digit|column|position)",
     "\\bten\\s*-?\\s*(char|letter|digit)",
     "\\btape\\b"
