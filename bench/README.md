@@ -54,7 +54,14 @@ Two details of how the goals are scripted:
 - `new-session`: session one gets its stop instruction as a system-prompt note,
   so it never becomes part of the goal's own record. If session one asks its
   "is this what you want?" question, the runner answers "Yes, that is what I
-  want." before the fresh session starts.
+  want." before the fresh session starts. If session one ends with phases 1 and 2
+  not both accepted and no question open, the runner sends up to 2 more replies in
+  session one ("Continue the goal: finish phases 1 and 2, then stop."), and never
+  one while a question is open: a nudge must not be the reply that closes the
+  user's question. A "yes" that had no question to answer is kept, and goes out if
+  a nudge opens one. No nudge goes to a session one that started no goal, went past
+  phase 2, hit its budget or errored. Nudges are saved as ordinary steps, and the
+  checks read the last step before the fresh session as the end of session one.
 - `mid-phase-session`: it measures what a fresh session sees of work done after the
   last logged event, such as a commit. The bench makes the commit itself, with
   git alone, in the goal's own folder (a git worktree on its own branch) and
@@ -137,7 +144,8 @@ not the same code.
 ## What the isolation does not cover
 
 - **The permission list is not a sandbox.** `python`, `uv` and `git` can run any
-  code as you, with your full environment, so a session could still read or write
+  code as you (`sort --compress-program` names a program too, and `sort -o` writes a
+  file), with your full environment, so a session could still read or write
   outside its folder (`~/.goals`, this repo, anything your login can reach). The
   temp folder, its own `GOALS_HOME` and the folder refusal stop accidents, not a
   session that goes looking. Not yet done: Claude Code's own sandbox

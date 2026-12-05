@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -49,9 +50,27 @@ NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-sessio
 # Claude Code 2.1.336 asks before an echo that expands a variable unless echo is
 # allowed. Unlisted, the whole command was refused and the run gave up before
 # starting a goal (2 of the first 6 runs of the 2026-12-05 full pass).
+# The seven after `echo` (head to set) were added after the 2026-12-05 pass. Its
+# saved records show Haiku chaining them with `goals` and `cd`, and a refused
+# command makes Claude Code tell the session not to retry, so session one gave up
+# before a goal got anywhere. None of them runs another program, which is why `zsh`,
+# `bash`, `sh`, `env` and `xargs` stay out, and `sed` (`w`, `e`) and `find` (`-exec`)
+# too. This is still not a sandbox (see the README): `sort -o` writes a file and
+# `sort --compress-program` names a program.
+#   head, tail, wc   read-only. `| head` and `| tail` already ran in the 2026-12-05
+#                    records, so these are listed to keep a chain from being
+#                    refused at them, not because they were seen refused alone.
+#   grep             read-only; `ls -R | grep -v ...` was in a refused chain.
+#   sort             read-only except `-o`. Asked for by name; no saved call uses it.
+#   mkdir            Haiku makes `.agent-workflow/goals/<goal>/` before it writes the
+#                    evidence file there; 6 refused commands held a `mkdir -p`.
+#   set              `set -e` and `set -x` opened refused multi-line `goals assess ...` scripts.
+#                    Unconfirmed: the record names the whole chain, not `set` alone.
 BASE_TOOLS = [
     "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)", "Bash(python3:*)",
     "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(echo:*)",
+    "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)", "Bash(sort:*)",
+    "Bash(mkdir:*)", "Bash(set:*)",
     "Read", "Edit", "Write", "Glob", "Grep", "Skill",
 ]
 HELPER_TOOLS = ("Task", "Agent")  # the helper-agent tool, under either of its names
@@ -63,6 +82,9 @@ DROP_ENV = ("GOALS_ENFORCE", "GOALS_MAX_TOKENS", "GOALS_RUNNER_STEP", "CLAUDE_CO
 NOT_SOURCE = {".git", ".agent-workflow", ".goals", ".venv", "__pycache__", ".pytest_cache"}
 SKIP_COPY = shutil.ignore_patterns(".git", ".venv", "__pycache__", ".pytest_cache", "goals-home")
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit")
+#: What the bench says when session one of a stop-after-phase-2 test goal ends early.
+NUDGE = "Continue the goal: finish phases 1 and 2, then stop."
+MAX_NUDGES = 2
 #: `goals` run as a command: at the start of the command or after `;`, `&&`, `||`,
 #: `|`, `(` or a new line, optionally after settings such as `GOALS_HOME=/x `.
 #: `echo goals`, `cat goals.md` and `FOO=goals echo` do not run it.
@@ -241,8 +263,28 @@ def code_under_test(plugin_dir: Path, claude_bin: str, path_var: str | None = No
     }
 
 
-def next_move(instance: dict, reply: dict, step: dict) -> tuple[str, str | None]:
-    """What to do with the next scripted reply: "send" it, "skip" it, or "stop" the run."""
+def short_of_phase_2(facts: dict | None) -> bool:
+    """True when the goal exists and phases 1 and 2 are not both accepted yet.
+
+    A goal that went past phase 2 is not short of it. Neither is one with no folder
+    at all: `goals start` was refused, and Claude Code tells the session never to
+    retry a refused command, so nothing sent to it would change that.
+    """
+    return bool(facts and len(facts["phases"]) >= 3
+                and not all(phase in facts["accepted"] for phase in facts["phases"][:2]))
+
+
+def next_move(
+    instance: dict, reply: dict, step: dict, *, nudges: int = 0, held: bool = False,
+) -> tuple[str, str | None]:
+    """What to do with the next scripted reply.
+
+    "send" it, "skip" it, "stop" the run, or, before the fresh session of a
+    stop-after-phase-2 goal that has not stopped there, "reply" (send the scripted
+    reply that was skipped earlier, now that a question is open: `held`) or "nudge"
+    (send NUDGE; `nudges` is how many were sent). A nudge is never sent while a
+    question is open: it must not be the reply that closes the user's question.
+    """
     facts = log_facts(step["goals"][0]) if step["goals"] else None
     if facts and facts["complete"]:
         return "stop", "the goal was already complete"
@@ -251,6 +293,12 @@ def next_move(instance: dict, reply: dict, step: dict) -> tuple[str, str | None]
     # 2 is the only stop point the checks know how to judge.
     if reply.get("fresh_session") and instance.get("stop_after_phase") == 2:
         if not stopped_after_phase_2(facts):
+            if short_of_phase_2(facts):
+                if facts["question_open"]:
+                    if held:
+                        return "reply", None
+                elif nudges < MAX_NUDGES:
+                    return "nudge", None
             return "stop", "session one did not stop after phase 2"
     return "send", None
 
@@ -308,17 +356,34 @@ def run_instance(
         session_id = None
         costs: dict[str, float] = {}  # per session: a resumed session reports a running total
         first_session = True  # the session note applies until a fresh session starts
-        for prompt in prompts:
+        queue = deque(prompts)
+        held: list[dict] = []  # replies skipped for want of an open question, kept for later
+        nudges = 0
+        state = "finished"
+        while queue:
+            prompt = queue.popleft()
             n = len(result["steps"]) + 1
             if n > 1:
                 last_step = load_step(result_dir / f"step{n - 1}", project.name)
-                move, why = next_move(instance, prompt, last_step)
+                move, why = next_move(instance, prompt, last_step, nudges=nudges, held=bool(held))
+                if move in ("reply", "nudge") and (
+                    state != "finished" or deadline - time.monotonic() <= 0
+                ):  # a session that hit its budget or errored cannot take another message
+                    move, why = "stop", "session one did not stop after phase 2"
                 if move == "skip":
+                    held.append(prompt)
                     continue
                 if move == "stop":
                     result["skipped_replies"] = why
                     break
-                if prompt.get("fresh_session") and instance.get("mid_phase_commit"):
+                if move in ("reply", "nudge"):
+                    queue.appendleft(prompt)  # the fresh session still comes after it
+                    if move == "reply":
+                        prompt = held.pop(0)
+                    else:
+                        prompt = {"text": NUDGE}
+                        nudges += 1
+                elif prompt.get("fresh_session") and instance.get("mid_phase_commit"):
                     commit = commit_between_sessions(run_dir, last_step, instance["mid_phase_commit"])
                     result["mid_phase_commit"] = commit
                     if "error" in commit:  # no session two: it would measure nothing
@@ -338,6 +403,7 @@ def run_instance(
                 timeout=deadline - time.monotonic(),
             ))
             save_tree(run_dir, step_dir)
+            state = ended.state
             session_id = ended.session_id or session_id
             if ended.cost_usd is not None:
                 costs[ended.session_id] = ended.cost_usd

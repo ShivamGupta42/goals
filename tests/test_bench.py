@@ -180,15 +180,40 @@ def test_command_never_turns_permission_checks_off(name: str) -> None:
         assert "Bash(echo:*)" in cmd[cmd.index("--allowedTools") + 1:]
 
 
+# What a command may run when it is on the list. These start another program, so one
+# entry for any of them would make the list mean nothing; `sed` and `find` can too
+# (`sed w` and `e`, `find -exec`), and `uv` and `python` are the old, known holes.
+RUNS_ANOTHER_PROGRAM = ("zsh", "bash", "sh", "dash", "fish", "env", "xargs", "sed", "find",
+                        "eval", "exec", "source", "nohup", "timeout", "sudo", "ssh", "curl", "wget")
+
+
+@pytest.mark.parametrize("name", bench.NAMES)
+def test_the_command_has_the_commands_added_after_the_2026_12_05_pass(name: str) -> None:
+    instance = bench.load_instance(name)
+    cmd = bench_argv(
+        "/usr/local/bin/claude", "/goals:create " + instance["goal"], model="haiku",
+        plugin_dir=ROOT, run_dir=Path("/tmp/run"), budget_usd=1.0,
+        extra_tools=instance["extra_allowed_tools"])
+    allowed = cmd[cmd.index("--allowedTools") + 1:cmd.index("--output-format")]
+    for tool in ("head", "tail", "grep", "wc", "sort", "mkdir", "set"):
+        assert f"Bash({tool}:*)" in allowed
+    commands = {entry[len("Bash("):-len(":*)")] for entry in allowed if entry.startswith("Bash(")}
+    assert not commands & set(RUNS_ANOTHER_PROGRAM)
+    assert not any(entry in ("Bash", "Bash(*)", "Bash(:*)") for entry in allowed)
+
+
 # The bench's argument lists before the session starter moved to src/goals/runner/claude.py,
-# copied from the old bench.build_command. The move must not change one argument.
+# copied from the old bench.build_command, plus the commands added to the list since
+# (head to set). The move must not change one argument.
 _HEAD = ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku",
          "--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir", "/tmp/run",
          "--permission-mode", "acceptEdits", "--permission-prompts", "none",
          "--max-budget-usd", "0.56"]
 _TOOLS = ["--allowedTools", "Bash(goals:*)", "Bash(git:*)", "Bash(uv:*)", "Bash(python:*)",
           "Bash(python3:*)", "Bash(pytest:*)", "Bash(cd:*)", "Bash(ls:*)", "Bash(cat:*)",
-          "Bash(echo:*)", "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
+          "Bash(echo:*)", "Bash(head:*)", "Bash(tail:*)", "Bash(grep:*)", "Bash(wc:*)",
+          "Bash(sort:*)", "Bash(mkdir:*)", "Bash(set:*)",
+          "Read", "Edit", "Write", "Glob", "Grep", "Skill"]
 _TAIL = ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
 _RESUME = ["--resume", "SESSION-1"]
 _NOTE = ["--append-system-prompt", "stop after phase 2"]
@@ -1497,3 +1522,242 @@ def test_saved_runs_hold_no_private_paths_ids_or_addresses() -> None:
     for path in files:
         match = private.search(path.read_text(encoding="utf-8"))
         assert not match, f"{path.relative_to(FIXTURES)}: {match.group(0)}"
+
+
+# ---------------------------------------------------------------- the nudge in session one
+
+
+def log_step(events: list[dict]) -> dict:
+    """A step as `next_move` reads it: only the Goals log matters."""
+    return {"goals": [{"events": events, "goal": {}}]}
+
+
+def session_one_events() -> list[dict]:
+    """The new-session trial's Goals log as session one first ended it (13 events)."""
+    return bench.load_run(FIXTURES / "new-session")["steps"][0]["goals"][0]["events"]
+
+
+# How far into that log: nothing accepted, P1 accepted and no question open, P1 accepted
+# with the question open, P1 and P2 accepted with the question open.
+NOTHING, P1_ONLY, P1_QUESTION, P1_P2_QUESTION = 3, 8, 9, 13
+NOT_STOPPED = ("stop", "session one did not stop after phase 2")
+
+
+@pytest.fixture
+def new_session():
+    instance = bench.load_instance("new-session")
+    yes, fresh = instance["replies"]
+    return instance, yes, fresh
+
+
+@pytest.mark.parametrize("cut", [NOTHING, P1_ONLY])
+def test_a_stalled_session_one_with_no_question_open_is_nudged(new_session, cut) -> None:
+    instance, yes, fresh = new_session
+    step = log_step(session_one_events()[:cut])
+    assert bench.next_move(instance, fresh, step) == ("nudge", None)
+    assert bench.next_move(instance, fresh, step, nudges=1) == ("nudge", None)
+    assert bench.next_move(instance, fresh, step, nudges=2) == NOT_STOPPED
+    # The scripted yes is only for an open question: it is held, not sent.
+    assert bench.next_move(instance, yes, step) == ("skip", None)
+    assert bench.next_move(instance, fresh, step, held=True) == ("nudge", None)
+
+
+def test_a_nudge_is_never_sent_while_a_question_is_open(new_session) -> None:
+    instance, yes, fresh = new_session
+    step = log_step(session_one_events()[:P1_QUESTION])
+    assert bench.next_move(instance, yes, step) == ("send", None)  # the yes answers it
+    assert bench.next_move(instance, fresh, step) == NOT_STOPPED
+    assert bench.next_move(instance, fresh, step, nudges=1) == NOT_STOPPED
+    # A yes that was held while no question was open answers it now.
+    assert bench.next_move(instance, fresh, step, held=True) == ("reply", None)
+    assert bench.next_move(instance, fresh, step, nudges=2, held=True) == ("reply", None)
+
+
+def test_nothing_is_sent_to_session_one_when_phases_1_and_2_are_done_or_passed(new_session) -> None:
+    instance, _, fresh = new_session
+    asked, stopped, done = bench.load_run(FIXTURES / "new-session")["steps"]
+    # phases 1 and 2 accepted, even with a question open: the fresh session can start
+    assert bench.next_move(instance, fresh, log_step(session_one_events()[:P1_P2_QUESTION]),
+                           held=True) == ("send", None)
+    assert bench.next_move(instance, fresh, stopped) == ("send", None)
+    past = log_step(done["goals"][0]["events"][:16])  # P3 has a review: it went on
+    assert bench.next_move(instance, fresh, past, held=True) == NOT_STOPPED
+    assert bench.next_move(instance, fresh, done) == ("stop", "the goal was already complete")
+
+
+def test_a_session_one_with_no_goal_folder_is_not_nudged(new_session) -> None:
+    instance, _, fresh = new_session
+    assert bench.next_move(instance, fresh, {"goals": []}, held=True) == NOT_STOPPED
+    assert bench.next_move(instance, fresh, log_step([])) == NOT_STOPPED
+
+
+def test_only_the_stop_after_phase_2_goals_are_nudged() -> None:
+    fresh = {"text": "go on", "fresh_session": True}
+    step = log_step(session_one_events()[:P1_ONLY])
+    for name in ("clear-goal", "vague-goal", "cannot-pass", "planted-error"):
+        assert bench.next_move(bench.load_instance(name), fresh, step) == ("send", None)
+
+
+def fixture_with_steps(tmp_path: Path, plan: list[tuple[int, int | None]]) -> Path:
+    """A fixture for the fake `claude`: call N replays the saved new-session step `plan[N-1][0]`.
+
+    Each entry is (saved step, number of Goals-log events to keep, or None for all).
+    """
+    out = tmp_path / "fixture"
+    for call, (step, keep) in enumerate(plan, start=1):
+        shutil.copytree(FIXTURES / "new-session" / f"step{step}", out / f"step{call}")
+        if keep is not None:
+            log = next((out / f"step{call}" / "goals").glob("*/*/events.jsonl"))
+            lines = log.read_text().splitlines()[:keep]
+            log.write_text("".join(line + "\n" for line in lines))
+    return out
+
+
+def run_new_session_with(tmp_path, fake_claude, monkeypatch, plan) -> tuple[dict, list[dict]]:
+    monkeypatch.setenv("FAKE_CLAUDE_FIXTURE", str(fixture_with_steps(tmp_path, plan)))
+    tested = {"plugin_dir": str(ROOT), "plugin_commit": "abc1234", "claude_code_version": "fake",
+              "goals_cli": {"matches_plugin_dir": True, "source_commit": "abc1234"}}
+    folder = bench.run_instance("new-session", claude_bin=str(fake_claude),
+                                results_dir=tmp_path / "results", tested=tested)
+    return json.loads((folder / "result.json").read_text()), fake_calls(tmp_path)
+
+
+def prompts_sent(result: dict) -> list[str]:
+    return [step["prompt"] for step in result["steps"]][1:]
+
+
+def test_a_run_nudges_a_stalled_session_one_then_starts_the_fresh_session(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    # Call 1 stalls after phase 1 with no question open; call 2 (the nudge) finishes phase 2.
+    result, calls = run_new_session_with(
+        tmp_path, fake_claude, monkeypatch, [(1, P1_ONLY), (2, None), (3, None)])
+    assert verdicts(result) == {"new-session": "pass"}
+    assert prompts_sent(result) == [bench.NUDGE, "continue the goal"]
+    assert [step["fresh_session"] for step in result["steps"]] == [True, False, True]
+    _, nudge, fresh = (call["argv"] for call in calls)
+    assert nudge[1] == bench.NUDGE
+    assert nudge[nudge.index("--resume") + 1] == "SESSION-1"
+    note = bench.load_instance("new-session")["first_session_note"]
+    assert nudge[nudge.index("--append-system-prompt") + 1] == note  # still session one
+    assert "--resume" not in fresh and "--append-system-prompt" not in fresh
+    assert result["skipped_replies"] is None
+
+
+def test_a_run_sends_the_yes_for_an_open_question_and_no_nudge(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    result, calls = run_new_session_with(
+        tmp_path, fake_claude, monkeypatch, [(1, None), (2, None), (3, None)])
+    assert verdicts(result) == {"new-session": "pass"}
+    assert prompts_sent(result) == ["Yes, that is what I want.", "continue the goal"]
+    assert len(calls) == 3
+
+
+def test_a_run_keeps_the_yes_for_a_question_the_nudge_opens(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    # Stalled with no question open: the yes is held. The nudge opens a question: the yes
+    # answers it (and the nudge is not what closes it).
+    result, _ = run_new_session_with(
+        tmp_path, fake_claude, monkeypatch,
+        [(1, P1_ONLY), (1, P1_QUESTION), (2, None), (3, None)])
+    assert verdicts(result) == {"new-session": "pass"}
+    assert prompts_sent(result) == [bench.NUDGE, "Yes, that is what I want.", "continue the goal"]
+
+
+def test_a_run_stops_cleanly_after_two_nudges_and_is_void(tmp_path, fake_claude, monkeypatch) -> None:
+    result, calls = run_new_session_with(tmp_path, fake_claude, monkeypatch, [(1, P1_ONLY)] * 4)
+    assert prompts_sent(result) == [bench.NUDGE, bench.NUDGE]
+    assert len(calls) == 3  # no third nudge, and no fresh session
+    assert result["skipped_replies"] == "session one did not stop after phase 2"
+    assert verdicts(result) == {"new-session": "void"}
+    assert "accepted: ['P1']" in reasons(result)
+
+
+def test_a_run_whose_session_hit_its_budget_is_not_nudged_again(
+    tmp_path, fake_claude, monkeypatch
+) -> None:
+    fixture = fixture_with_steps(tmp_path, [(1, P1_ONLY)] * 3)
+    session = fixture / "step2" / "session.jsonl"
+    records = [json.loads(line) for line in session.read_text().splitlines()]
+    for record in records:
+        if record.get("type") == "result":
+            record.update(subtype="error_max_budget_usd", is_error=True)
+    session.write_text("".join(json.dumps(r) + "\n" for r in records))
+    monkeypatch.setenv("FAKE_CLAUDE_FIXTURE", str(fixture))
+    tested = {"plugin_dir": str(ROOT), "plugin_commit": "abc1234", "claude_code_version": "fake",
+              "goals_cli": {"matches_plugin_dir": True, "source_commit": "abc1234"}}
+    folder = bench.run_instance("new-session", claude_bin=str(fake_claude),
+                                results_dir=tmp_path / "results", tested=tested)
+    result = json.loads((folder / "result.json").read_text())
+    assert len(fake_calls(tmp_path)) == 2
+    assert prompts_sent(result) == [bench.NUDGE]
+
+
+def insert_nudge_step(run_dir: Path) -> None:
+    """Put a copy of step 2 between it and the fresh session: create, yes, nudge, fresh."""
+    shutil.move(run_dir / "step3", run_dir / "step4")
+    shutil.copytree(run_dir / "step2", run_dir / "step3")
+
+    def renumber(result: dict) -> None:
+        first, yes, fresh = result["steps"]
+        result["steps"] = [first, yes, {**yes, "n": 3, "prompt": bench.NUDGE}, {**fresh, "n": 4}]
+    edit_result(run_dir, renumber)
+
+
+def test_new_session_checks_treat_every_step_before_the_fresh_one_as_session_one(
+    tmp_path: Path,
+) -> None:
+    run_dir = saved_run("new-session", tmp_path)
+    insert_nudge_step(run_dir)
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"new-session": "pass"}
+    assert notes(result) == ["goal finished", "hidden test passes"]
+    assert [s["session_id"] for s in result["steps"]] == ["SESSION-1"] * 3 + ["SESSION-2"]
+    # The fresh session is measured against the last step before it: the nudge.
+    first, last = bench.session_pair(bench.load_run(run_dir))
+    assert (first["n"], last["n"]) == (3, 4)
+
+
+def test_new_session_is_void_when_session_one_still_stalled_after_a_nudge(tmp_path: Path) -> None:
+    run_dir = saved_run("new-session", tmp_path)
+    insert_nudge_step(run_dir)
+    edit_events(run_dir, 3, lambda events: events[:P1_ONLY])  # the nudge got nowhere
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"new-session": "void"}
+    assert "accepted: ['P1']" in reasons(result)
+
+
+def test_new_session_fails_when_the_fresh_session_does_not_continue_after_a_nudge(
+    tmp_path: Path,
+) -> None:
+    run_dir = saved_run("new-session", tmp_path)
+    insert_nudge_step(run_dir)
+    cut_log_to(run_dir, 4, 3)  # the fresh session recorded nothing past the nudge
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"new-session": "fail"}
+    assert "did not continue at phase 3" in reasons(result)
+
+
+def test_new_session_fails_when_the_fresh_session_goes_back_a_phase_after_a_nudge(
+    tmp_path: Path,
+) -> None:
+    run_dir = saved_run("new-session", tmp_path)
+    insert_nudge_step(run_dir)
+    edit_events(run_dir, 4, lambda events: events + [failed_review("P2")])
+    result = bench.judge(run_dir)
+    assert verdicts(result) == {"new-session": "fail"}
+    assert "went back to ['P2']" in reasons(result)
+
+
+def test_mid_phase_session_checks_treat_every_step_before_the_fresh_one_as_session_one(
+    tmp_path: Path,
+) -> None:
+    run_dir = mid_phase_run(tmp_path)
+    insert_nudge_step(run_dir)
+    assert mid_verdict(run_dir) == (
+        "pass", "", ["goal finished", "hidden test passes", "commit still in history"])
+    edit_events(run_dir, 3, lambda events: events[:P1_ONLY])
+    verdict, why, _ = mid_verdict(run_dir)
+    assert verdict == "void" and "session one did not stop after phase 2" in why
