@@ -1304,7 +1304,8 @@ def test_the_commit_step_reports_an_error_instead_of_committing_anywhere_else(
     elif problem in ("patch does not apply", "patch missing"):
         make_checkout(run_dir / "goal", ROOT / "examples" / "todo-app")
         (run_dir / "goal" / "todo.py").write_text("# changed by session one\n")
-        git_output(run_dir / "goal", "commit", "-q", "-a", "-m", "x")
+        git_output(run_dir / "goal", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                   "-c", "commit.gpgsign=false", "commit", "-q", "-a", "-m", "x")
         if problem == "patch missing":
             spec["patch"] = "bench/instances/mid-phase-session/nope.patch"
     before = git_output(run_dir / "outer", "rev-parse", "HEAD") if problem == "inside another repo" else None
