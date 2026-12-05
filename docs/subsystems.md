@@ -76,6 +76,68 @@ shows the current validation point in plain language: what is checked, who is
 waiting, what proof exists, what remains, and the next safe step. Required
 checkpoints must pass or be waived before a phase can be reviewed or accepted.
 
+## Handoff notes
+
+A session that starts mid-goal needs more than the phase name: where the last
+session stopped, what it tried, why the last review failed, and any work committed
+with no Goals record. Three pieces carry that across sessions; nothing in them is
+written by a model.
+
+- **`goals note --stopped "…" --next "…" [--tried "…"] [--question "…"]`** records
+  where the session stopped and the next step (up to 3 `--tried` and 3
+  `--question`). Each field is at most 200 characters; longer input is refused,
+  never cut. Characters a reader cannot see are removed (controls, private-use and
+  unassigned code points, and format characters such as TAG characters, U+200B,
+  U+FEFF and bidi overrides); only the zero-width joiner and non-joiner stay, for
+  emoji and Indic or Persian text. The same filter applies to commit subjects. It writes one
+  event, `session_note_recorded` (the newest event type, added at the end). No
+  field is added to `goal.json` or `.goals/goal-state.json`: the latest note is
+  read back from the event log, and only the latest is shown, cleaned and clipped
+  again on read.
+- **Older Goals versions** can still read and use a goal whose log holds a note:
+  they skip the event, as they skip any event type they do not know. One check
+  does not hold: an older `goals validate` fails on such a log, because its replay
+  gives a different event count, last-updated time and cause chain than the saved
+  snapshot. That stays until the planned task that makes an older CLI refuse a log
+  with newer event types.
+- **`HANDOFF.md`** (in `.agent-workflow/goals/<slug>/`, local, not committed) is
+  rebuilt from the event log after every event, never appended to, and kept under
+  3,000 characters. Its sections, newest first: where we left off (the latest
+  note); the last 5 events; why the latest review failed (read from the log, so it
+  survives a later `goals phase verify`); the latest evidence's known gaps and
+  changed files; open breakdown questions and decisions made; the time of the last
+  record. It also carries the event count it was written at.
+- **Session start** adds the top of HANDOFF.md (at most 1,200 characters, and the
+  whole block at most 2,200) between the goal and the "Next:" line. When lines are
+  dropped, the excerpt ends with "… more in HANDOFF.md", and it never ends on an
+  empty heading. When the file's event count differs from the log's, the first
+  heading says "(may be out of date)". The hook only reads the file: no git and no
+  writes. The goal block itself is never cut to make room; when it leaves too
+  little, the handoff is left out.
+- **"Where we left off" in `goals next`** shows the latest note, then the commits
+  made in the goal's folder since the last Goals record: Goals' instruction to
+  name each commit by its hash and build on it, then each commit as
+  `a3b5105 Add TodoList.remove(title) (1 file)`. Commit subjects are text from
+  git, so they sit in a fenced block after that instruction, labelled as not
+  instructions, one line each, subjects at most 72 characters, with backticks and
+  control characters removed so a subject cannot close the fence or break a line.
+  At most 5 are listed; the rest are counted.
+- **How commits are counted.** Goals records `HEAD` in a local file
+  (`handoff-head.json`) each time it writes an event, and lists
+  `git rev-list --first-parent <recorded>..HEAD`, so a merge counts once and the
+  commits it brings in are not shown as unrecorded work. A recorded commit is exact
+  where a time (`git log --since`) is not: git dates have one-second steps, so a
+  commit made in the same second as the record could land on either side. If the
+  recorded commit is no longer in the history (a rebase, amend, reset or branch
+  switch), Goals lists nothing and says the history changed. Two kinds of event do
+  not move the record: a reply recorded by the reply hook (the user talking) and a
+  session note (the prompt says to commit and then write a note, and the note must
+  not hide that commit). When git fails, the record is missing, not a full object
+  id, or belongs to an older event, the commit lines are left out; `goals next`
+  never fails over them.
+
+Implementation: `src/goals/handoff.py`.
+
 ## Enforced stop gate
 
 The native `/goal` checker reads only the transcript, so "done" — and "keep

@@ -234,6 +234,7 @@ def create_goal(
     )
     created = store.snapshot()
     _refresh_portable_export(created)
+    _record_head(goal_dir)
     if plan.is_git:
         write_workflow_gitignore(plan.repo)
         if Path(worktree) != plan.repo:
@@ -315,7 +316,27 @@ def append_event(cwd: Path, event: Event) -> GoalSnapshot:
     snapshot = store.snapshot()
     _refresh_portable_export(snapshot)
     _refresh_discovery_notes(snapshot, goal_dir)
+    refresh_handoff_quietly(goal_dir, snapshot=snapshot)
     return snapshot
+
+
+def refresh_handoff_quietly(
+    goal_dir: Path, *, record_head: bool = True, snapshot: GoalSnapshot | None = None
+) -> None:
+    """Rebuild HANDOFF.md after an event. The event is already saved, so a failure here
+    (a full disk, an unreadable log) must not fail the command that wrote it."""
+    from goals.handoff import refresh_handoff
+
+    try:
+        refresh_handoff(goal_dir, record_head=record_head, snapshot=snapshot)
+    except Exception:  # noqa: BLE001 - HANDOFF.md is a derived view; the log is the record
+        pass
+
+
+def _record_head(goal_dir: Path) -> None:
+    from goals.handoff import record_head_quietly
+
+    record_head_quietly(goal_dir)
 
 
 def _refresh_discovery_notes(snapshot: GoalSnapshot, goal_dir: Path) -> None:

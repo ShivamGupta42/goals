@@ -83,6 +83,7 @@ from goals.loop_improve import (
 from goals.merge_readiness import analyze_merge_readiness, render_merge_readiness_report
 from goals.metrics import build_metrics_report, render_metrics_report
 from goals.mode_a import ModeAAdapter, build_mode_a_plan
+from goals.handoff import record_session_note
 from goals.journey import render_journey_text
 from goals.models import (
     Assumption,
@@ -393,6 +394,40 @@ def next_command(
             return
         report = next_workflow(Path.cwd(), agent=agent, full=full)
         typer.echo(report.plan.prompt)
+
+    _handle(run)
+
+
+@app.command("note", rich_help_panel="Simple workflow")
+def note_command(
+    stopped: str = typer.Option(..., "--stopped", help="Where this session stopped."),
+    next_step: str = typer.Option(..., "--next", help="The next step for whoever picks this up."),
+    tried: Optional[list[str]] = typer.Option(
+        None, "--tried", help="Something tried and how it went (up to 3)."
+    ),
+    question: Optional[list[str]] = typer.Option(
+        None, "--question", help="A question still open (up to 3)."
+    ),
+) -> None:
+    """Leave a handoff note so a fresh session starts where this one stopped.
+
+    Each field is at most 200 characters; longer input is refused, never cut. Only the
+    latest note is shown (in HANDOFF.md, the session start, and `goals next`).
+    """
+
+    def run():
+        note = record_session_note(
+            Path.cwd(),
+            stopped=stopped,
+            next_step=next_step,
+            tried=list(tried or []),
+            questions=list(question or []),
+        )
+        where = f" ({note.phase_id})" if note.phase_id else ""
+        typer.echo(
+            f"Note saved{where}. A fresh session sees it at session start, in HANDOFF.md, "
+            "and in `goals next`."
+        )
 
     _handle(run)
 

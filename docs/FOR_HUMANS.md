@@ -58,6 +58,7 @@ assessment; the checks are objective.
 | `goals view --open` | Open the dashboard in your browser |
 | `goals user show` | See what Goals has learned about your preferences |
 | `goals next` | See what the AI should do next (the next handoff prompt) |
+| `goals note --stopped "…" --next "…"` | Leave a note for the next session: where work stopped and what comes next |
 | `goals finish` | Run closeout checks on a completed goal |
 
 ## What is Goals, really?

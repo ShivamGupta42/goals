@@ -222,6 +222,10 @@ def _event_summary(event: Event) -> str:
         assumption = payload.get("assumption", {})
         if isinstance(assumption, dict):
             return str(assumption.get("statement", "assumption recorded"))
+    if event.event_type == EventType.SESSION_NOTE_RECORDED:
+        note = payload.get("note", {})
+        if isinstance(note, dict) and note.get("next"):
+            return f"session note; next: {note['next']}"
     return str(event.event_type).replace("_", " ")
 
 
