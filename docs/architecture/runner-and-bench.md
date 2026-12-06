@@ -14,6 +14,7 @@ what is only planned.
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
+| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, nothing calls it yet** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
 | Unattended autopilot under the `goals run` name | **PLANNED, not built** | A runner that would drive agent sessions through a goal on its own. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
 | Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |
@@ -101,6 +102,26 @@ own checkout even when another `goals` is installed.
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `error`, `didnt_start` |
 
+## Decision core
+
+The first piece of the planned autopilot is plain code with no model, no clock
+and no agent process. `src/goals/runner/ledger.py` holds a run's caps (money,
+tokens, active hours, minutes per step, steps, failed reviews per phase, a stall
+count; no defaults, at least a money or a token cap is required, and an
+active-hours cap needs minutes per step too) and its
+ledger: spend, active time, step and stall counts, failed reviews per phase,
+session ids, and one record per step. A step is recorded as started before its
+session runs, so after a crash the step with no result is charged its whole
+allotment. The ledger is saved as sorted JSON through a temp file and a rename.
+`src/goals/runner/decide.py` turns the ledger and the goal's state into one
+decision with an exit code: `0` done, `2` needs you, `3` a cap hit, `4` stuck,
+`5` an agent or tool error, `130` stopped by you, or continue. Its docstring
+gives the order the rules are checked in.
+
+Not built yet: the loop that starts sessions, any command-line option, reading
+the goal's real state, the lock, the stop file, and delivering your reply to
+the session that asked. Nothing in `src/goals/` calls the decision core today.
+
 ## Today's `goals run` and the planned autopilot
 
 ```mermaid
@@ -128,6 +149,8 @@ The dashed arrows are planned connections. Today nothing sets
 
 - `tests/test_runner_claude.py` tests the session starter with stand-in
   programs.
+- `tests/test_run_decision_core.py` tests the ledger and the decision rules
+  with no process and no model; its only files are ledgers in a temp folder.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -143,6 +166,8 @@ The dashed arrows are planned connections. Today nothing sets
 | Judge | `bench/run.py` | `judge`, `recheck`, `CHECKS`, `verdict`, `runner_faults` |
 | Report | `bench/report.py` | `main`, `render` |
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending` |
+| Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
+| Decision core | `src/goals/runner/decide.py` | `decide`, `after_step`, `Decision` |
 | `goals run` today | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |
