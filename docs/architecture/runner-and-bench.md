@@ -131,6 +131,9 @@ in `src/goals/` calls any of it yet, and no command-line option starts it.
   the agent's own `goals` commands there would act on. `read_run_state` reads the
   goal's log once and builds the decision core's `RunState`: who the goal waits on
   comes from the same brief `goals check` and the Stop hook use. Failed reviews are
+  counted by the review gate's own rule (`failed_review_count` in
+  `src/goals/runtime.py`): since the phase was last accepted, and a review that
+  waits on the person is not the agent failing, so it is not counted. They are
   counted only from where the run began (`since_event`, the log length from
   `event_offset`), so a review the goal failed long ago cannot stop a new run.
   The event count leaves out the person's replies the reply hook records, so a

@@ -24,9 +24,9 @@ from pathlib import Path
 
 from goals.brief import build_goal_brief
 from goals.handoff import REPLY_HOOK_ACTOR
-from goals.models import Event, EventType, GateVerdict, GoalStatus, PhaseStatus
+from goals.models import Event, EventType, GoalStatus, PhaseStatus
 from goals.runner.decide import RunState, StepState
-from goals.runtime import _existing_goal_ids, active_goal_dir
+from goals.runtime import _existing_goal_ids, active_goal_dir, failed_review_count
 from goals.storage import EventStore, GoalsError, derive_snapshot
 
 #: Goals that need nothing more, so they never make the choice of goal ambiguous.
@@ -101,9 +101,10 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
       session that does nothing adds no event (the session-start and Stop hooks
       write none), but a reply could arrive while it runs, and it is not the
       agent's doing. A session note does count: the agent wrote it.
-    - `failed_reviews` counts reviews that did not pass, per phase, only among the
-      events from index `since_event` of the whole log on (see
-      `count_failed_reviews`). Pass `event_offset(goal_dir)` from when the run
+    - `failed_reviews` counts failed reviews per phase by the engine's own rule
+      (since the phase was last accepted; one waiting on the person is not
+      counted), only among the events from index `since_event` of the whole log
+      on (see `count_failed_reviews`). Pass `event_offset(goal_dir)` from when the run
       began, so reviews a goal failed before this run cannot stop it at its first
       step. That number is the log's length, not `event_count`.
     """
@@ -126,29 +127,27 @@ def event_offset(goal_dir: Path) -> int:
 
 
 def count_failed_reviews(events: Sequence[Event], since_event: int = 0) -> dict[str, int]:
-    """Per phase id, the `phase_reviewed` events from index `since_event` on that did not pass.
+    """Per phase id, its failed reviews among the events from index `since_event` on.
 
-    The same rule as the test bench: any verdict but "pass" counts, a review that
-    waits on the person included. A review with no phase id, or one that is not
-    text, is skipped: a saved ledger keys its counts by phase id and would not load.
-    `since_event` must be a whole number from 0 to the number of events; a larger
-    one means the log is shorter than when the run began, so ValueError.
+    The engine's own rule (`runtime.failed_review_count`, which the review gate's
+    attempt cap uses): a review counts from the phase's last accept, and a review
+    that waits on the person is not the agent failing, so it is not counted. A
+    phase whose count is 0 is left out. A review with no phase id, or one that is
+    not text, is skipped: a saved ledger keys its counts by phase id and would not
+    load. `since_event` must be a whole number from 0 to the number of events; a
+    larger one means the log is shorter than when the run began, so ValueError.
     """
     if (isinstance(since_event, bool) or not isinstance(since_event, int)
             or not 0 <= since_event <= len(events)):
         raise ValueError(f"since_event must be a whole number from 0 to {len(events)}, the "
                          f"events in the goal's log; got {since_event!r}")
-    counts: dict[str, int] = {}
-    for event in events[since_event:]:
-        if event.event_type != EventType.PHASE_REVIEWED:
-            continue
-        phase = event.payload.get("phase_id")
-        if not isinstance(phase, str) or not phase:
-            continue
-        gate = event.payload.get("gate_result")
-        if (gate.get("verdict") if isinstance(gate, dict) else None) != GateVerdict.PASS:
-            counts[phase] = counts.get(phase, 0) + 1
-    return counts
+    window = events[since_event:]
+    phases = dict.fromkeys(
+        phase for event in window if event.event_type == EventType.PHASE_REVIEWED
+        for phase in [event.payload.get("phase_id")] if isinstance(phase, str) and phase
+    )
+    counts = {phase: failed_review_count(window, phase) for phase in phases}
+    return {phase: count for phase, count in counts.items() if count}
 
 
 def step_state(session_state: object) -> StepState:

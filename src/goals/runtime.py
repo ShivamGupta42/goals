@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import os
@@ -468,10 +469,20 @@ def _failed_review_count(cwd: Path, phase_id: str) -> int:
     not reset it on its own, so an agent can't dodge the cap; a phase that is
     reopened after being accepted still starts fresh, because the accept already
     reset it. Reviews that wait on the user (``NEEDS_HUMAN``) are not failures of
-    the agent and are not counted.
+    the agent and are not counted. The rule itself is ``failed_review_count``.
+    """
+    return failed_review_count(EventStore(active_goal_dir(cwd)).read_events(), phase_id)
+
+
+def failed_review_count(events: Sequence[Event], phase_id: str) -> int:
+    """Failed ``phase-review`` reviews of ``phase_id`` in ``events`` since its last accept.
+
+    A verdict of ``PASS`` or ``NEEDS_HUMAN`` is not a failure, a review from any
+    other gate is not counted, and a ``phase_accepted`` of the phase sets the count
+    back to 0. Pure: reads only the events given.
     """
     count = 0
-    for event in EventStore(active_goal_dir(cwd)).read_events():
+    for event in events:
         if event.payload.get("phase_id") != phase_id:
             continue
         if event.event_type == EventType.PHASE_ACCEPTED:

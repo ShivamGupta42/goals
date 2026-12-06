@@ -39,7 +39,13 @@ from goals.run_state import (
 from goals.runner import claude
 from goals.runner.decide import RunState, StepState
 from goals.runner.ledger import Caps, Ledger, from_json, to_json
-from goals.runtime import create_goal, default_phases, run_gate
+from goals.runtime import (
+    _failed_review_count,
+    create_goal,
+    default_phases,
+    failed_review_count,
+    run_gate,
+)
 from goals.storage import EventStore, GoalsError
 from goals.workflows import check_workflow, next_workflow
 
@@ -97,12 +103,17 @@ def accept_all(folder: Path) -> None:
         append(folder, EventType.PHASE_ACCEPTED, {"phase_id": phase})
 
 
-def review(phase: str | None, verdict: str | None = "fail", **payload) -> Event:
+def review(phase: str | None, verdict: str | None = "fail", *, gate: str = "phase-review",
+           **payload) -> Event:
     if phase is not None:
         payload["phase_id"] = phase
     if verdict is not None:
-        payload["gate_result"] = {"gate_id": "phase-review", "verdict": verdict}
+        payload["gate_result"] = {"gate_id": gate, "verdict": verdict, "summary": "x"}
     return Event(goal_id="g", event_type=EventType.PHASE_REVIEWED, payload=payload)
+
+
+def accepted(phase: str) -> Event:
+    return Event(goal_id="g", event_type=EventType.PHASE_ACCEPTED, payload={"phase_id": phase})
 
 
 # --- The state the decision core reads ------------------------------------------------------
@@ -162,9 +173,17 @@ def test_waiting_on_is_the_briefs_own_answer(tmp_path: Path, monkeypatch, said: 
 
 COUNTS = [
     ("a pass is not a failure", [review("P1", "pass")], {}),
-    ("every other verdict is", [review("P1", v) for v in ("fail", "blocked", "needs_human",
-                                                          "unsafe")], {"P1": 4}),
-    ("no verdict at all is", [review("P1", None)], {"P1": 1}),
+    ("fail, blocked and unsafe are", [review("P1", v) for v in ("fail", "blocked", "unsafe")],
+     {"P1": 3}),
+    ("a review waiting on the person is not",
+     [review("P1", "needs_human"), review("P1", "needs_human"), review("P1")], {"P1": 1}),
+    ("only the phase review gate counts", [review("P1", gate="merge-check"), review("P1")],
+     {"P1": 1}),
+    ("a review with no gate result is not", [review("P1", None)], {}),
+    ("an accept starts the count again", [review("P1"), review("P1"), accepted("P1"),
+                                          review("P1")], {"P1": 1}),
+    ("an accept of another phase does not", [review("P1"), accepted("P2"), review("P1")],
+     {"P1": 2}),
     ("per phase", [review("P1"), review("P2"), review("P1")], {"P1": 2, "P2": 1}),
     ("no phase id is skipped", [review(None), review("P1")], {"P1": 1}),
     ("an empty phase id is skipped", [review("")], {}),
@@ -179,11 +198,43 @@ def test_count_failed_reviews(name: str, events: list[Event], expected: dict) ->
     assert count_failed_reviews(events) == expected
 
 
+@pytest.mark.parametrize("name, events, expected", COUNTS, ids=[row[0] for row in COUNTS])
+def test_the_engines_count_is_the_same_rule(name: str, events: list[Event],
+                                            expected: dict) -> None:
+    for phase in ("P1", "P2"):
+        assert failed_review_count(events, phase) == expected.get(phase, 0), phase
+
+
 def test_failed_reviews_count_only_from_since_event() -> None:
-    events = [review("P1"), review("P1"), review("P2"), review("P1", "pass"), review("P1")]
-    assert count_failed_reviews(events, since_event=0) == {"P1": 3, "P2": 1}
-    assert count_failed_reviews(events, since_event=2) == {"P1": 1, "P2": 1}
-    assert count_failed_reviews(events, since_event=5) == {}
+    events = [review("P1"), review("P1"), review("P2"), review("P1", "pass"), review("P1"),
+              accepted("P2")]
+    assert count_failed_reviews(events, since_event=0) == {"P1": 3}  # P2 was accepted
+    assert count_failed_reviews(events, since_event=2) == {"P1": 1}
+    assert count_failed_reviews(events, since_event=6) == {}
+    # An accept before the window cannot reset what the window counts, nor one after it.
+    assert count_failed_reviews([review("P2"), accepted("P2"), review("P2")],
+                                since_event=2) == {"P2": 1}
+
+
+def test_count_failed_reviews_matches_the_engine_on_a_real_goal(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    for phase, verdict, gate in [
+        ("P1", "fail", "phase-review"), ("P1", "needs_human", "phase-review"),
+        ("P1", "blocked", "phase-review"), ("P1", "fail", "other-gate"),
+        ("P2", "unsafe", "phase-review"), ("P1", "pass", "phase-review"),
+        ("P2", "fail", "phase-review"),
+    ]:
+        append(folder, EventType.PHASE_REVIEWED, {"phase_id": phase, "gate_result": {
+            "gate_id": gate, "verdict": verdict, "summary": "x"}})
+    append(folder, EventType.PHASE_ACCEPTED, {"phase_id": "P1"})
+    append(folder, EventType.PHASE_REVIEWED, {"phase_id": "P1", "gate_result": {
+        "gate_id": "phase-review", "verdict": "fail", "summary": "x"}})
+    run_gate(folder, "P2")  # a real review: no evidence on P2, so it fails
+
+    counts = count_failed_reviews(EventStore(goal_dir(folder)).read_events())
+    assert counts == {"P1": 1, "P2": 3}
+    for phase in PHASES:
+        assert counts.get(phase, 0) == _failed_review_count(folder, phase), phase
 
 
 @pytest.mark.parametrize("bad", [-1, 6, True, 1.0, "0"],
