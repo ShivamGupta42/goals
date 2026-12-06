@@ -67,10 +67,12 @@ flowchart TB
   `checkpoint_workflows.py`.
 - **The runner's own modules stand alone.** Every module in `runner/` (the
   session starter, ledger, decision core, lock and stop file) imports nothing from
-  the rest of Goals; `decide.py` imports only the ledger beside it. The goal reader,
-  `run_state.py`, is the one bridge: it sits with the views, reads the goal through
-  the engine, and imports the decision core's types, which is the `views --> runner`
-  arrow. Nothing in `src/goals/` calls the reader yet, and nothing else in
+  the rest of Goals; `decide.py` imports only the ledger beside it. Two modules in
+  the views layer join them to the engine, and they are the `views --> runner`
+  arrow. The goal reader, `run_state.py`, reads the goal through the engine and
+  imports the decision core's types. The loop, `run_loop.py`, uses the reader, the
+  workspace check in `runtime.py`, and the ledger, decision core, lock and stop
+  file. Nothing in `src/goals/` calls the loop yet, and nothing else in
   `src/goals/` imports `runner/`. See [runner and bench](runner-and-bench.md).
 
 ## Layers in one line each
