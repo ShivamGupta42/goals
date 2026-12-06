@@ -35,7 +35,11 @@ The order of work:
    forget why the run last ended, and save.
 4. Before each step: the stop file, then find the goal again and check its workspace,
    read it, and `decide`. A step: `start_step` and save, before the agent runs; run
-   the agent; read the goal; `after_step` and save; `decide` with the step's outcome.
+   the agent; close the step with the figures it reported and save, before the goal
+   is read, so a read that fails cannot lose what it spent; read the goal; update the
+   stall count and failed reviews and save; `decide` with the step's outcome. Any
+   error while reading the goal (a log the engine cannot replay raises `KeyError`,
+   say) ends the run with exit 5 and a reason.
 5. At the end: save the ledger with `stop_reason`; when the run stopped on a stop
    file, remove it, so the next start is not stopped at once; give the lock back.
 
@@ -92,7 +96,8 @@ import math
 import os
 import re
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -104,14 +109,14 @@ from goals.runner.decide import (
     Decision,
     RunState,
     StepOutcome,
-    after_step,
+    close_with_outcome,
+    count_progress,
     decide,
 )
 from goals.runner.ledger import (
     Caps,
     Ledger,
     charge_interrupted,
-    close_step,
     load_ledger,
     save_ledger,
     start_step,
@@ -204,8 +209,9 @@ def run_loop(
         _check_allotment("token", allotment_tokens, whole=True)
         if caps is not None:
             caps.validate()
-        goal_dir = find_goal(folder, goal_id)
-        claim_worktree(folder)
+        with _reading_the_goal():
+            goal_dir = find_goal(folder, goal_id)
+            claim_worktree(folder)
     except _FAILURES as exc:
         return RunResult(_not_started(exc), None, None)
     run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
@@ -266,7 +272,8 @@ class _Run:
         if not os.path.lexists(self.path):  # a broken link is refused below, not replaced
             if caps is None:
                 raise ValueError("a new run needs caps: at least a money or a token cap")
-            return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
+            with _reading_the_goal():
+                return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
         try:
             ledger = load_ledger(self.path)
         except (ValueError, OSError) as exc:
@@ -278,7 +285,8 @@ class _Run:
             raise ValueError(f"a run's caps are fixed when it is created, and these differ "
                              f"({changed}). Start it again with no caps to use its own, or "
                              "start a new run under another run id.")
-        size = event_offset(self.goal_dir)
+        with _reading_the_goal():
+            size = event_offset(self.goal_dir)
         if ledger.log_start > size:
             raise ValueError(f"the run began at event {ledger.log_start} of the goal's log, but "
                              f"the log holds {size} events now: the ledger {self.path} does not "
@@ -309,18 +317,15 @@ class _Run:
                 return _error(f"the agent failed in step {number} ({type(exc).__name__}: "
                               f"{exc}); the step stays open and is charged its whole "
                               "allotment when the run starts again")
-            self.where = f"reading the goal after step {number}"
-            try:
-                after = self._read()
-            except _FAILURES:
-                # The step's own figures are known: keep them, so the end can save them.
-                self.ledger = close_step(self.ledger, result=outcome.state,
-                                         cost_usd=outcome.cost_usd, tokens=outcome.tokens,
-                                         seconds=outcome.seconds, session_id=outcome.session_id,
-                                         detail=outcome.detail)
-                raise
+            # What the step spent is known now: save it before the goal is read, so a
+            # read that fails cannot lose it. Kept even if the save fails, for the end.
             self.where = f"saving step {number}"
-            self.ledger = after_step(self.ledger, before, after, outcome)
+            self.ledger = close_with_outcome(self.ledger, outcome)
+            self._save(self.ledger)
+            self.where = f"reading the goal after step {number}"
+            after = self._read()
+            self.where = f"saving step {number}"
+            self.ledger = count_progress(self.ledger, before, after, outcome)
             self._save(self.ledger)
             decision = decide(self.ledger, after, stop_requested(self.runs), outcome)
             if decision.exit_code is not None:
@@ -328,17 +333,19 @@ class _Run:
 
     def _check_goal(self) -> None:
         """Find the goal again and check its workspace, as before the first step."""
-        found = find_goal(self.folder, self.goal_dir.name)
-        if found != self.goal_dir:
-            raise GoalsError(f"{self.folder} now leads to the goal folder {found}, not to "
-                             f"{self.goal_dir}")
-        claim_worktree(self.folder)
+        with _reading_the_goal():
+            found = find_goal(self.folder, self.goal_dir.name)
+            if found != self.goal_dir:
+                raise GoalsError(f"{self.folder} now leads to the goal folder {found}, not to "
+                                 f"{self.goal_dir}")
+            claim_worktree(self.folder)
 
     def _read(self) -> RunState:
         if not self.goal_dir.is_dir():
             raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
                              "removed")
-        return read_run_state(self.goal_dir, since_event=self.ledger.log_start)
+        with _reading_the_goal():
+            return read_run_state(self.goal_dir, since_event=self.ledger.log_start)
 
     def _start(self, number: int, before: RunState, prompt: str) -> StepRequest:
         """Record the step as started and save it; only then is it handed to the agent."""
@@ -362,7 +369,8 @@ class _Run:
     def _save(self, ledger: Ledger) -> None:
         # save_ledger makes missing folders; a goal folder that was moved must not be made again.
         if not self.goal_dir.is_dir():
-            raise GoalsError(f"the goal's folder {self.goal_dir} is gone")
+            raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
+                             "removed")
         save_ledger(ledger, self.path)
 
     def _end(self, decision: Decision) -> RunResult:
@@ -380,6 +388,19 @@ class _Run:
                 reason += (f"; the stop file could not be removed, so the next start would "
                            f"stop at once: remove it by hand ({exc})")
         return RunResult(replace(decision, reason=reason), self.ledger, self.path)
+
+
+@contextmanager
+def _reading_the_goal() -> Iterator[None]:
+    """Around every read of the goal: an error of a kind the run does not expect becomes a
+    GoalsError, so a log of a shape the engine cannot replay (it raises KeyError, say) ends
+    the run with a reason, not a traceback. The only broad catch in the loop."""
+    try:
+        yield
+    except _FAILURES:
+        raise
+    except Exception as exc:  # noqa: BLE001 - see above
+        raise GoalsError(f"the goal's log could not be read: {type(exc).__name__}: {exc}") from exc
 
 
 def _allotment(given: float | None, cap: float | None, used: float) -> float | None:

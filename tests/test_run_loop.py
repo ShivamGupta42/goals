@@ -650,6 +650,95 @@ def test_a_folder_that_now_leads_to_another_goal_ends_the_run(tmp_path: Path) ->
     assert "newer-goal" in result.decision.reason
 
 
+# --- A goal log the engine cannot read ------------------------------------------------------
+
+
+def damage_the_log(folder: Path, kind: str) -> None:
+    log = goal_dir(folder) / "events.jsonl"
+    text = log.read_text()
+    first = json.loads(text.split("\n")[0])
+    if kind == "the first event has no snapshot":
+        log.write_text(json.dumps({**first, "payload": {}}) + "\n" + text.split("\n", 1)[1])
+    elif kind == "a phase event names no phase":
+        extra = {**first, "event_id": "evt-x", "event_type": "phase_started", "payload": {}}
+        log.write_text(text + json.dumps(extra) + "\n")
+    elif kind == "a line that is not JSON":
+        log.write_text(text + "{not json\n")
+    elif kind == "bytes that are not text":
+        log.write_bytes(b"\xff\xfe\x00bad")
+    elif kind == "emptied":
+        log.write_text("")
+    else:
+        raise AssertionError(kind)
+
+
+LOG_DAMAGE = [
+    # how the log is damaged, words in the reason
+    ("the first event has no snapshot", "the goal's log could not be read: KeyError"),
+    ("a phase event names no phase", "the goal's log could not be read: KeyError"),
+    ("a line that is not JSON", "Invalid event at"),
+    ("bytes that are not text", "can't decode"),
+    ("emptied", "No events found|Cannot derive a snapshot"),
+]
+
+
+@pytest.mark.parametrize("kind, words", LOG_DAMAGE, ids=[row[0] for row in LOG_DAMAGE])
+def test_a_goal_log_damaged_before_the_start_is_exit_5_and_writes_nothing(
+        tmp_path: Path, kind: str, words: str) -> None:
+    folder = project(tmp_path)
+    damage_the_log(folder, kind)
+    before = files(folder)
+    agent = Script(step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.ledger, agent.requests) == (ERROR, None, [])
+    assert result.decision.reason.startswith("the run did not start: ")
+    assert re.search(words, result.decision.reason), result.decision.reason
+    assert files(folder) == before
+
+
+@pytest.mark.parametrize("kind, words", LOG_DAMAGE, ids=[row[0] for row in LOG_DAMAGE])
+def test_a_goal_log_damaged_during_a_step_keeps_the_steps_true_cost(
+        tmp_path: Path, kind: str, words: str) -> None:
+    # The step reports $1.50 on an allotment of $1.00 (a tool may overshoot by a turn).
+    # What it spent is saved before the goal is read, so a read that fails cannot lose it
+    # or leave it to be charged only its allotment.
+    folder = project(tmp_path)
+
+    def agent(request: StepRequest) -> StepOutcome:
+        damage_the_log(request.folder, kind)
+        return StepOutcome(state="ok", cost_usd=1.5, tokens=100, seconds=30.0)
+
+    result = run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+
+    assert result.exit_code == ERROR
+    assert result.decision.reason.startswith("reading the goal after step 1: ")
+    assert re.search(words, result.decision.reason), result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert saved == result.ledger
+    assert (saved.open_step(), saved.records[0].cost_usd, saved.spent_usd) == (None, 1.5, 1.5)
+
+
+def test_a_step_that_overspent_is_charged_what_it_spent_once_the_log_is_mended(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    log = goal_dir(folder) / "events.jsonl"
+    good = log.read_text()
+
+    def agent(request: StepRequest) -> StepOutcome:
+        damage_the_log(request.folder, "a phase event names no phase")
+        return StepOutcome(state="ok", cost_usd=1.5, tokens=100, seconds=30.0)
+
+    assert run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0).exit_code == ERROR
+    log.write_text(good)  # the person mends the log
+    resumed = run(folder, Script(step(ask_the_person, cost=0.1)), caps=None, allotment_usd=1.0,
+                  session_ids="R")
+    assert resumed.exit_code == NEEDS_YOU
+    assert [r.cost_usd for r in resumed.ledger.records] == [1.5, 0.1]
+    assert resumed.ledger.spent_usd == pytest.approx(1.6)
+
+
 # --- Failures that end the run with exit 5 and change no file -------------------------------
 
 
