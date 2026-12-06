@@ -157,6 +157,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `runner/claude.py` | runner | session runner | Starts one headless Claude Code session (`claude -p`) with a clock and a budget, and reports how it ended. |
 | `runner/ledger.py` | runner | runner | An unattended run's caps and saved ledger (spend, time, steps, stalls, one record per step), written atomically; charges a step cut off by a crash its whole allotment. |
 | `runner/decide.py` | runner | runner | The pure rule for an unattended run's next move (continue, done, needs you, cap hit, stuck, tool error, stopped), with exit codes, and the ledger update after each step. |
+| `runner/lock.py` | runner | runner | One lock per goal (`runner.lock`: pid, host, start time), taken with an exclusive create, so two unattended runs never work one goal at once; a dead owner's lock is taken over under a guard file. |
 | `runner/stop.py` | runner | runner | The stop file: a person leaves `STOP` in the run's folder to ask an unattended run to stop; only whether it exists counts. |
 
 The `schemas/` modules are narrower import paths onto `models.py`. Today only
