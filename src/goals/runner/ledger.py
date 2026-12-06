@@ -113,6 +113,9 @@ class Ledger:
             if not _usable(getattr(self, name)):
                 raise ValueError(f"{name} must be a finite number of at least zero, "
                                  f"got {getattr(self, name)!r}")
+        if not _count(self.log_start):
+            raise ValueError(f"log_start must be a whole number of at least zero, "
+                             f"got {self.log_start!r}")
 
     def open_step(self) -> StepRecord | None:
         """The step recorded as started and not yet closed, if there is one."""
@@ -232,7 +235,7 @@ def from_json(text: str) -> Ledger:
         caps = Caps(**data.pop("caps"))
         records = tuple(StepRecord(**record) for record in data.pop("records"))
         ledger = Ledger(caps=caps, records=records, **data)
-    except TypeError as exc:
+    except (TypeError, ValueError) as exc:  # ValueError: the checks in Ledger and Caps
         raise ValueError(f"not a run ledger: {exc}") from exc
     problem = _damage(ledger)
     if problem:

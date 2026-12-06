@@ -3,7 +3,7 @@
     decision = decide(ledger, state, stop_requested)
     if decision.kind == "continue":
         ledger = start_step(ledger, ...)       # then save, run the session, read the goal again
-        ledger = after_step(ledger, before, after, outcome)
+        ledger = after_step(ledger, before, after, outcome)  # or its two halves, see there
         decision = decide(ledger, after, stop_requested, outcome)
 
 `decide` reads only the run's ledger and the goal's state, both passed in, so the
@@ -158,15 +158,29 @@ def _caps_reached(ledger: Ledger) -> list[str]:
 def after_step(ledger: Ledger, before: RunState, after: RunState, outcome: StepOutcome) -> Ledger:
     """Close the open step with its outcome, then update the stall count and failed reviews.
 
+    The two halves are `close_with_outcome` and `count_progress`. A loop that must
+    save what the step spent before it reads the goal again calls them one by one.
+    """
+    return count_progress(close_with_outcome(ledger, outcome), before, after, outcome)
+
+
+def close_with_outcome(ledger: Ledger, outcome: StepOutcome) -> Ledger:
+    """Close the open step with the figures the step reported. Needs no read of the goal."""
+    return close_step(ledger, result=outcome.state, cost_usd=outcome.cost_usd,
+                      tokens=outcome.tokens, seconds=outcome.seconds,
+                      session_id=outcome.session_id, detail=outcome.detail)
+
+
+def count_progress(ledger: Ledger, before: RunState, after: RunState,
+                   outcome: StepOutcome) -> Ledger:
+    """Update the stall count and failed reviews from the goal read before and after a step.
+
     The stall count goes back to 0 when the step got a phase accepted, and up by 1
     when it did not, so a silent step (the goal's log did not grow at all) counts
     double. A step whose state is not in FINE_STATES leaves the count alone: the
     run stops on the error, not on a stall. Failed reviews keep the highest count
     seen per phase.
     """
-    ledger = close_step(ledger, result=outcome.state, cost_usd=outcome.cost_usd,
-                        tokens=outcome.tokens, seconds=outcome.seconds,
-                        session_id=outcome.session_id, detail=outcome.detail)
     reviews = dict(ledger.failed_reviews)
     for phase, count in after.failed_reviews.items():
         reviews[phase] = max(reviews.get(phase, 0), count)
