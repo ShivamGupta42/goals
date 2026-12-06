@@ -366,33 +366,41 @@ def test_the_step_clock_is_step_minutes_cut_to_the_active_time_left(tmp_path: Pa
 
 # --- Each cap ends the run, with exact totals -----------------------------------------------
 
+# Each step costs $0.25, 100 tokens and 30 s unless the row says otherwise. A step that
+# does nothing adds 2 to the stall count; one that does work but accepts no phase adds 1.
 CAPS = [
-    ("money", Caps(money_usd=1.0), step(), CAP_HIT, 4, "money", {"spent_usd": 1.0}),
-    ("tokens", Caps(tokens=1000), step(tokens=250), CAP_HIT, 4, "tokens",
-     {"tokens_used": 1000}),
-    ("steps", Caps(money_usd=10.0, max_steps=3), step(), CAP_HIT, 3, "steps",
-     {"spent_usd": 0.75}),
+    # name, caps, step, exit, reason words, then steps, $, tokens, seconds, stalls, reviews
+    ("money", Caps(money_usd=1.0), step(), CAP_HIT, "money $1.00 of $1.00",
+     (4, 1.0, 400, 120.0, 8, {})),
+    ("tokens", Caps(tokens=1000), step(tokens=250), CAP_HIT, "tokens 1000 of 1000",
+     (4, 1.0, 1000, 120.0, 8, {})),
+    ("steps", Caps(money_usd=10.0, max_steps=3), step(), CAP_HIT, "steps 3 of 3",
+     (3, 0.75, 300, 90.0, 6, {})),
     ("active hours", Caps(money_usd=10.0, active_hours=0.25, step_minutes=6),
-     step(seconds=300.0), CAP_HIT, 3, "active time", {"active_seconds": 900.0}),
-    ("failed reviews", Caps(money_usd=10.0, max_failed_reviews=2), step(fail_a_review), STUCK, 2,
-     "failed its review 2 times", {"failed_reviews": {"P1": 2}}),
-    ("stall limit", Caps(money_usd=10.0, max_stalled_steps=3), step(), STUCK, 2,
-     "stall count 4", {"stalled_steps": 4}),
+     step(seconds=300.0), CAP_HIT, "active time 0.25 h of 0.25 h",
+     (3, 0.75, 300, 900.0, 6, {})),
+    ("failed reviews", Caps(money_usd=10.0, max_failed_reviews=2), step(fail_a_review), STUCK,
+     "phase P1 has failed its review 2 times", (2, 0.5, 200, 60.0, 2, {"P1": 2})),
+    ("stall limit", Caps(money_usd=10.0, max_stalled_steps=3), step(), STUCK,
+     "stall count 4 reached its cap of 3", (2, 0.5, 200, 60.0, 4, {})),
 ]
 
 
-@pytest.mark.parametrize("name, caps, action, code, steps, words, totals", CAPS,
+@pytest.mark.parametrize("name, caps, action, code, words, totals", CAPS,
                          ids=[row[0] for row in CAPS])
-def test_each_cap_ends_the_run(tmp_path: Path, name: str, caps: Caps, action: Action, code: int,
-                               steps: int, words: str, totals: dict) -> None:
+def test_each_cap_ends_the_run_with_exact_totals(tmp_path: Path, name: str, caps: Caps,
+                                                 action: Action, code: int, words: str,
+                                                 totals: tuple) -> None:
     folder = project(tmp_path)
     agent = Script(action)
     result = run(folder, agent, caps=caps)
-    assert (result.exit_code, len(agent.requests), result.ledger.steps) == (code, steps, steps)
+    ledger = result.ledger
+    assert result.exit_code == code
     assert words in result.decision.reason
-    for field_name, value in totals.items():
-        assert getattr(result.ledger, field_name) == value, field_name
-    assert load_ledger(ledger_file(folder)) == result.ledger
+    assert (ledger.steps, ledger.spent_usd, ledger.tokens_used, ledger.active_seconds,
+            ledger.stalled_steps, ledger.failed_reviews) == totals
+    assert len(agent.requests) == ledger.steps
+    assert load_ledger(ledger_file(folder)) == ledger
 
 
 # --- Waiting on the person, and agent errors ------------------------------------------------
@@ -591,6 +599,9 @@ FAILURES = [
      r"money_usd: 10\.0 saved, 20\.0 given"),
     ("a start past the end of the goal's log", lambda f: saved_ledger(f, log_start=99),
      {"caps": None}, "began at event 99 of the goal's log, but the log holds 1"),
+    ("a broken link where the ledger goes", lambda f: (
+        ledger_file(f).parent.mkdir(parents=True), ledger_file(f).symlink_to(f / "gone.json")),
+     {}, "cannot be used: .*No such file"),
     ("another run holds the lock", lock_held_by_a_live_run, {}, "another run holds the lock"),
     ("a run id that is a path", None, {"run_id": "../r1"}, "run id"),
     ("a run id named like the stop file", None, {"run_id": "stop"}, "run id"),
@@ -660,6 +671,87 @@ def test_a_lock_that_cannot_be_given_back_ends_with_exit_5_and_says_so(
                                       "read-only file system")
     assert result.ledger.stop_reason == "the goal is waiting on you"  # the run's own reason
     assert load_ledger(ledger_file(folder)) == result.ledger
+
+
+def test_a_failing_git_command_is_exit_5_not_a_traceback(tmp_path: Path, monkeypatch) -> None:
+    # The workspace check asks git with check=True, which raises CalledProcessError, not
+    # OSError. Before the first step the run does not start; before a later one it ends.
+    folder = project(tmp_path)
+    calls = []
+
+    def git_fails_from(first_failing_call: int):
+        def check(path: Path):
+            calls.append(path)
+            if len(calls) >= first_failing_call:
+                raise subprocess.CalledProcessError(128, ["git", "branch", "--show-current"])
+        return check
+
+    monkeypatch.setattr(loop_module, "claim_worktree", git_fails_from(1))
+    refused = run(folder, Script(step()))
+    assert (refused.exit_code, refused.ledger) == (ERROR, None)
+    assert "the run did not start: Command" in refused.decision.reason
+
+    calls.clear()
+    monkeypatch.setattr(loop_module, "claim_worktree", git_fails_from(3))  # before step 2
+    agent = Script(step())
+    ended = run(folder, agent)
+    assert (ended.exit_code, len(agent.requests), ended.ledger.steps) == (ERROR, 1, 1)
+    assert "checking the goal before step 2: Command" in ended.decision.reason
+
+
+def disk_full_when_a_step_starts(patch: pytest.MonkeyPatch) -> None:
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        if ledger.open_step() is not None:
+            raise OSError("no space left on device")
+        real(ledger, path)
+
+    patch.setattr(loop_module, "save_ledger", save)
+
+
+def disk_full_once_a_step_ran(patch: pytest.MonkeyPatch) -> None:
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        if ledger.records and ledger.open_step() is None:
+            raise OSError("no space left on device")
+        real(ledger, path)
+
+    patch.setattr(loop_module, "save_ledger", save)
+
+
+def test_a_step_whose_start_cannot_be_saved_never_runs(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    agent = Script(step())
+    with monkeypatch.context() as patch:
+        disk_full_when_a_step_starts(patch)
+        result = run(folder, agent)
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert "starting step 1: no space left on device" in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.steps, saved.spent_usd, saved.stop_reason) == (0, 0.0, result.decision.reason)
+    assert saved == result.ledger
+
+
+def test_a_step_whose_end_cannot_be_saved_is_charged_in_full_at_the_next_start(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    agent = Script(step(decide_something, cost=0.4))
+    with monkeypatch.context() as patch:
+        disk_full_once_a_step_ran(patch)
+        result = run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "saving step 1: no space left on device" in result.decision.reason
+    assert "the ledger was not saved" in result.decision.reason
+    assert result.ledger.spent_usd == 0.4  # the run knew the true cost; the disk did not
+    assert load_ledger(ledger_file(folder)).open_step() is not None
+
+    resumed = run(folder, Script(step(ask_the_person, cost=0.1)), caps=None, allotment_usd=1.0,
+                  session_ids="R")
+    assert resumed.exit_code == NEEDS_YOU
+    assert resumed.ledger.records[0].result == "interrupted"
+    assert resumed.ledger.records[0].cost_usd == 1.0 >= 0.4
 
 
 # --- Crash safety ---------------------------------------------------------------------------

@@ -59,13 +59,14 @@ removes it after saving the final ledger and ends with exit 130. A stop file lef
 before is honoured the same way when a run starts.
 
 Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
-reason, never a traceback: the goal cannot be found or its workspace is wrong, the
-ledger is damaged or does not fit the goal's log, the caps are bad or differ from the
-saved ones, another run holds the lock, a save fails, or the agent raises or returns
-something other than a `StepOutcome`. An agent that fails like that leaves its step
-open, so the next start charges it its whole allotment. If the lock cannot be given
-back, the run ends with exit 5 too, and the reason gives both the run's own reason
-and the error; the saved ledger keeps the run's own reason.
+reason, never a traceback: the goal cannot be found or its workspace is wrong, a git
+command fails, the ledger is damaged or does not fit the goal's log, the caps are bad
+or differ from the saved ones, another run holds the lock, a save fails, or the agent
+raises or returns something other than a `StepOutcome`. An agent that fails like that
+leaves its step open, so the next start charges it its whole allotment. When saving
+a step as started fails, the step was never recorded, so its agent does not run. If
+the lock cannot be given back, the run ends with exit 5 too, and the reason gives
+both the run's own reason and the error; the saved ledger keeps the run's own reason.
 
 Not tested here, because nothing can do it yet: stopping a step while it runs, a
 reply from the person delivered to the session that asked, and the check that the
@@ -75,7 +76,9 @@ plugin and its hooks are installed (the session starter has no state for that ye
 from __future__ import annotations
 
 import math
+import os
 import re
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
@@ -117,8 +120,9 @@ _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 #: a run named "stop" would be the stop file.
 _TAKEN = {name.lower() for name in (STOP_NAME, LOCK_NAME, TAKEOVER_NAME)}
 #: What an expected failure raises: the engine's errors, a bad or damaged value, the
-#: file system. Anything else is a bug and is raised.
-_FAILURES = (GoalsError, ValueError, OSError)
+#: file system, a git command that fails (the workspace check asks git with check=True).
+#: Anything else is a bug and is raised.
+_FAILURES = (GoalsError, ValueError, OSError, subprocess.SubprocessError)
 _STOPPED = Decision("stopped", "stopped by you", EXIT_STOPPED)
 
 
@@ -240,7 +244,7 @@ class _Run:
 
     def _open(self, caps: Caps | None) -> Ledger:
         """The run's ledger: the saved one, or a new one. Raises ValueError to refuse."""
-        if not self.path.exists():
+        if not os.path.lexists(self.path):  # a broken link is refused below, not replaced
             if caps is None:
                 raise ValueError("a new run needs caps: at least a money or a token cap")
             return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
