@@ -1,0 +1,156 @@
+"""Read a goal for an unattended run: which goal to run, and its state between steps.
+
+    goal_dir = find_goal(folder)                     # refuses when it is not clear which goal
+    start = event_offset(goal_dir)                   # where this run begins in the goal's log
+    state = read_run_state(goal_dir, since_event=start)
+    decision = decide(ledger, state, stop_requested(...))
+
+The runner's own modules (`goals/runner/`) import nothing from the engine, so the
+loop can be tested and reused on its own. This module is the bridge: it turns a
+goal's event log into the decision core's `RunState`, and the session starter's
+end state into the decision core's step state. Nothing in `goals` calls it yet.
+
+It only reads: no event, no file under the goal or the project, nothing under
+GOALS_HOME. The brief it builds runs the same read-only checks `goals check` and
+the Stop hook run (git queries, the installed skills).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+
+from goals.brief import build_goal_brief
+from goals.handoff import REPLY_HOOK_ACTOR
+from goals.models import Event, EventType, GateVerdict, GoalStatus, PhaseStatus
+from goals.runner.decide import RunState, StepState
+from goals.runtime import _existing_goal_ids, active_goal_dir
+from goals.storage import EventStore, GoalsError, derive_snapshot
+
+#: Goals that need nothing more, so they never make the choice of goal ambiguous.
+_FINISHED = (GoalStatus.COMPLETE, GoalStatus.FAILED)
+
+#: How the session starter (`goals.runner.claude.State`) names the end of a session, and
+#: what the decision core calls it. Anything else is an error.
+_STEP_STATES: dict[str, StepState] = {
+    "finished": "ok",
+    "budget_hit": "budget_hit",
+    "timed_out": "timed_out",
+    "error": "error",
+    "didnt_start": "did_not_start",
+}
+
+
+def find_goal(folder: Path, goal_id: str | None = None) -> Path:
+    """The goal folder an unattended run in `folder` works on, or GoalsError saying why not.
+
+    The lookup is the engine's own (`active_goal_dir`): the one every `goals`
+    command run in `folder` uses, so the run and its agent sessions see one goal.
+
+    - With no id, the one goal in `folder` that is not complete or failed. When
+      there are several, it refuses and names them. A goal whose log cannot be read
+      counts as in progress, so it can never be passed over by mistake. When every
+      goal is finished, the engine's pick is returned and the run will end as done.
+    - With an id, that goal, which must be in `folder`.
+    - Either way it refuses a goal other than the engine's pick (the most recently
+      updated one): the agent's own `goals` commands would record work on that one.
+    """
+    picked = active_goal_dir(folder)  # GoalsError, with the engine's hint, when there is none
+    goals = picked.parent
+    ids = sorted({*_existing_goal_ids(goals.parents[1]), picked.name})
+    if goal_id is None:
+        live = [name for name in ids if _in_progress(goals / name)]
+        if len(live) > 1:
+            raise GoalsError(
+                f"{len(live)} goals are in progress in {goals.parents[1]}: {', '.join(live)}. "
+                "Name the one to run."
+            )
+        chosen = goals / live[0] if live else picked
+    elif goal_id in ids:
+        chosen = goals / goal_id
+    else:
+        raise GoalsError(f"No goal {goal_id!r} in {goals.parents[1]}. Goals here: {', '.join(ids)}.")
+    if chosen != picked:
+        raise GoalsError(
+            f"Goal {chosen.name} is not the one `goals` commands in {goals.parents[1]} act on: "
+            f"they act on {picked.name}, the most recently updated, so the agent would record "
+            f"its work there. Run {chosen.name} from a folder of its own (a worktree)."
+        )
+    return chosen
+
+
+def _in_progress(goal_dir: Path) -> bool:
+    try:
+        return EventStore(goal_dir).snapshot().status not in _FINISHED
+    except Exception:  # noqa: BLE001 - an unreadable log: its state is unknown, so count it
+        return True
+
+
+def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
+    """The goal as the decision core reads it, from one read of its log.
+
+    - `waiting_on` is the brief's own answer (`build_goal_brief`, as `goals check`
+      and the Stop hook use it), with "no one" written "none". Any other value is
+      passed on unchanged, so the decision core stops the run on it.
+    - `complete` is the goal's status being complete; `phase_id` is its current
+      phase, or None; `accepted` is the number of accepted phases.
+    - `event_count` counts the events that record the agent's work: every event but
+      the person's replies the reply hook recorded (actor `REPLY_HOOK_ACTOR`). A
+      session that does nothing adds no event (the session-start and Stop hooks
+      write none), but a reply could arrive while it runs, and it is not the
+      agent's doing. A session note does count: the agent wrote it.
+    - `failed_reviews` counts reviews that did not pass, per phase, only among the
+      events from index `since_event` of the whole log on (see
+      `count_failed_reviews`). Pass `event_offset(goal_dir)` from when the run
+      began, so reviews a goal failed before this run cannot stop it at its first
+      step. That number is the log's length, not `event_count`.
+    """
+    events = EventStore(goal_dir).read_events()
+    snapshot = derive_snapshot(events)
+    waiting = build_goal_brief(snapshot).waiting_on
+    return RunState(
+        complete=snapshot.status == GoalStatus.COMPLETE,
+        waiting_on="none" if waiting == "no one" else waiting,  # type: ignore[arg-type]
+        phase_id=snapshot.current_phase,
+        accepted=sum(1 for phase in snapshot.phases if phase.status == PhaseStatus.ACCEPTED),
+        event_count=sum(1 for event in events if event.actor != REPLY_HOOK_ACTOR),
+        failed_reviews=count_failed_reviews(events, since_event=since_event),
+    )
+
+
+def event_offset(goal_dir: Path) -> int:
+    """How many events the goal's log holds, replies included: a run's `since_event`."""
+    return len(EventStore(goal_dir).read_events())
+
+
+def count_failed_reviews(events: Sequence[Event], since_event: int = 0) -> dict[str, int]:
+    """Per phase id, the `phase_reviewed` events from index `since_event` on that did not pass.
+
+    The same rule as the test bench: any verdict but "pass" counts, a review that
+    waits on the person included. A review with no phase id, or one that is not
+    text, is skipped: a saved ledger keys its counts by phase id and would not load.
+    `since_event` must be a whole number from 0 to the number of events; a larger
+    one means the log is shorter than when the run began, so ValueError.
+    """
+    if (isinstance(since_event, bool) or not isinstance(since_event, int)
+            or not 0 <= since_event <= len(events)):
+        raise ValueError(f"since_event must be a whole number from 0 to {len(events)}, the "
+                         f"events in the goal's log; got {since_event!r}")
+    counts: dict[str, int] = {}
+    for event in events[since_event:]:
+        if event.event_type != EventType.PHASE_REVIEWED:
+            continue
+        phase = event.payload.get("phase_id")
+        if not isinstance(phase, str) or not phase:
+            continue
+        gate = event.payload.get("gate_result")
+        if (gate.get("verdict") if isinstance(gate, dict) else None) != GateVerdict.PASS:
+            counts[phase] = counts.get(phase, 0) + 1
+    return counts
+
+
+def step_state(session_state: object) -> StepState:
+    """The decision core's name for how a session ended: `finished` is `ok`,
+    `didnt_start` is `did_not_start`, the rest keep their names, and anything
+    unknown is `error`."""
+    return _STEP_STATES.get(session_state, "error") if isinstance(session_state, str) else "error"
