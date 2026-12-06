@@ -31,7 +31,7 @@ flowchart TB
     views["Views and reports<br/>dashboard, HANDOFF.md, .goals export, brief, issues"]
     features["Feature modules<br/>loops, skills, memory, policy, sources"]
     core["Core<br/>data models, event store, gates, git"]
-    runner["Session runner<br/>runner/claude.py, used by the bench only"]
+    runner["Session runner<br/>session starter (bench only), run ledger, decision core"]
     entry --> workflows
     entry --> views
     entry --> features
@@ -64,8 +64,9 @@ flowchart TB
 - **Views read helpers from one workflow module.** `dashboard.py`,
   `discovery_notes.py` and `issues.py` import read-only helpers from
   `checkpoint_workflows.py`.
-- **The runner stands alone.** `runner/claude.py` imports nothing from the rest
-  of Goals and nothing in `src/goals/` imports it. See
+- **The runner stands alone.** `runner/claude.py`, `runner/ledger.py` and
+  `runner/decide.py` import nothing from the rest of Goals (`decide.py` imports
+  only the ledger beside it), and nothing else in `src/goals/` imports them. See
   [runner and bench](runner-and-bench.md).
 
 ## Layers in one line each
@@ -77,7 +78,7 @@ flowchart TB
 | Views and reports | Read the goal's state and write or print something for a person or an agent | `projections.py`, `mode_a.py`, `brief.py` |
 | Feature modules | Self-contained topics: loop designs, skills and capabilities, memory, permissions, sources, merge risk | the module named after the topic |
 | Core | The data shapes, the append-only event log, the review gate, phase transitions, git | `models.py`, `storage.py`, `runtime.py`, `gates.py` |
-| Session runner | Start one headless agent session and report how it ended | `runner/claude.py` |
+| Session runner | Start one headless agent session and report how it ended; keep an unattended run's ledger and decide its next move | `runner/claude.py`, `runner/decide.py` |
 
 ## Every module
 
@@ -154,6 +155,8 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `schemas/sources.py` | core | schema re-exports | Re-exports the source types from `models.py`. |
 | `schemas/workflows.py` | core | schema re-exports | Re-exports workflow result types from `models.py`. |
 | `runner/claude.py` | runner | session runner | Starts one headless Claude Code session (`claude -p`) with a clock and a budget, and reports how it ended. |
+| `runner/ledger.py` | runner | runner | An unattended run's caps and saved ledger (spend, time, steps, stalls, one record per step), written atomically; charges a step cut off by a crash its whole allotment. |
+| `runner/decide.py` | runner | runner | The pure rule for an unattended run's next move (continue, done, needs you, cap hit, stuck, tool error, stopped), with exit codes, and the ledger update after each step. |
 
 The `schemas/` modules are narrower import paths onto `models.py`. Today only
 the tests import them; the code imports `goals.models` directly.

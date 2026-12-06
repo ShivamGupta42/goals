@@ -1,0 +1,159 @@
+"""Decide, with no model involved, whether an unattended run takes another step.
+
+    decision = decide(ledger, state, now, stop_requested)
+    if decision.kind == "continue":
+        ledger = start_step(ledger, ...)       # then save, run the session, read the goal again
+        ledger = after_step(ledger, before, after, outcome)
+
+`decide` reads only the run's ledger and the goal's state, both passed in, so the
+same inputs always give the same decision. It imports nothing from the rest of
+`goals` beyond the ledger beside it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Literal
+
+from goals.runner.ledger import Ledger, close_step
+
+EXIT_DONE = 0
+EXIT_NEEDS_YOU = 2
+EXIT_CAP = 3
+EXIT_STUCK = 4
+EXIT_AGENT_ERROR = 5
+EXIT_STOPPED = 130
+
+#: How a step's session ended. `budget_hit` and `timed_out` mean the step reached
+#: its own allotment or clock; the run's caps then decide what happens next.
+StepState = Literal["ok", "budget_hit", "timed_out",
+                    "did_not_start", "plugin_missing", "hooks_missing", "error"]
+#: Step states that mean the agent tool itself failed, so the run must not go on.
+AGENT_ERRORS = frozenset({"did_not_start", "plugin_missing", "hooks_missing", "error"})
+
+Kind = Literal["continue", "done", "needs_you", "cap_hit", "stuck", "agent_error", "stopped"]
+
+
+@dataclass(frozen=True)
+class RunState:
+    """The goal as the runner reads it between steps."""
+
+    complete: bool
+    waiting_on: Literal["you", "agent", "none"]
+    phase_id: str | None  # the current phase
+    accepted: int  # phases accepted so far
+    event_count: int  # events in the goal's log
+    failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> failed reviews
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    """The few facts the runner reads from a finished session."""
+
+    state: StepState
+    cost_usd: float | None  # this step's own spend; None when the tool did not report it
+    tokens: int | None  # likewise
+    seconds: float
+    session_id: str | None = None  # when the tool reports an id the runner did not choose
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class Decision:
+    kind: Kind
+    reason: str
+    exit_code: int | None  # None for "continue": the run goes on
+
+
+def decide(ledger: Ledger, state: RunState, now: str, stop_requested: bool) -> Decision:
+    """What the run does next. The first rule that matches wins:
+
+    1. A stop request from the person: stopped (130).
+    2. The last step ended in an agent or tool error: agent_error (5).
+    3. A money, token, active-time or step cap is reached: cap_hit (3).
+    4. The goal is complete: done (0).
+    5. The goal waits on you: needs_you (2).
+    6. The current phase has failed review `max_failed_reviews` times: stuck (4).
+    7. `max_stalled_steps` steps in a row got no phase accepted (stalled): stuck (4).
+    8. The goal waits on no one but is not complete: stuck (4).
+    9. Otherwise: continue.
+
+    Caps come before done and needs-you because the run checks them first and a
+    "needs you" answer invites a reply that would start another session past the
+    cap, so a goal completed by the step that reached a cap reports the cap (its
+    reason says the goal is complete). A tool error comes right after a stop
+    because it is known as soon as the step ends, before the goal is read again.
+    Waiting on you comes before the stuck rules, so a goal waiting on a decision
+    is never mistaken for a stalled one.
+
+    `now` is taken for the caller's record; no rule reads it, because active time
+    is the sum of step durations, not time on the clock. A ledger with a step
+    still open raises ValueError: charge it with `charge_interrupted` first.
+    """
+    open_step = ledger.open_step()
+    if open_step is not None:
+        raise ValueError(f"step {open_step.number} has no result yet: "
+                         "close it, or charge it with charge_interrupted, before deciding")
+    if stop_requested:
+        return Decision("stopped", "stopped by you", EXIT_STOPPED)
+    last = ledger.records[-1] if ledger.records else None
+    if last is not None and last.result in AGENT_ERRORS:
+        detail = f": {last.detail}" if last.detail else ""
+        return Decision("agent_error", f"step {last.number} ended with {last.result}{detail}",
+                        EXIT_AGENT_ERROR)
+    reached = _caps_reached(ledger)
+    if reached:
+        also = "; the goal is also complete" if state.complete else ""
+        return Decision("cap_hit", "cap reached: " + "; ".join(reached) + also, EXIT_CAP)
+    if state.complete:
+        return Decision("done", "the goal is complete", EXIT_DONE)
+    if state.waiting_on == "you":
+        return Decision("needs_you", "the goal is waiting on you", EXIT_NEEDS_YOU)
+    caps = ledger.caps
+    if caps.max_failed_reviews is not None and state.phase_id is not None:
+        # The ledger keeps the highest count seen, so a lower one read later cannot lift the limit.
+        failed = max(state.failed_reviews.get(state.phase_id, 0),
+                     ledger.failed_reviews.get(state.phase_id, 0))
+        if failed >= caps.max_failed_reviews:
+            return Decision("stuck", f"phase {state.phase_id} has failed its review {failed} times", EXIT_STUCK)
+    if caps.max_stalled_steps is not None and ledger.stalled_steps >= caps.max_stalled_steps:
+        return Decision("stuck", f"{ledger.stalled_steps} steps in a row got no phase accepted", EXIT_STUCK)
+    if state.waiting_on == "none":
+        return Decision("stuck", "the goal waits on no one but is not complete", EXIT_STUCK)
+    return Decision("continue", "next step", None)
+
+
+def _caps_reached(ledger: Ledger) -> list[str]:
+    """Each cap the run has reached, in a fixed order. A cap counts once the total meets it."""
+    caps, hits = ledger.caps, []
+    if caps.money_usd is not None and ledger.spent_usd >= caps.money_usd:
+        hits.append(f"money ${ledger.spent_usd:.2f} of ${caps.money_usd:.2f}")
+    if caps.tokens is not None and ledger.tokens_used >= caps.tokens:
+        hits.append(f"tokens {ledger.tokens_used} of {caps.tokens}")
+    if caps.active_hours is not None and ledger.active_seconds >= caps.active_hours * 3600:
+        hits.append(f"active time {ledger.active_seconds / 3600:.2f} h of {caps.active_hours} h")
+    if caps.max_steps is not None and ledger.steps >= caps.max_steps:
+        hits.append(f"steps {ledger.steps} of {caps.max_steps}")
+    return hits
+
+
+def after_step(ledger: Ledger, before: RunState, after: RunState, outcome: StepOutcome) -> Ledger:
+    """Close the open step with its outcome, then update the stall count and failed reviews.
+
+    The stall count goes back to 0 when the step got a phase accepted, and up by 1
+    when it did not, plus 1 more when the goal's log did not grow at all. A step
+    that ended in an agent or tool error leaves the count alone: the run stops on
+    the error, not on a stall. Failed reviews keep the highest count seen per phase.
+    """
+    ledger = close_step(ledger, result=outcome.state, cost_usd=outcome.cost_usd,
+                        tokens=outcome.tokens, seconds=outcome.seconds,
+                        session_id=outcome.session_id, detail=outcome.detail)
+    reviews = dict(ledger.failed_reviews)
+    for phase, count in after.failed_reviews.items():
+        reviews[phase] = max(reviews.get(phase, 0), count)
+    stalled = ledger.stalled_steps
+    if outcome.state not in AGENT_ERRORS:
+        stalled = 0 if after.accepted > before.accepted else stalled + 1
+        if after.event_count == before.event_count:
+            stalled += 1
+    return replace(ledger, stalled_steps=stalled, failed_reviews=reviews)
