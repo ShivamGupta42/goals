@@ -78,12 +78,22 @@ Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
 reason, never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found
 or its workspace is wrong, a git command fails, the ledger is damaged or does not fit
 the goal's log, the caps are bad or differ from the saved ones, another run holds the
-lock, a save fails, or the agent raises or returns something other than a
-`StepOutcome`. An agent that fails like that leaves its step open, so the next start
-charges it its whole allotment. When saving
-a step as started fails, the step was never recorded, so its agent does not run. If
-the lock cannot be given back, the run ends with exit 5 too, and the reason gives
-both the run's own reason and the error; the saved ledger keeps the run's own reason.
+lock, a save fails, the session id source gives anything but a non-empty text, or the
+agent raises or returns something other than a `StepOutcome` whose state is text. An
+agent that fails like that leaves its step open, so the next start charges it its
+whole allotment and never also what a bad outcome said. When saving a step as started
+fails, the step was never recorded, so its agent does not run. If the lock cannot be
+given back, the run ends with exit 5 too, and the reason gives both the run's own
+reason and the error; the saved ledger keeps the run's own reason.
+
+Ctrl-C while the agent runs (`KeyboardInterrupt` from the agent call) ends the run as
+stopped, exit 130: the ledger is saved with a reason saying the step was left open,
+and the next start charges that step its whole allotment. Nothing else that ends the
+process, such as `SystemExit`, is caught; the lock is still given back on the way out.
+
+The folder is made absolute first, so the agent and its log folder get absolute paths.
+A step's log folder is made without its parents, so a goal folder that is gone is not
+made again.
 
 Not tested here, because nothing can do it yet: stopping a step while it runs, a
 reply from the person delivered to the session that asked, and the check that the
@@ -198,6 +208,7 @@ def run_loop(
     default a step may spend all that is left. See the module notes for the order of
     work, the files, and what each failure does.
     """
+    folder = Path(os.path.abspath(folder))  # the agent and its log folder get absolute paths
     try:
         if not unattended_run():
             raise ValueError(
@@ -276,7 +287,7 @@ class _Run:
                 return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
         try:
             ledger = load_ledger(self.path)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RecursionError) as exc:  # RecursionError: JSON nested deep
             raise ValueError(f"the run's ledger {self.path} cannot be used: {exc}") from exc
         if caps is not None and caps != ledger.caps:
             changed = ", ".join(f"{f.name}: {getattr(ledger.caps, f.name)!r} saved, "
@@ -313,6 +324,12 @@ class _Run:
                 outcome = self.agent(request)
                 if not isinstance(outcome, StepOutcome):
                     raise TypeError(f"it returned {outcome!r}, not a StepOutcome")
+                if not isinstance(outcome.state, str):
+                    raise TypeError(f"its outcome's state {outcome.state!r} is not text")
+            except KeyboardInterrupt:
+                return Decision("stopped", f"interrupted by you (Ctrl-C) during step {number}; "
+                                f"step {number} is left open and is charged its whole "
+                                "allotment when the run starts again", EXIT_STOPPED)
             except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
                 return _error(f"the agent failed in step {number} ({type(exc).__name__}: "
                               f"{exc}); the step stays open and is charged its whole "
@@ -352,9 +369,12 @@ class _Run:
         ledger, caps = self.ledger, self.ledger.caps
         usd = _allotment(self.allotment_usd, caps.money_usd, ledger.spent_usd)
         tokens = _allotment(self.allotment_tokens, caps.tokens, ledger.tokens_used)
-        log_folder = self.runs / self.run_id / f"step-{number:04d}"
-        log_folder.mkdir(parents=True, exist_ok=True)
         session_id = self.new_session_id()
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError(f"the session id source gave {session_id!r}; a step needs a "
+                             "non-empty text id")
+        log_folder = self.runs / self.run_id / f"step-{number:04d}"
+        log_folder.mkdir(exist_ok=True)  # no parents: a goal folder that is gone stays gone
         started = start_step(ledger, session_id=session_id, phase_id=before.phase_id,
                              started_at=self.clock(), allotment_usd=usd,
                              allotment_tokens=tokens)

@@ -549,6 +549,104 @@ def test_an_agent_that_returns_no_outcome_is_treated_like_one_that_raised(tmp_pa
     assert load_ledger(ledger_file(folder)).open_step() is not None
 
 
+@pytest.mark.parametrize("state", [None, ["ok"], 3], ids=["none", "a list", "a number"])
+def test_an_outcome_whose_state_is_not_text_is_treated_like_an_agent_that_raised(
+        tmp_path: Path, state) -> None:
+    # Its figures are not trusted: the step stays open, is charged its whole allotment at
+    # the next start, and is never also charged what the outcome said.
+    folder = project(tmp_path)
+    odd = StepOutcome(state=state, cost_usd=0.4, tokens=1, seconds=1.0)
+    result = run(folder, lambda request: odd, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    assert result.exit_code == ERROR and "state" in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.open_step().number, saved.spent_usd) == (1, 0.0)
+
+    resumed = run(folder, Script(step(ask_the_person, cost=0.1)), caps=None, allotment_usd=1.0,
+                  session_ids="R")
+    assert [r.cost_usd for r in resumed.ledger.records] == [1.0, 0.1]
+    assert resumed.ledger.spent_usd == pytest.approx(1.1)
+
+
+def test_ctrl_c_in_a_step_ends_the_run_as_stopped_and_leaves_the_step_open(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def interrupted(request: StepRequest) -> StepOutcome:
+        decide_something(request.folder)
+        raise KeyboardInterrupt
+
+    result = run(folder, interrupted, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+
+    assert (result.exit_code, result.decision.kind) == (STOPPED, "stopped")
+    assert "interrupted" in result.decision.reason
+    assert "step 1 is left open" in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert saved == result.ledger and saved.stop_reason == result.decision.reason
+    assert saved.open_step().number == 1
+    assert not (runs(folder) / LOCK_NAME).exists()
+
+    resumed = run(folder, Script(step(ask_the_person, cost=0.1)), caps=None, allotment_usd=1.0,
+                  session_ids="R")
+    assert resumed.exit_code == NEEDS_YOU
+    assert [(r.result, r.cost_usd) for r in resumed.ledger.records] == [
+        ("interrupted", 1.0), ("ok", 0.1)]
+
+
+def test_an_agent_that_exits_the_process_is_not_caught(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def leaving(request: StepRequest) -> StepOutcome:
+        raise SystemExit(3)
+
+    with pytest.raises(SystemExit):
+        run(folder, leaving)
+    assert load_ledger(ledger_file(folder)).open_step() is not None
+    assert not (runs(folder) / LOCK_NAME).exists()  # given back on the way out
+
+
+@pytest.mark.parametrize("bad", [None, "", 7], ids=["none", "empty", "a number"])
+def test_a_session_id_that_is_not_text_ends_the_run_before_the_step_is_recorded(
+        tmp_path: Path, bad) -> None:
+    folder = project(tmp_path)
+    agent = Script(step())
+    result = run_loop(folder, agent, run_id="r1", caps=MONEY, clock=Ticker("t{}"),
+                      new_session_id=lambda: bad)
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert "starting step 1: " in result.decision.reason
+    assert "session id" in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.steps, saved.records) == (0, ())
+
+
+def test_a_relative_folder_is_made_absolute_first(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    agent = Script(step())
+    result = run(Path("project"), agent, caps=Caps(money_usd=10.0, max_steps=1))
+    assert result.exit_code == CAP_HIT
+    assert agent.requests[0].folder == folder and agent.requests[0].folder.is_absolute()
+    assert agent.requests[0].log_folder.is_absolute()
+
+
+def test_a_goal_folder_gone_just_before_a_step_is_not_made_again(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    folder = project(tmp_path)
+    gone = tmp_path / "gone"
+    real_decide = loop_module.decide
+
+    def decide_then_move(*args, **kwargs):
+        decision = real_decide(*args, **kwargs)
+        if not gone.exists():
+            shutil.move(goal_dir(folder), gone)
+        return decision
+
+    monkeypatch.setattr(loop_module, "decide", decide_then_move)
+    agent = Script(step())
+    result = run(folder, agent)
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert result.decision.reason.startswith("starting step 1: ")
+    assert not goal_dir(folder).exists()
+
+
 # --- The stop file --------------------------------------------------------------------------
 
 
@@ -775,6 +873,9 @@ FAILURES = [
      r"money_usd: 10\.0 saved, 20\.0 given"),
     ("a start past the end of the goal's log", lambda f: saved_ledger(f, log_start=99),
      {"caps": None}, "began at event 99 of the goal's log, but the log holds 1"),
+    ("a ledger nested too deep to read", lambda f: (
+        ledger_file(f).parent.mkdir(parents=True), ledger_file(f).write_text("[" * 200_000)),
+     {}, "cannot be used: .*recursion"),
     ("a broken link where the ledger goes", lambda f: (
         ledger_file(f).parent.mkdir(parents=True), ledger_file(f).symlink_to(f / "gone.json")),
      {}, "cannot be used: .*No such file"),
