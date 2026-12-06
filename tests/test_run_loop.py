@@ -27,6 +27,7 @@ from goals.agent_hooks import RUNNER_STEP_ENV as HOOK_RUNNER_STEP_ENV
 from goals.agent_hooks import record_user_prompt
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
 from goals.decision_workflows import record_decision
+from goals.gates import UNATTENDED_ENV
 from goals.models import (
     CheckpointKind,
     CheckpointStatus,
@@ -56,7 +57,7 @@ from goals.run_loop import (
     StepRequest,
     run_loop,
 )
-from goals.run_state import event_offset
+from goals.run_state import event_offset, read_run_state
 from goals.runner.decide import StepOutcome
 from goals.runner.ledger import Caps, Ledger, load_ledger, save_ledger
 from goals.runner.lock import LOCK_NAME, read_lock
@@ -69,7 +70,7 @@ from goals.runtime import (
     load_active_snapshot,
     run_gate,
 )
-from goals.storage import EventStore
+from goals.storage import EventStore, GoalsError
 
 #: Written out here, not read from the code, so a change there must change the tests too.
 DONE, NEEDS_YOU, CAP_HIT, STUCK, ERROR, STOPPED = 0, 2, 3, 4, 5, 130
@@ -77,6 +78,17 @@ DONE, NEEDS_YOU, CAP_HIT, STUCK, ERROR, STOPPED = 0, 2, 3, 4, 5, 130
 MONEY = Caps(money_usd=10.0)
 #: The folder holding the `goals` package, for the child process.
 SRC = Path(loop_module.__file__).resolve().parents[1]
+UNATTENDED = "GOALS_UNATTENDED"
+
+
+@pytest.fixture(autouse=True)
+def _unattended(monkeypatch) -> None:
+    """The loop starts only where GOALS_UNATTENDED is set, as the command will set it.
+
+    conftest.py removes it for every test; this file puts it back. The child process
+    of the crash test inherits it.
+    """
+    monkeypatch.setenv(UNATTENDED, "1")
 
 
 # --- Goals in temp folders ------------------------------------------------------------------
@@ -145,17 +157,28 @@ def current_phase(folder: Path) -> str:
     return load_active_snapshot(folder).current_phase
 
 
-def accept_current_phase(folder: Path) -> None:
-    """One phase done for real: evidence with a passing check, verify, review, accept."""
+def pass_the_current_review(folder: Path) -> str:
+    """Evidence with a passing check, verify, review; returns the phase's id.
+
+    The check tests a real file: unattended, a check that always passes (`true`) does
+    not count.
+    """
     snapshot = load_active_snapshot(folder)
     phase = next(p for p in snapshot.phases if p.phase_id == snapshot.current_phase)
-    checks = [Verification(covers=f"{phase.phase_id}.C{n}", kind="auto", command="true")
+    checks = [Verification(covers=f"{phase.phase_id}.C{n}", kind="auto",
+                           command="test -f README.md")
               for n in range(1, len(phase.acceptance_criteria) + 1)]
     record_phase_evidence(folder, phase.phase_id,
                           Evidence(acceptance_met=["done"], verifications=checks))
     verify_phase_workflow(folder, phase.phase_id)
-    review_phase_workflow(folder, phase.phase_id)
-    accept_phase(folder, phase.phase_id)
+    assert review_phase_workflow(folder, phase.phase_id).verdict == "pass"
+    return phase.phase_id
+
+
+def accept_current_phase(folder: Path) -> None:
+    """One phase done for real. Unattended, the first one needs the person's yes on record
+    (`the_person_said_yes`)."""
+    accept_phase(folder, pass_the_current_review(folder))
 
 
 def ask_the_person(folder: Path) -> None:
@@ -185,6 +208,17 @@ def the_person_answers(folder: Path) -> None:
     """The person's reply, recorded by the reply hook, closes the question."""
     assert record_user_prompt(folder, "yes, go on") == 1
     waive_checkpoint(folder, current_phase(folder), "alignment", "the person said go on")
+
+
+def the_person_said_yes(folder: Path) -> None:
+    """Before the run, as in an attended first phase: the person's yes is on record, so an
+    unattended run may accept the first phase."""
+    record_checkpoint(folder, "P1", "confirm-outcome", kind=CheckpointKind.UNDERSTANDING,
+                      status=CheckpointStatus.NEEDS_USER)
+    assert record_user_prompt(folder, "yes, that is what I want") == 1
+    reply = load_active_snapshot(folder).user_messages[-1].message_id
+    record_checkpoint(folder, "P1", "confirm-outcome", status=CheckpointStatus.PASSED,
+                      user_message_id=reply)
 
 
 # --- The fake agent, the clock and the session ids ------------------------------------------
@@ -240,6 +274,7 @@ def run(folder: Path, agent, *, caps: Caps | None = MONEY, run_id: str = "r1",
 
 def test_a_goal_driven_phase_by_phase_to_completion_is_done(tmp_path: Path) -> None:
     folder = git_project(tmp_path)
+    the_person_said_yes(folder)
     start = event_offset(goal_dir(folder))
     agent = Script(step(accept_current_phase))
 
@@ -257,11 +292,12 @@ def test_a_goal_driven_phase_by_phase_to_completion_is_done(tmp_path: Path) -> N
     assert not (runs(folder) / LOCK_NAME).exists()  # given back
 
 
-def test_each_step_gets_a_fresh_session_its_own_log_folder_and_the_runner_flag(
+def test_each_step_gets_a_fresh_session_its_own_log_folder_and_both_flags(
         tmp_path: Path) -> None:
     folder = project(tmp_path)
-    flag_in_this_process = []
-    agent = Script(step(lambda f: flag_in_this_process.append(os.environ.get(RUNNER_STEP_ENV))))
+    environment = dict(os.environ)
+    seen_in_this_process = []
+    agent = Script(step(lambda f: seen_in_this_process.append(dict(os.environ))))
 
     result = run(folder, agent, caps=Caps(money_usd=10.0, max_steps=3))
 
@@ -272,8 +308,10 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_the_runner_flag(
     assert [r.session_id for r in result.ledger.records] == ["S-1", "S-2", "S-3"]
     assert [r.prompt for r in requests] == ["/goals:next"] * 3 == [NEXT_PROMPT] * 3
     assert all(r.folder == folder for r in requests)
-    assert all(r.env == {"GOALS_RUNNER_STEP": "1"} for r in requests)
-    assert flag_in_this_process == [None] * 3  # handed to the agent, never set here
+    assert all(r.env == {"GOALS_RUNNER_STEP": "1", "GOALS_UNATTENDED": "1"} for r in requests)
+    # Handed to the agent; the loop never changes its own environment.
+    assert seen_in_this_process == [environment] * 3 and dict(os.environ) == environment
+    assert RUNNER_STEP_ENV not in environment
     assert [r.log_folder for r in requests] == [
         runs(folder) / "r1" / f"step-{n:04d}" for n in (1, 2, 3)]
     assert all(r.log_folder.is_dir() for r in requests)
@@ -282,6 +320,55 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_the_runner_flag(
 
 def test_the_runner_flag_is_the_reply_hooks_own_name() -> None:
     assert RUNNER_STEP_ENV == HOOK_RUNNER_STEP_ENV
+    assert UNATTENDED_ENV == UNATTENDED
+
+
+def test_a_run_is_refused_unless_the_unattended_setting_is_set_here(tmp_path: Path,
+                                                                    monkeypatch) -> None:
+    # The loop reads the goal between steps; its agents read it unattended. Both must read
+    # it the same way, so the loop does not start in an attended process, and it does not
+    # set the setting itself: the caller does.
+    folder = project(tmp_path)
+    before = files(folder)
+    monkeypatch.delenv(UNATTENDED)
+    agent = Script(step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.decision.kind, result.ledger) == (ERROR, "agent_error", None)
+    assert result.decision.reason.startswith("the run did not start: ")
+    assert "GOALS_UNATTENDED" in result.decision.reason
+    assert agent.requests == [] and files(folder) == before
+    assert not runs(folder).exists() and UNATTENDED not in os.environ
+
+
+def test_the_setting_changes_what_the_engine_accepts_not_who_the_goal_waits_on(
+        tmp_path: Path, monkeypatch) -> None:
+    # A goal whose first phase has no yes from the person on record. Read with the setting
+    # (as the loop does) and without it, the goal waits on the same one at every point:
+    # the setting only shows when the agent tries to accept the first phase.
+    folder = git_project(tmp_path)
+
+    def both_ways() -> tuple:
+        monkeypatch.delenv(UNATTENDED)
+        attended = read_run_state(goal_dir(folder))
+        monkeypatch.setenv(UNATTENDED, "1")
+        return attended, read_run_state(goal_dir(folder))
+
+    seen = [both_ways()]  # a fresh goal
+    fail_a_review(folder)
+    seen.append(both_ways())
+    pass_the_current_review(folder)  # evidence and a passing review, but no yes
+    seen.append(both_ways())
+    with pytest.raises(GoalsError, match="GOALS_UNATTENDED is set, so P1 can't be accepted"):
+        accept_phase(folder, "P1")
+    seen.append(both_ways())
+    ask_the_person(folder)
+    seen.append(both_ways())
+
+    assert [(a.waiting_on, u.waiting_on) for a, u in seen] == (
+        [("agent", "agent")] * 4 + [("you", "you")])
+    assert all(attended == unattended for attended, unattended in seen)
 
 
 def test_the_first_step_a_start_runs_can_get_another_prompt(tmp_path: Path) -> None:
@@ -886,6 +973,7 @@ def test_starting_again_after_each_kind_of_end(tmp_path: Path, name: str, action
                                                caps: Caps, between, first_code: int,
                                                then_code: int, then_steps: int) -> None:
     folder = git_project(tmp_path)
+    the_person_said_yes(folder)  # as after an attended first phase, so phases can be accepted
     first = run(folder, Script(action), caps=caps)
     assert first.exit_code == first_code
     if between is not None:
@@ -909,6 +997,7 @@ def test_the_same_script_caps_clock_and_ids_give_the_same_ledger_file(tmp_path: 
     saved = []
     for name in ("one", "two"):
         folder = git_project(tmp_path / name)
+        the_person_said_yes(folder)
         script = Script(step(decide_something), step(accept_current_phase, cost=0.1),
                         step(ask_the_person, cost=0.05))
         result = run(folder, script, caps=Caps(money_usd=3.0, tokens=10_000, active_hours=1.0,

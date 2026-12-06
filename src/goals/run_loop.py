@@ -23,8 +23,9 @@ with new caps, counting from where the goal's log is then.
 
 The order of work:
 
-1. Check the run id and any allotment given, find the goal (`find_goal`) and check
-   its workspace. A run refused here writes nothing.
+1. Check that `GOALS_UNATTENDED` is set here (see below), the run id and any
+   allotment given; find the goal (`find_goal`) and check its workspace. A run
+   refused here writes nothing.
 2. Take the goal's lock (`hold_lock`). Then load the run's ledger, or create it when
    there is none: a new run needs caps, and its `log_start` is the goal log's length
    now. Caps are fixed when the run is created: a start with other caps is refused, a
@@ -46,6 +47,17 @@ to write the goal's dashboard, so the loop calls only `claim_worktree`. A folder
 or a branch switched ends the run before the next step, instead of sending the agent
 into commands that fail.
 
+Unattended. Every step's request carries `GOALS_RUNNER_STEP=1` (the reply hook then
+records nothing the runner types) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`):
+with nobody watching, the engine is stricter. A check that was never run (a manual
+one) or that always passes does not count, and the first phase cannot be accepted
+without the person's yes on record. The loop reads the goal between steps, so it must
+read it the way its agents do: it does not start unless `GOALS_UNATTENDED` is set in
+its own process. It never sets it, nor changes its environment in any way; the
+command that starts it will. Today the setting does not change who the goal waits
+on, only what the engine accepts; requiring it keeps the two reads from drifting
+apart if that changes.
+
 Allotments. A step may spend all the run has left under its money cap and its token
 cap (None for a kind with no cap), unless the caller passes its own allotment, which
 is cut to what is left. A step's clock is `step_minutes`, cut to the active time
@@ -59,11 +71,12 @@ removes it after saving the final ledger and ends with exit 130. A stop file lef
 before is honoured the same way when a run starts.
 
 Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
-reason, never a traceback: the goal cannot be found or its workspace is wrong, a git
-command fails, the ledger is damaged or does not fit the goal's log, the caps are bad
-or differ from the saved ones, another run holds the lock, a save fails, or the agent
-raises or returns something other than a `StepOutcome`. An agent that fails like that
-leaves its step open, so the next start charges it its whole allotment. When saving
+reason, never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found
+or its workspace is wrong, a git command fails, the ledger is damaged or does not fit
+the goal's log, the caps are bad or differ from the saved ones, another run holds the
+lock, a save fails, or the agent raises or returns something other than a
+`StepOutcome`. An agent that fails like that leaves its step open, so the next start
+charges it its whole allotment. When saving
 a step as started fails, the step was never recorded, so its agent does not run. If
 the lock cannot be given back, the run ends with exit 5 too, and the reason gives
 both the run's own reason and the error; the saved ledger keeps the run's own reason.
@@ -83,6 +96,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from goals.gates import UNATTENDED_ENV, unattended_run
 from goals.run_state import event_offset, find_goal, read_run_state
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
@@ -180,6 +194,11 @@ def run_loop(
     work, the files, and what each failure does.
     """
     try:
+        if not unattended_run():
+            raise ValueError(
+                f"set {UNATTENDED_ENV}=1 in this process's environment first. Its agents run "
+                "unattended, and the loop must read the goal between steps the same way they "
+                "do; the loop does not set it itself")
         _check_run_id(run_id)
         _check_allotment("money", allotment_usd, whole=False)
         _check_allotment("token", allotment_tokens, whole=True)
@@ -337,7 +356,8 @@ class _Run:
         return StepRequest(number=number, prompt=prompt, folder=self.folder,
                            session_id=session_id, allotment_usd=usd, allotment_tokens=tokens,
                            seconds=_step_clock(caps, ledger.active_seconds),
-                           log_folder=log_folder, env={RUNNER_STEP_ENV: "1"})
+                           log_folder=log_folder,
+                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"})
 
     def _save(self, ledger: Ledger) -> None:
         # save_ledger makes missing folders; a goal folder that was moved must not be made again.

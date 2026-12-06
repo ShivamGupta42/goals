@@ -186,8 +186,9 @@ Files, all in the goal's `runs/` folder:
 
 The order of work:
 
-1. Check the run id and any allotment given, find the goal and check its
-   workspace. A run refused here writes nothing.
+1. Check that `GOALS_UNATTENDED` is set in the loop's own process, the run id and
+   any allotment given; find the goal and check its workspace. A run refused here
+   writes nothing.
 2. Take the lock. Load the run's ledger, or create it when there is none. A new run
    needs caps, and it saves where it began in the goal's log (`log_start`, the log's
    length then), so a resumed run counts failed reviews from the same place. Caps
@@ -212,9 +213,20 @@ switched ends the run before the next step, so the agent is not sent into comman
 that would fail. If the goal's folder is gone, the loop does not make it again to
 save the ledger; the reason says the ledger was not saved.
 
-**Allotments.** Each step gets a new session id and `GOALS_RUNNER_STEP=1` among the
-environment additions in its request; the loop does not change its own
-environment. The prompt is `/goals:next` for every step. The caller may give the
+**Unattended.** Each step gets a new session id, and two environment additions in
+its request: `GOALS_RUNNER_STEP=1`, so the reply hook records nothing the runner
+types, and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
+check that was never run (a manual one) or that always passes does not count, and
+the first phase cannot be accepted without your yes on record. The loop reads the
+goal between steps, so it must read it the way its agents do: it does not start
+unless `GOALS_UNATTENDED` is set in its own process. It never sets it, and never
+changes its own environment; the command that starts the loop will set it. Today
+the setting does not change who the goal waits on, only what the engine accepts. A
+test reads a goal whose first phase has no yes from you both ways, at five points,
+and gets the same state each time; only accepting that phase differs. Requiring the
+setting keeps the two reads from drifting apart if that changes.
+
+**Allotments.** The prompt is `/goals:next` for every step. The caller may give the
 first step of a start another prompt; whether that helps is not known yet. A step
 may spend all the run has left under its money cap and its token cap (none for a
 kind with no cap), unless the caller gives a share, which is cut to what is left.
@@ -230,8 +242,9 @@ the next start is not stopped at once. A stop file left from before is honoured 
 same way when a run starts.
 
 **Failures.** Every expected failure ends the run with exit 5 and a plain reason,
-never a traceback: the goal cannot be found or its workspace is wrong, the ledger
-is damaged or does not fit the goal's log, the caps are bad or differ from the
+never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found or its
+workspace is wrong, a git command fails, the ledger is damaged or does not fit the
+goal's log, the caps are bad or differ from the
 saved ones, another run holds the lock, a save fails, or the agent raises or
 returns something that is not a step outcome. An agent that fails like that leaves
 its step open, and the next start charges it its whole allotment. If the lock
@@ -284,9 +297,9 @@ flowchart LR
     auto -.-> stop
 ```
 
-The dashed arrows are planned connections. The loop puts `GOALS_RUNNER_STEP=1` in
-each step's request, but no adapter passes it to a session yet, and nothing in
-`src/goals/` imports `runner/claude.py`.
+The dashed arrows are planned connections. The loop puts `GOALS_RUNNER_STEP=1` and
+`GOALS_UNATTENDED=1` in each step's request, but no adapter passes them to a session
+yet, and nothing in `src/goals/` imports `runner/claude.py`.
 
 ## Tests
 
