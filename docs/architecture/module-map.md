@@ -119,7 +119,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `rubric.py` | views | gate words | Maps the gate's typed facts to the words people see (gap, bug, verification miss). |
 | `audit.py` | views | audit | `goals validate` and `goals lineage`: replays the log and walks the cause links between events. |
 | `journey.py` | views | journey | The building journey: assumptions and breakdowns as plain text. |
-| `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log, and maps the session starter's end states to the decision core's. Writes nothing. |
+| `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log, and maps the session starter's end states to the decision core's. Writes nothing to the goal or `GOALS_HOME`. |
 | `metrics.py` | views | metrics | `goals metrics`: read-only counts across this repo's past goals. |
 | `decisions.py` | features | decisions | The rule for when a decision must go to the user (`should_surface_decision`), plus the decision brief and explanations. |
 | `permission_policy.py` | features | permissions | Matches a tool or action against `registries/permissions.yml` and answers allow, agent_decide, ask_user or deny. |

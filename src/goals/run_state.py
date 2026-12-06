@@ -10,9 +10,11 @@ loop can be tested and reused on its own. This module is the bridge: it turns a
 goal's event log into the decision core's `RunState`, and the session starter's
 end state into the decision core's step state. Nothing in `goals` calls it yet.
 
-It only reads: no event, no file under the goal or the project, nothing under
-GOALS_HOME. The brief it builds runs the same read-only checks `goals check` and
-the Stop hook run (git queries, the installed skills).
+It writes no event, no file in the goal's folder or its working files, and
+nothing under GOALS_HOME. The brief it builds runs the same checks `goals check`
+and the Stop hook run: git queries and a scan of the installed skills. One of
+them, `git status` in another worktree of the repo, can refresh that worktree's
+git index (git's own cache of file times); nothing of the goal's changes.
 """
 
 from __future__ import annotations

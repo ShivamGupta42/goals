@@ -136,7 +136,9 @@ in `src/goals/` calls any of it yet, and no command-line option starts it.
   The event count leaves out the person's replies the reply hook records, so a
   session where the agent did nothing still counts as silent. `step_state` turns
   the session starter's end states into the decision core's. Reading writes
-  nothing. The reader is the one module that joins the runner to the engine: it
+  nothing to the goal, its files or `GOALS_HOME`; like `goals check`, the brief
+  runs `git status` in the repo's other worktrees, which can refresh git's own
+  index there. The reader is the one module that joins the runner to the engine: it
   sits with the views, and the modules in `src/goals/runner/` still import nothing
   from the rest of Goals.
 - **Lock** (`src/goals/runner/lock.py`). One lock per goal, a file holding the

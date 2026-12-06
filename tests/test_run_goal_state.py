@@ -41,6 +41,7 @@ from goals.runner.decide import RunState, StepState
 from goals.runner.ledger import Caps, Ledger, from_json, to_json
 from goals.runtime import create_goal, default_phases, run_gate
 from goals.storage import EventStore, GoalsError
+from goals.workflows import check_workflow, next_workflow
 
 PHASES = ["P1", "P2", "P3", "P4"]
 
@@ -256,6 +257,11 @@ def test_the_session_hooks_add_nothing_the_agent_did(tmp_path: Path, monkeypatch
     assert record_user_prompt(folder, "yes, go on") == 0
     assert (read_run_state(path).event_count, event_offset(path)) == (agent, log)
 
+    # The two commands a session runs to look around write files, never an event.
+    next_workflow(folder)
+    check_workflow(folder)
+    assert (read_run_state(path).event_count, event_offset(path)) == (agent, log)
+
     monkeypatch.delenv(RUNNER_STEP_ENV)
     assert record_user_prompt(folder, "yes, go on") == 1
     events = EventStore(path).read_events()
@@ -309,6 +315,37 @@ def test_reading_writes_nothing(tmp_path: Path, make) -> None:
     event_offset(found)
 
     assert tree(folder, home) == before
+
+
+def test_reading_a_worktree_goal_beside_a_busy_worktree_leaves_all_but_gits_index(
+        tmp_path: Path) -> None:
+    # The brief looks for merge risk in the repo's other worktrees, as `goals check` does.
+    # Its `git status` there may refresh that worktree's git index, git's own cache of file
+    # times. Nothing else may change: not the goal, not any working file, not GOALS_HOME.
+    base = tmp_path / "repo"
+    base.mkdir()
+    for cmd in (["git", "init", "-q", "-b", "main"], ["git", "config", "user.email", "t@e.com"],
+                ["git", "config", "user.name", "T"]):
+        subprocess.run(cmd, cwd=base, check=True)
+    (base / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "add", "-A"], cwd=base, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=base, check=True)
+    worktree = Path(create_goal("ship it", base, workspace="worktree").topology.worktree_path)
+    sibling = tmp_path / "sibling"
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "other", str(sibling)], cwd=base,
+                   check=True, capture_output=True)
+    (sibling / "new.txt").write_text("work in progress\n")
+    later = (sibling / "README.md").stat().st_mtime + 5
+    os.utime(sibling / "README.md", (later, later))  # same content, a newer time
+    home = Path(os.environ["GOALS_HOME"])
+    before = tree(tmp_path, home)
+
+    read_run_state(find_goal(worktree))
+
+    after = tree(tmp_path, home)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    gits_index = str(base / ".git" / "worktrees" / "sibling" / "index")
+    assert changed <= {gits_index}, changed
 
 
 # --- Finding the goal to run ----------------------------------------------------------------
