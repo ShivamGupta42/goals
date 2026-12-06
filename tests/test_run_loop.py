@@ -1,0 +1,828 @@
+"""Tests for the unattended run's loop: goals.run_loop.
+
+Real goals in temp folders, with GOALS_HOME a temp folder too (see conftest.py). The
+agent is a scripted fake: no model, no agent process, no network. Its steps may call
+the engine on the temp goal (record a decision, ask the person, fail a review, accept
+a phase), so the loop reads real events. One test starts a small Python process that
+runs the loop and dies mid-step.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from goals import run_loop as loop_module
+from goals.agent_hooks import RUNNER_STEP_ENV as HOOK_RUNNER_STEP_ENV
+from goals.agent_hooks import record_user_prompt
+from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
+from goals.decision_workflows import record_decision
+from goals.models import (
+    CheckpointKind,
+    CheckpointStatus,
+    DecisionOption,
+    Event,
+    EventType,
+    Evidence,
+    GoalSnapshot,
+    GoalStatus,
+    Verification,
+    WorktreeLease,
+    utc_now,
+)
+from goals.models import Decision as Question
+from goals.phase_workflows import (
+    accept_phase,
+    record_phase_evidence,
+    review_phase_workflow,
+    verify_phase_workflow,
+)
+from goals.run_loop import (
+    LEDGER_NAME,
+    NEXT_PROMPT,
+    RUNNER_STEP_ENV,
+    RUNS_FOLDER,
+    RunResult,
+    StepRequest,
+    run_loop,
+)
+from goals.run_state import event_offset
+from goals.runner.decide import StepOutcome
+from goals.runner.ledger import Caps, Ledger, load_ledger, save_ledger
+from goals.runner.lock import LOCK_NAME, read_lock
+from goals.runner.stop import STOP_NAME, request_stop
+from goals.runtime import (
+    append_event,
+    claim_worktree,
+    create_goal,
+    default_phases,
+    load_active_snapshot,
+    run_gate,
+)
+from goals.storage import EventStore
+
+#: Written out here, not read from the code, so a change there must change the tests too.
+DONE, NEEDS_YOU, CAP_HIT, STUCK, ERROR, STOPPED = 0, 2, 3, 4, 5, 130
+#: A money cap far above anything a test spends, for tests about something else.
+MONEY = Caps(money_usd=10.0)
+#: The folder holding the `goals` package, for the child process.
+SRC = Path(loop_module.__file__).resolve().parents[1]
+
+
+# --- Goals in temp folders ------------------------------------------------------------------
+
+
+def project(base: Path, name: str = "project") -> Path:
+    """A plain folder (not a git repo) holding one fresh goal, worked in place."""
+    folder = base / name
+    folder.mkdir(parents=True)
+    create_goal("ship it", folder, workspace="in_place")
+    return folder
+
+
+def git_project(base: Path, name: str = "repo") -> Path:
+    """A git repo on branch `feature` holding one fresh goal, worked in place."""
+    folder = base / name
+    folder.mkdir(parents=True)
+    for cmd in (["git", "init", "-q", "-b", "feature"], ["git", "config", "user.email", "t@e.com"],
+                ["git", "config", "user.name", "T"]):
+        subprocess.run(cmd, cwd=folder, check=True)
+    (folder / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "add", "-A"], cwd=folder, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=folder, check=True)
+    create_goal("ship it", folder, workspace="in_place")
+    return folder
+
+
+def goal_dir(folder: Path, goal_id: str = "ship-it") -> Path:
+    return folder / ".agent-workflow" / "goals" / goal_id
+
+
+def runs(folder: Path) -> Path:
+    return goal_dir(folder) / RUNS_FOLDER
+
+
+def ledger_file(folder: Path, run_id: str = "r1") -> Path:
+    return runs(folder) / run_id / LEDGER_NAME
+
+
+def add_goal(folder: Path, goal_id: str, *, last_updated: str | None = None) -> Path:
+    """Write a second goal into `folder`'s goals folder, as an older Goals or a hand copy might."""
+    snapshot = GoalSnapshot(
+        goal_id=goal_id, objective=f"goal {goal_id}", status=GoalStatus.ACTIVE,
+        topology=WorktreeLease(base_repo=str(folder), base_branch="", worktree_path=str(folder),
+                               branch=""),
+        phases=default_phases(goal_id), current_phase="P1",
+        last_updated=last_updated or utc_now(),
+    )
+    path = goal_dir(folder, goal_id)
+    EventStore(path).append(Event(goal_id=goal_id, event_type=EventType.GOAL_CREATED,
+                                  payload={"snapshot": snapshot.model_dump()}))
+    return path
+
+
+def files(*roots: Path) -> dict[str, str]:
+    """Every file under the roots with a hash of its bytes, so any write shows up."""
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for root in roots for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.is_symlink()}
+
+
+# --- What the fake agent does on the goal (real engine calls) -------------------------------
+
+
+def current_phase(folder: Path) -> str:
+    return load_active_snapshot(folder).current_phase
+
+
+def accept_current_phase(folder: Path) -> None:
+    """One phase done for real: evidence with a passing check, verify, review, accept."""
+    snapshot = load_active_snapshot(folder)
+    phase = next(p for p in snapshot.phases if p.phase_id == snapshot.current_phase)
+    checks = [Verification(covers=f"{phase.phase_id}.C{n}", kind="auto", command="true")
+              for n in range(1, len(phase.acceptance_criteria) + 1)]
+    record_phase_evidence(folder, phase.phase_id,
+                          Evidence(acceptance_met=["done"], verifications=checks))
+    verify_phase_workflow(folder, phase.phase_id)
+    review_phase_workflow(folder, phase.phase_id)
+    accept_phase(folder, phase.phase_id)
+
+
+def ask_the_person(folder: Path) -> None:
+    record_checkpoint(folder, current_phase(folder), "alignment",
+                      kind=CheckpointKind.UNDERSTANDING, status=CheckpointStatus.NEEDS_USER)
+
+
+def ask_a_blocking_decision(folder: Path) -> None:
+    question = Question(title="Which store?", plain_summary="Pick where data lives.",
+                        why_it_matters="It is hard to change later.", recommendation="sqlite",
+                        options=[DecisionOption(label="sqlite", explanation="one file")],
+                        priority="blocking")
+    append_event(folder, Event(goal_id="ship-it", event_type=EventType.DECISION_REQUESTED,
+                               payload={"decision": question.model_dump()}))
+
+
+def decide_something(folder: Path) -> None:
+    """Real work that accepts no phase."""
+    record_decision(folder, question="Which store?", choice="sqlite", decided_by="agent")
+
+
+def fail_a_review(folder: Path) -> None:
+    run_gate(folder, current_phase(folder))  # no evidence recorded: the review fails
+
+
+def the_person_answers(folder: Path) -> None:
+    """The person's reply, recorded by the reply hook, closes the question."""
+    assert record_user_prompt(folder, "yes, go on") == 1
+    waive_checkpoint(folder, current_phase(folder), "alignment", "the person said go on")
+
+
+# --- The fake agent, the clock and the session ids ------------------------------------------
+
+Action = Callable[[StepRequest], StepOutcome]
+
+
+class Script:
+    """The fake agent: plays one action per step, the last one again and again, and keeps
+    every request it was handed."""
+
+    def __init__(self, *actions: Action) -> None:
+        self.actions = actions
+        self.requests: list[StepRequest] = []
+
+    def __call__(self, request: StepRequest) -> StepOutcome:
+        self.requests.append(request)
+        return self.actions[min(len(self.requests), len(self.actions)) - 1](request)
+
+
+def step(do: Callable[[Path], object] | None = None, *, state: str = "ok", cost: float = 0.25,
+         tokens: int = 100, seconds: float = 30.0) -> Action:
+    """A step that does `do` in the working folder and reports these figures."""
+
+    def act(request: StepRequest) -> StepOutcome:
+        if do is not None:
+            do(request.folder)
+        return StepOutcome(state=state, cost_usd=cost, tokens=tokens, seconds=seconds)
+
+    return act
+
+
+class Ticker:
+    """A stand-in for the clock or the session-id source: the same values every time."""
+
+    def __init__(self, pattern: str) -> None:
+        self.pattern, self.count = pattern, 0
+
+    def __call__(self) -> str:
+        self.count += 1
+        return self.pattern.format(self.count)
+
+
+def run(folder: Path, agent, *, caps: Caps | None = MONEY, run_id: str = "r1",
+        session_ids: str = "S", **options) -> RunResult:
+    return run_loop(folder, agent, run_id=run_id, caps=caps,
+                    clock=Ticker("2026-12-07T10:00:{:02d}Z"),
+                    new_session_id=Ticker(session_ids + "-{}"), **options)
+
+
+# --- A run from start to end ----------------------------------------------------------------
+
+
+def test_a_goal_driven_phase_by_phase_to_completion_is_done(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    start = event_offset(goal_dir(folder))
+    agent = Script(step(accept_current_phase))
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.decision.kind) == (DONE, "done")
+    ledger = result.ledger
+    assert len(agent.requests) == ledger.steps == 4
+    assert (ledger.spent_usd, ledger.tokens_used, ledger.active_seconds) == (1.0, 400, 120.0)
+    assert ledger.stalled_steps == 0
+    assert [r.phase_id for r in ledger.records] == ["P1", "P2", "P3", "P4"]
+    assert [r.result for r in ledger.records] == ["ok"] * 4
+    assert (ledger.log_start, ledger.stop_reason) == (start, "the goal is complete")
+    assert load_ledger(ledger_file(folder)) == ledger == load_ledger(result.ledger_path)
+    assert not (runs(folder) / LOCK_NAME).exists()  # given back
+
+
+def test_each_step_gets_a_fresh_session_its_own_log_folder_and_the_runner_flag(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    flag_in_this_process = []
+    agent = Script(step(lambda f: flag_in_this_process.append(os.environ.get(RUNNER_STEP_ENV))))
+
+    result = run(folder, agent, caps=Caps(money_usd=10.0, max_steps=3))
+
+    assert result.exit_code == CAP_HIT
+    requests = agent.requests
+    assert [r.number for r in requests] == [1, 2, 3]
+    assert [r.session_id for r in requests] == ["S-1", "S-2", "S-3"]
+    assert [r.session_id for r in result.ledger.records] == ["S-1", "S-2", "S-3"]
+    assert [r.prompt for r in requests] == ["/goals:next"] * 3 == [NEXT_PROMPT] * 3
+    assert all(r.folder == folder for r in requests)
+    assert all(r.env == {"GOALS_RUNNER_STEP": "1"} for r in requests)
+    assert flag_in_this_process == [None] * 3  # handed to the agent, never set here
+    assert [r.log_folder for r in requests] == [
+        runs(folder) / "r1" / f"step-{n:04d}" for n in (1, 2, 3)]
+    assert all(r.log_folder.is_dir() for r in requests)
+    assert all(r.seconds is None for r in requests)  # no step_minutes, no step clock
+
+
+def test_the_runner_flag_is_the_reply_hooks_own_name() -> None:
+    assert RUNNER_STEP_ENV == HOOK_RUNNER_STEP_ENV
+
+
+def test_the_first_step_a_start_runs_can_get_another_prompt(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    agent = Script(step(decide_something))
+    run(folder, agent, caps=Caps(money_usd=10.0, max_steps=2), first_prompt="/goals:create x")
+    assert [r.prompt for r in agent.requests] == ["/goals:create x", NEXT_PROMPT]
+
+
+def test_the_step_is_saved_before_the_agent_runs(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    seen = []
+
+    def look(request: StepRequest) -> StepOutcome:
+        seen.append(load_ledger(ledger_file(folder)).open_step())
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    run(folder, look, caps=Caps(money_usd=10.0, max_steps=1))
+    assert (seen[0].number, seen[0].session_id, seen[0].allotment_usd, seen[0].result) == (
+        1, "S-1", 10.0, None)
+
+
+def test_the_loop_writes_only_in_the_goals_runs_folder(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    home = Path(os.environ["GOALS_HOME"])
+    before = files(folder, home)
+
+    run(folder, Script(step()), caps=Caps(money_usd=10.0, max_steps=2))  # the agent does nothing
+
+    after = files(folder, home)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    assert changed and all(Path(path).is_relative_to(runs(folder)) for path in changed), changed
+
+
+# --- Allotments and the step clock ----------------------------------------------------------
+
+ALLOTMENTS = [
+    ("money: all that is left under the cap", Caps(money_usd=1.0), {},
+     [1.0, 0.75, 0.5, 0.25], [None] * 4),
+    ("tokens: all that is left under the cap", Caps(tokens=400), {},
+     [None] * 4, [400, 300, 200, 100]),
+    ("an explicit share, cut to what is left", Caps(money_usd=1.0), {"allotment_usd": 0.4},
+     [0.4, 0.4, 0.4, 0.25], [None] * 4),
+    ("an explicit share of a kind with no cap", Caps(tokens=400), {"allotment_usd": 0.5},
+     [0.5] * 4, [400, 300, 200, 100]),
+]
+
+
+@pytest.mark.parametrize("name, caps, options, usd, tokens", ALLOTMENTS,
+                         ids=[row[0] for row in ALLOTMENTS])
+def test_a_steps_allotment(tmp_path: Path, name: str, caps: Caps, options: dict, usd: list,
+                           tokens: list) -> None:
+    agent = Script(step(cost=0.25, tokens=100))
+    result = run(project(tmp_path), agent, caps=caps, **options)
+    assert result.exit_code == CAP_HIT
+    assert [r.allotment_usd for r in agent.requests] == usd
+    assert [r.allotment_tokens for r in agent.requests] == tokens
+    assert [r.allotment_usd for r in result.ledger.records] == usd
+
+
+@pytest.mark.parametrize("options", [
+    {"allotment_usd": 0}, {"allotment_usd": -1.0}, {"allotment_usd": float("nan")},
+    {"allotment_usd": float("inf")}, {"allotment_usd": True}, {"allotment_usd": "0.5"},
+    {"allotment_tokens": 0}, {"allotment_tokens": 1.5},
+], ids=["zero", "negative", "nan", "infinite", "bool", "text", "zero tokens", "part tokens"])
+def test_an_explicit_allotment_must_be_a_number_above_zero(tmp_path: Path, options: dict) -> None:
+    folder = project(tmp_path)
+    agent = Script(step())
+    result = run(folder, agent, **options)
+    assert (result.exit_code, result.ledger, agent.requests) == (ERROR, None, [])
+    assert "allotment" in result.decision.reason
+    assert not runs(folder).exists()
+
+
+def test_the_step_clock_is_step_minutes_cut_to_the_active_time_left(tmp_path: Path) -> None:
+    agent = Script(step(seconds=300.0))
+    result = run(project(tmp_path), agent,
+                 caps=Caps(money_usd=10.0, active_hours=0.25, step_minutes=6))
+    assert [r.seconds for r in agent.requests] == [360.0, 360.0, 300.0]
+    assert (result.exit_code, result.ledger.active_seconds) == (CAP_HIT, 900.0)
+
+
+# --- Each cap ends the run, with exact totals -----------------------------------------------
+
+CAPS = [
+    ("money", Caps(money_usd=1.0), step(), CAP_HIT, 4, "money", {"spent_usd": 1.0}),
+    ("tokens", Caps(tokens=1000), step(tokens=250), CAP_HIT, 4, "tokens",
+     {"tokens_used": 1000}),
+    ("steps", Caps(money_usd=10.0, max_steps=3), step(), CAP_HIT, 3, "steps",
+     {"spent_usd": 0.75}),
+    ("active hours", Caps(money_usd=10.0, active_hours=0.25, step_minutes=6),
+     step(seconds=300.0), CAP_HIT, 3, "active time", {"active_seconds": 900.0}),
+    ("failed reviews", Caps(money_usd=10.0, max_failed_reviews=2), step(fail_a_review), STUCK, 2,
+     "failed its review 2 times", {"failed_reviews": {"P1": 2}}),
+    ("stall limit", Caps(money_usd=10.0, max_stalled_steps=3), step(), STUCK, 2,
+     "stall count 4", {"stalled_steps": 4}),
+]
+
+
+@pytest.mark.parametrize("name, caps, action, code, steps, words, totals", CAPS,
+                         ids=[row[0] for row in CAPS])
+def test_each_cap_ends_the_run(tmp_path: Path, name: str, caps: Caps, action: Action, code: int,
+                               steps: int, words: str, totals: dict) -> None:
+    folder = project(tmp_path)
+    agent = Script(action)
+    result = run(folder, agent, caps=caps)
+    assert (result.exit_code, len(agent.requests), result.ledger.steps) == (code, steps, steps)
+    assert words in result.decision.reason
+    for field_name, value in totals.items():
+        assert getattr(result.ledger, field_name) == value, field_name
+    assert load_ledger(ledger_file(folder)) == result.ledger
+
+
+# --- Waiting on the person, and agent errors ------------------------------------------------
+
+ASKS = [("a question for the person", ask_the_person),
+        ("a blocking decision", ask_a_blocking_decision)]
+
+
+@pytest.mark.parametrize("name, ask", ASKS, ids=[row[0] for row in ASKS])
+def test_a_goal_waiting_on_the_person_needs_you_and_is_not_stuck(tmp_path: Path, name: str,
+                                                                 ask) -> None:
+    agent = Script(step(ask))
+    result = run(project(tmp_path), agent, caps=Caps(money_usd=10.0, max_stalled_steps=1))
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        NEEDS_YOU, "needs_you", 1)
+    assert result.ledger.stalled_steps >= 1  # enough to be stuck: the person comes first
+
+
+@pytest.mark.parametrize("bad", ["did_not_start", "error", "plugin_missing", "hooks_missing",
+                                 "crashed"])
+def test_a_step_ending_in_an_error_state_ends_the_run_before_more_work(tmp_path: Path,
+                                                                      bad: str) -> None:
+    agent = Script(step(state=bad, cost=0.05, tokens=10))
+    result = run(project(tmp_path), agent)
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        ERROR, "agent_error", 1)
+    assert repr(bad) in result.decision.reason
+    assert (result.ledger.steps, result.ledger.spent_usd, result.ledger.records[0].result) == (
+        1, 0.05, bad)
+
+
+def test_an_agent_that_raises_ends_the_run_and_its_step_is_charged_at_the_next_start(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def broken(request: StepRequest) -> StepOutcome:
+        raise RuntimeError("adapter bug")
+
+    result = run(folder, broken, caps=Caps(money_usd=2.0))
+
+    assert (result.exit_code, result.decision.kind) == (ERROR, "agent_error")
+    assert "RuntimeError: adapter bug" in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert saved == result.ledger and saved.stop_reason == result.decision.reason
+    assert (saved.open_step().number, saved.open_step().allotment_usd) == (1, 2.0)
+
+    again = Script(step())
+    resumed = run(folder, again, caps=None)
+    # Charged all that was left, the step uses up the cap: the run ends at once.
+    assert (resumed.exit_code, again.requests) == (CAP_HIT, [])
+    assert (resumed.ledger.spent_usd, [r.result for r in resumed.ledger.records]) == (
+        2.0, ["interrupted"])
+
+
+def test_an_agent_that_returns_no_outcome_is_treated_like_one_that_raised(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, lambda request: None)
+    assert result.exit_code == ERROR and "not a StepOutcome" in result.decision.reason
+    assert load_ledger(ledger_file(folder)).open_step() is not None
+
+
+# --- The stop file --------------------------------------------------------------------------
+
+
+def test_a_stop_request_ends_the_run_after_the_step_and_is_removed(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    agent = Script(step(lambda f: request_stop(runs(f), "going out")), step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        STOPPED, "stopped", 1)
+    assert not (runs(folder) / STOP_NAME).exists()
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.steps, saved.open_step(), saved.stop_reason) == (1, None, "stopped by you")
+
+
+def test_a_stop_left_from_before_is_honoured_at_once_then_removed(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    request_stop(runs(folder), "left over")
+    agent = Script(step(ask_the_person))
+
+    first = run(folder, agent)
+    assert (first.exit_code, agent.requests, first.ledger.steps) == (STOPPED, [], 0)
+    assert not (runs(folder) / STOP_NAME).exists()
+
+    second = run(folder, agent, caps=None)
+    assert (second.exit_code, len(agent.requests)) == (NEEDS_YOU, 1)
+
+
+def test_a_stop_that_cannot_be_removed_is_named_in_the_reason(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    (runs(folder) / STOP_NAME).mkdir(parents=True)  # only whether it exists counts
+    result = run(folder, Script(step()))
+    assert result.exit_code == STOPPED
+    assert "remove it by hand" in result.decision.reason
+    assert load_ledger(ledger_file(folder)).stop_reason == "stopped by you"
+
+
+# --- The goal's workspace -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("make", [project, git_project], ids=["plain folder", "git repo"])
+def test_the_workspace_check_writes_nothing(tmp_path: Path, make) -> None:
+    folder = make(tmp_path)
+    home = Path(os.environ["GOALS_HOME"])
+    before = files(folder, home)
+    claim_worktree(folder)
+    assert files(folder, home) == before
+
+
+def test_a_branch_switched_during_a_step_ends_the_run_before_the_next(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    switch = step(lambda f: subprocess.run(["git", "switch", "-q", "-c", "other"], cwd=f,
+                                           check=True))
+    agent = Script(switch, step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "before step 2" in result.decision.reason
+    assert "Expected branch feature, found other" in result.decision.reason
+    assert (result.ledger.records[0].result, result.ledger.open_step()) == ("ok", None)
+    assert load_ledger(ledger_file(folder)) == result.ledger
+
+
+def test_a_goal_folder_moved_before_the_start_is_refused_and_nothing_is_written(
+        tmp_path: Path) -> None:
+    moved = tmp_path / "moved"
+    shutil.move(project(tmp_path), moved)
+    agent = Script(step())
+    result = run(moved, agent)
+    assert (result.exit_code, result.ledger, agent.requests) == (ERROR, None, [])
+    assert "Goal workspace missing" in result.decision.reason
+    assert not (goal_dir(moved) / RUNS_FOLDER).exists()
+
+
+def test_a_goal_folder_moved_during_a_step_ends_the_run_and_is_not_made_again(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    moved = tmp_path / "moved"
+    agent = Script(step(lambda f: shutil.move(f, moved)), step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "moved or removed" in result.decision.reason
+    assert "not saved" in result.decision.reason
+    assert not folder.exists()
+    # The run knows what the step cost even though it could not save it.
+    assert (result.ledger.records[0].result, result.ledger.spent_usd) == ("ok", 0.25)
+
+
+def test_a_folder_that_now_leads_to_another_goal_ends_the_run(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    newer = step(lambda f: add_goal(f, "newer-goal", last_updated="2999-01-01T00:00:00Z"))
+    agent = Script(newer, step())
+    result = run(folder, agent)
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "newer-goal" in result.decision.reason
+
+
+# --- Failures that end the run with exit 5 and change no file -------------------------------
+
+
+def damaged_ledger(folder: Path) -> None:
+    ledger_file(folder).parent.mkdir(parents=True)
+    ledger_file(folder).write_text("{not json")
+
+
+def saved_ledger(folder: Path, **changes) -> None:
+    fields = {"caps": MONEY, "log_start": 1, **changes}
+    save_ledger(Ledger(**fields), ledger_file(folder))
+
+
+def lock_held_by_a_live_run(folder: Path) -> None:
+    saved_ledger(folder)
+    record = {"pid": os.getpid(), "host": socket.gethostname(),
+              "started_at": "2026-12-07T09:00:00Z"}
+    (runs(folder) / LOCK_NAME).write_text(json.dumps(record))
+
+
+FAILURES = [
+    ("no goal in the folder", lambda f: shutil.rmtree(f / ".agent-workflow"), {},
+     "No active goal"),
+    ("two goals in progress", lambda f: add_goal(f, "other-goal"), {}, "2 goals are in progress"),
+    ("a damaged ledger", damaged_ledger, {}, "Expecting property name"),
+    ("a ledger with a bad field", lambda f: (saved_ledger(f), ledger_file(f).write_text(
+        ledger_file(f).read_text().replace('"steps": 0', '"steps": -1'))), {"caps": None},
+     "not a run ledger"),
+    ("no caps for a new run", None, {"caps": None}, "a new run needs caps"),
+    ("caps that cannot bound a run", None, {"caps": Caps(money_usd=-1.0)}, "above zero"),
+    ("caps with no money or token cap", None, {"caps": Caps(max_steps=3)},
+     "money cap or a token cap"),
+    ("caps other than the saved run's", saved_ledger, {"caps": Caps(money_usd=20.0)},
+     r"money_usd: 10\.0 saved, 20\.0 given"),
+    ("a start past the end of the goal's log", lambda f: saved_ledger(f, log_start=99),
+     {"caps": None}, "began at event 99 of the goal's log, but the log holds 1"),
+    ("another run holds the lock", lock_held_by_a_live_run, {}, "another run holds the lock"),
+    ("a run id that is a path", None, {"run_id": "../r1"}, "run id"),
+    ("a run id named like the stop file", None, {"run_id": "stop"}, "run id"),
+    ("a run id named like the lock", None, {"run_id": "Runner.Lock"}, "run id"),
+    ("an empty run id", None, {"run_id": ""}, "run id"),
+]
+
+
+@pytest.mark.parametrize("name, setup, options, words", FAILURES,
+                         ids=[row[0] for row in FAILURES])
+def test_a_failure_to_start_is_exit_5_with_a_reason_and_changes_no_file(
+        tmp_path: Path, name: str, setup, options: dict, words: str) -> None:
+    folder = project(tmp_path)
+    if setup is not None:
+        setup(folder)
+    before = files(folder)
+    agent = Script(step())
+
+    result = run(folder, agent, **options)
+
+    assert (result.exit_code, result.decision.kind, result.ledger) == (ERROR, "agent_error", None)
+    assert re.search(words, result.decision.reason), result.decision.reason
+    assert result.decision.reason.startswith("the run did not start: ")
+    assert agent.requests == []
+    assert files(folder) == before  # the ledger, if any, is byte for byte the same
+
+
+def test_a_saved_run_resumes_with_its_own_caps_given_again(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    saved_ledger(folder)
+    result = run(folder, Script(step(ask_the_person)), caps=Caps(money_usd=10.0))
+    assert (result.exit_code, result.ledger.caps) == (NEEDS_YOU, MONEY)
+
+
+def test_a_second_run_while_one_holds_the_lock_changes_nothing(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    seen = {}
+
+    def try_another_run(request: StepRequest) -> StepOutcome:
+        before = files(folder)
+        seen["results"] = [run(folder, Script(step()), run_id=run_id, caps=None)
+                           for run_id in ("r1", "r2")]
+        seen["unchanged"] = files(folder) == before
+        seen["holder"] = read_lock(runs(folder)).pid
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    first = run(folder, Script(try_another_run, step(ask_the_person)))
+
+    assert [r.exit_code for r in seen["results"]] == [ERROR, ERROR]
+    assert all("another run holds the lock" in r.decision.reason for r in seen["results"])
+    assert seen["unchanged"] and seen["holder"] == os.getpid()
+    assert (first.exit_code, first.ledger.steps) == (NEEDS_YOU, 2)  # the first run went on
+
+
+def test_a_lock_that_cannot_be_given_back_ends_with_exit_5_and_says_so(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+
+    def cannot_give_back(lock_folder: Path, mine) -> bool:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr("goals.runner.lock.release_lock", cannot_give_back)
+    result = run(folder, Script(step(ask_the_person)))
+
+    assert (result.exit_code, result.decision.kind) == (ERROR, "agent_error")
+    assert result.decision.reason == ("the goal is waiting on you; giving the lock back failed: "
+                                      "read-only file system")
+    assert result.ledger.stop_reason == "the goal is waiting on you"  # the run's own reason
+    assert load_ledger(ledger_file(folder)) == result.ledger
+
+
+# --- Crash safety ---------------------------------------------------------------------------
+
+
+class Crash(BaseException):
+    """Stands for the process dying: nothing in the loop catches it."""
+
+
+def crash_after_the_start_is_saved(patch: pytest.MonkeyPatch) -> None:
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        real(ledger, path)
+        if ledger.open_step() is not None:
+            raise Crash
+
+    patch.setattr(loop_module, "save_ledger", save)
+
+
+def crash_before_the_closing_save(patch: pytest.MonkeyPatch) -> None:
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        if ledger.records and ledger.open_step() is None:
+            raise Crash
+        real(ledger, path)
+
+    patch.setattr(loop_module, "save_ledger", save)
+
+
+CRASHES = [
+    ("after the start is saved, before the agent runs", crash_after_the_start_is_saved, False),
+    ("mid-agent", None, True),
+    ("after the agent returned, before the closing save", crash_before_the_closing_save, False),
+]
+
+
+@pytest.mark.parametrize("name, arm, mid_agent", CRASHES, ids=[row[0] for row in CRASHES])
+def test_a_crash_leaves_the_step_open_and_the_next_start_charges_its_whole_allotment(
+        tmp_path: Path, monkeypatch, name: str, arm, mid_agent: bool) -> None:
+    folder = project(tmp_path)
+    true_costs = []
+
+    def agent(request: StepRequest) -> StepOutcome:
+        decide_something(request.folder)
+        true_costs.append(0.4)
+        if mid_agent:
+            raise Crash
+        return StepOutcome(state="ok", cost_usd=0.4, tokens=100, seconds=30.0)
+
+    with monkeypatch.context() as patch:
+        if arm is not None:
+            arm(patch)
+        with pytest.raises(Crash):
+            run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    assert load_ledger(ledger_file(folder)).open_step() is not None
+    assert not (runs(folder) / LOCK_NAME).exists()  # in-process, the lock is given back
+
+    again = Script(step(ask_the_person, cost=0.1))
+    resumed = run(folder, again, caps=None, allotment_usd=1.0, session_ids="R")
+
+    ledger = resumed.ledger
+    assert (resumed.exit_code, ledger.steps) == (NEEDS_YOU, 2)
+    assert [r.result for r in ledger.records] == ["interrupted", "ok"]
+    assert ledger.records[0].cost_usd == 1.0 >= sum(true_costs)
+    assert ledger.spent_usd == pytest.approx(1.1)
+
+
+CHILD = """
+import os
+import sys
+from pathlib import Path
+
+from goals.run_loop import run_loop
+from goals.runner.ledger import Caps
+
+
+def agent(request):
+    os._exit(137)  # killed mid-step, as by the system: no clean-up of any kind
+
+
+ticks = iter(range(1000))
+run_loop(Path(sys.argv[1]), agent, run_id="r1", caps=Caps(money_usd=2.0),
+         clock=lambda: f"tick {next(ticks)}", new_session_id=lambda: "S-child")
+"""
+
+
+def test_a_run_killed_mid_step_is_charged_and_its_lock_taken_over(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    env = {**os.environ, "PYTHONPATH": str(SRC)}  # GOALS_HOME is the test's temp one
+    child = subprocess.Popen([sys.executable, "-c", CHILD, str(folder)], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _, err = child.communicate(timeout=60)
+    assert child.returncode == 137, err
+    assert read_lock(runs(folder)).pid == child.pid  # left behind by the dead run
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.steps, saved.open_step().session_id) == (1, "S-child")
+
+    resumed = run(folder, Script(step()), caps=None)
+
+    # The open step was charged all the run had left, so the run is at its cap.
+    ledger = resumed.ledger
+    assert (resumed.exit_code, ledger.steps, ledger.spent_usd) == (CAP_HIT, 1, 2.0)
+    assert [r.result for r in ledger.records] == ["interrupted"]
+    assert not (runs(folder) / LOCK_NAME).exists()  # taken over from the dead pid, given back
+
+
+# --- Starting again after each kind of end --------------------------------------------------
+
+RESUMES = [
+    # name, first run's step, its caps, what happens between, first exit, then exit, then steps
+    ("done: reports done at once", step(accept_current_phase), MONEY, None, DONE, DONE, 0),
+    ("needs you: still needs you", step(ask_the_person), MONEY, None, NEEDS_YOU, NEEDS_YOU, 0),
+    ("needs you, answered: goes on", step(ask_the_person), MONEY, the_person_answers,
+     NEEDS_YOU, NEEDS_YOU, 1),
+    ("cap: stops again at once", step(), Caps(money_usd=0.5), None, CAP_HIT, CAP_HIT, 0),
+    ("stuck on stalls: stops again at once", step(), Caps(money_usd=10.0, max_stalled_steps=3),
+     None, STUCK, STUCK, 0),
+    ("stuck on reviews: stops again at once", step(fail_a_review),
+     Caps(money_usd=10.0, max_failed_reviews=2), None, STUCK, STUCK, 0),
+    ("error: not blamed for the old failure, goes on", step(state="error"), MONEY, None,
+     ERROR, NEEDS_YOU, 1),
+    ("stopped: goes on, the STOP was removed", step(lambda f: request_stop(runs(f))), MONEY,
+     None, STOPPED, NEEDS_YOU, 1),
+]
+
+
+@pytest.mark.parametrize("name, action, caps, between, first_code, then_code, then_steps",
+                         RESUMES, ids=[row[0] for row in RESUMES])
+def test_starting_again_after_each_kind_of_end(tmp_path: Path, name: str, action: Action,
+                                               caps: Caps, between, first_code: int,
+                                               then_code: int, then_steps: int) -> None:
+    folder = git_project(tmp_path)
+    first = run(folder, Script(action), caps=caps)
+    assert first.exit_code == first_code
+    if between is not None:
+        between(folder)
+
+    again = Script(step(ask_a_blocking_decision))
+    resumed = run(folder, again, caps=None, session_ids="R")
+
+    assert (resumed.exit_code, len(again.requests)) == (then_code, then_steps)
+    ledger = resumed.ledger
+    assert ledger.steps == first.ledger.steps + then_steps
+    assert (ledger.caps, ledger.log_start) == (caps, first.ledger.log_start)
+    assert ledger.stop_reason == resumed.decision.reason
+    assert load_ledger(ledger_file(folder)) == ledger
+
+
+# --- Determinism ----------------------------------------------------------------------------
+
+
+def test_the_same_script_caps_clock_and_ids_give_the_same_ledger_file(tmp_path: Path) -> None:
+    saved = []
+    for name in ("one", "two"):
+        folder = git_project(tmp_path / name)
+        script = Script(step(decide_something), step(accept_current_phase, cost=0.1),
+                        step(ask_the_person, cost=0.05))
+        result = run(folder, script, caps=Caps(money_usd=3.0, tokens=10_000, active_hours=1.0,
+                                               step_minutes=5, max_failed_reviews=2,
+                                               max_stalled_steps=4))
+        assert result.exit_code == NEEDS_YOU
+        saved.append(ledger_file(folder).read_bytes())
+    assert saved[0] == saved[1]
+    assert json.loads(saved[0])["steps"] == 3
