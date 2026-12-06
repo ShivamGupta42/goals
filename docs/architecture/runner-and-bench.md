@@ -152,8 +152,8 @@ The runner will keep the lock and the stop file in the goal's own folder, under
 `.agent-workflow/goals/<goal id>/runs/`, which git already ignores.
 
 Not built yet: the loop that starts sessions and calls `decide()`, any
-command-line option, the `waiting.md` note that tells you what the run is waiting
-for, and delivering your reply to the session that asked.
+command-line option, `waiting.md`, and delivering your reply to the session that
+asked.
 
 ## Today's `goals run` and the planned autopilot
 

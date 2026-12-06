@@ -46,7 +46,7 @@ class RunState:
     waiting_on: Literal["you", "agent", "none"]
     phase_id: str | None  # the current phase
     accepted: int  # phases accepted so far
-    event_count: int  # events in the goal's log
+    event_count: int  # events in the goal's log that record the agent's work (goals.run_state)
     failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> failed reviews
 
 
