@@ -16,11 +16,15 @@ import pytest
 
 from goals.agent_hooks import RUNNER_STEP_ENV, record_user_prompt, session_start_payload, stop_payload
 from goals.checkpoint_workflows import record_checkpoint
+from goals.decision_workflows import record_decision
 from goals.handoff import REPLY_HOOK_ACTOR, record_session_note
 from goals.models import (
     CheckpointKind,
     CheckpointStatus,
+    Decision,
+    DecisionOption,
     Event,
+    Evidence,
     EventType,
     GoalBrief,
     GoalSnapshot,
@@ -37,8 +41,8 @@ from goals.run_state import (
     step_state,
 )
 from goals.runner import claude
-from goals.runner.decide import RunState, StepState
-from goals.runner.ledger import Caps, Ledger, from_json, to_json
+from goals.runner.decide import RunState, StepOutcome, StepState, after_step, decide
+from goals.runner.ledger import Caps, Ledger, from_json, start_step, to_json
 from goals.runtime import (
     _failed_review_count,
     create_goal,
@@ -46,6 +50,7 @@ from goals.runtime import (
     failed_review_count,
     run_gate,
 )
+from goals.phase_workflows import record_phase_evidence, start_phase
 from goals.storage import EventStore, GoalsError
 from goals.workflows import check_workflow, next_workflow
 
@@ -281,14 +286,81 @@ def test_a_reply_recorded_by_the_hook_is_not_agent_work(tmp_path: Path) -> None:
     assert after.event_count == before.event_count
 
 
-def test_what_the_agent_records_is_counted(tmp_path: Path) -> None:
+def test_real_work_is_counted_and_a_bare_note_is_not(tmp_path: Path) -> None:
     folder = project(tmp_path)
+    work = [
+        lambda: start_phase(folder, "P1"),
+        lambda: record_phase_evidence(folder, "P1", Evidence(
+            changed_files=["app.py"], checks_run=["pytest"], acceptance_met=["it works"],
+            confidence=0.9)),
+        lambda: run_gate(folder, "P1"),
+        lambda: ask_the_person(folder),
+        lambda: record_decision(folder, question="Which store?", choice="sqlite",
+                                decided_by="agent"),
+        lambda: record_session_note(folder, stopped="looked around", next_step="go on"),
+    ]
     counts = [read_run_state(goal_dir(folder)).event_count]
-    run_gate(folder, "P1")
-    counts.append(read_run_state(goal_dir(folder)).event_count)
-    record_session_note(folder, stopped="looked around", next_step="record evidence")
-    counts.append(read_run_state(goal_dir(folder)).event_count)
-    assert counts == [1, 2, 3]
+    for step in work:
+        step()
+        counts.append(read_run_state(goal_dir(folder)).event_count)
+    assert counts == [1, 2, 3, 4, 5, 6, 6]  # the note, last, adds nothing
+    assert event_offset(goal_dir(folder)) == 7
+
+
+def test_a_session_that_only_writes_its_note_is_silent(tmp_path: Path) -> None:
+    # Every session is told to write a note before it stops, so a note alone is not work.
+    # If it counted, the silent-step rule (a step that changed nothing counts double)
+    # could never fire.
+    folder = project(tmp_path)
+    before = read_run_state(goal_dir(folder))
+    record_session_note(folder, stopped="nothing done", next_step="try again")
+    after = read_run_state(goal_dir(folder))
+    assert after.event_count == before.event_count
+    ledger = start_step(Ledger(caps=Caps(money_usd=5.0)), session_id="S-1", phase_id="P1",
+                        started_at="2026-12-07T10:00:00Z", allotment_usd=0.5)
+    ledger = after_step(ledger, before, after, StepOutcome(state="ok", cost_usd=0.1, tokens=10,
+                                                           seconds=5.0))
+    assert ledger.stalled_steps == 2
+
+
+# Every goal status, read and decided on. A status added later fails here until someone
+# decides what an unattended run does with it.
+STATUSES = {
+    GoalStatus.ACTIVE: (False, "agent", "continue", None),
+    GoalStatus.BLOCKED: (False, "blocked", "stuck", 4),
+    GoalStatus.PAUSED: (False, "paused", "stuck", 4),
+    GoalStatus.COMPLETE: (True, "none", "done", 0),
+    GoalStatus.FAILED: (False, "none", "stuck", 4),
+}
+
+
+def test_every_goal_status_has_a_decided_meaning() -> None:
+    assert set(STATUSES) == set(GoalStatus)
+
+
+@pytest.mark.parametrize("status", list(STATUSES), ids=[s.value for s in STATUSES])
+def test_each_goal_status_through_the_reader_and_the_decision(tmp_path: Path,
+                                                             status: GoalStatus) -> None:
+    folder = tmp_path / "project"
+    folder.mkdir()
+    state = read_run_state(add_goal(folder, "g", status=status))
+    decision = decide(Ledger(caps=Caps(money_usd=5.0)), state, False)
+    assert (state.complete, state.waiting_on, decision.kind, decision.exit_code) == \
+        STATUSES[status]
+
+
+def test_a_blocked_goal_with_a_question_for_the_person_still_needs_you(tmp_path: Path) -> None:
+    # A blocking decision is how a goal becomes blocked: it waits on the person, not stuck.
+    folder = project(tmp_path)
+    question = Decision(title="Which store?", plain_summary="Pick where data lives.",
+                        why_it_matters="It is hard to change later.", recommendation="sqlite",
+                        options=[DecisionOption(label="sqlite", explanation="one file")],
+                        priority="blocking")
+    append(folder, EventType.DECISION_REQUESTED, {"decision": question.model_dump()})
+    state = read_run_state(goal_dir(folder))
+    assert EventStore(goal_dir(folder)).snapshot().status == GoalStatus.BLOCKED
+    assert (state.waiting_on, decide(Ledger(caps=Caps(money_usd=5.0)), state, False).kind) == (
+        "you", "needs_you")
 
 
 def test_the_session_hooks_add_nothing_the_agent_did(tmp_path: Path, monkeypatch) -> None:

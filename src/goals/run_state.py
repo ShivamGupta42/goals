@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from goals.brief import build_goal_brief
-from goals.handoff import REPLY_HOOK_ACTOR
+from goals.handoff import is_work_record
 from goals.models import Event, EventType, GoalStatus, PhaseStatus
 from goals.runner.decide import RunState, StepState
 from goals.runtime import _existing_goal_ids, active_goal_dir, failed_review_count
@@ -31,6 +31,10 @@ from goals.storage import EventStore, GoalsError, derive_snapshot
 
 #: Goals that need nothing more, so they never make the choice of goal ambiguous.
 _FINISHED = (GoalStatus.COMPLETE, GoalStatus.FAILED)
+#: The one status in which the agent's work goes on. A goal in any other status that
+#: the brief says waits on the agent (paused, blocked) is not driven on: its status
+#: becomes `waiting_on`, and the decision core stops the run as stuck.
+_WORK_GOES_ON = (GoalStatus.ACTIVE,)
 
 #: How the session starter (`goals.runner.claude.State`) names the end of a session, and
 #: what the decision core calls it. Anything else is an error.
@@ -52,7 +56,8 @@ def find_goal(folder: Path, goal_id: str | None = None) -> Path:
     - With no id, the one goal in `folder` that is not complete or failed. When
       there are several, it refuses and names them. A goal whose log cannot be read
       counts as in progress, so it can never be passed over by mistake. When every
-      goal is finished, the engine's pick is returned and the run will end as done.
+      goal is finished, the engine's pick is returned: a complete goal ends the run
+      as done, a failed one as stuck.
     - With an id, that goal, which must be in `folder`.
     - Either way it refuses a goal other than the engine's pick (the most recently
       updated one): the agent's own `goals` commands would record work on that one.
@@ -92,15 +97,20 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
     """The goal as the decision core reads it, from one read of its log.
 
     - `waiting_on` is the brief's own answer (`build_goal_brief`, as `goals check`
-      and the Stop hook use it), with "no one" written "none". Any other value is
-      passed on unchanged, so the decision core stops the run on it.
+      and the Stop hook use it), with "no one" written "none". When the brief says
+      the agent but the goal's status is not active (paused, blocked), it is the
+      status instead, such as "paused". Any value but "you", "agent" and "none"
+      makes the decision core stop the run as stuck, so the run never drives on a
+      goal that is not open for work, and a failed goal ("none", not complete)
+      ends as stuck too.
     - `complete` is the goal's status being complete; `phase_id` is its current
       phase, or None; `accepted` is the number of accepted phases.
-    - `event_count` counts the events that record the agent's work: every event but
-      the person's replies the reply hook recorded (actor `REPLY_HOOK_ACTOR`). A
-      session that does nothing adds no event (the session-start and Stop hooks
-      write none), but a reply could arrive while it runs, and it is not the
-      agent's doing. A session note does count: the agent wrote it.
+    - `event_count` counts the events that record the agent's work, by the engine's
+      own test (`handoff.is_work_record`): not the person's replies the reply hook
+      recorded, and not session notes. The session-start and Stop hooks write no
+      event; a reply can arrive while a session runs and is not the agent's doing;
+      and every session is told to write a note before it stops, so a session that
+      wrote only its note did nothing, and counts as silent.
     - `failed_reviews` counts failed reviews per phase by the engine's own rule
       (since the phase was last accepted; one waiting on the person is not
       counted), only among the events from index `since_event` of the whole log
@@ -110,13 +120,17 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
     """
     events = EventStore(goal_dir).read_events()
     snapshot = derive_snapshot(events)
-    waiting = build_goal_brief(snapshot).waiting_on
+    waiting: str = build_goal_brief(snapshot).waiting_on
+    if waiting == "no one":
+        waiting = "none"
+    elif waiting == "agent" and snapshot.status not in _WORK_GOES_ON:
+        waiting = str(snapshot.status)
     return RunState(
         complete=snapshot.status == GoalStatus.COMPLETE,
-        waiting_on="none" if waiting == "no one" else waiting,  # type: ignore[arg-type]
+        waiting_on=waiting,  # type: ignore[arg-type]
         phase_id=snapshot.current_phase,
         accepted=sum(1 for phase in snapshot.phases if phase.status == PhaseStatus.ACCEPTED),
-        event_count=sum(1 for event in events if event.actor != REPLY_HOOK_ACTOR),
+        event_count=sum(1 for event in events if is_work_record(event)),
         failed_reviews=count_failed_reviews(events, since_event=since_event),
     )
 

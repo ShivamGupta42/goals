@@ -136,8 +136,14 @@ in `src/goals/` calls any of it yet, and no command-line option starts it.
   waits on the person is not the agent failing, so it is not counted. They are
   counted only from where the run began (`since_event`, the log length from
   `event_offset`), so a review the goal failed long ago cannot stop a new run.
-  The event count leaves out the person's replies the reply hook records, so a
-  session where the agent did nothing still counts as silent. `step_state` turns
+  The event count holds only events that record the agent's work, by the
+  engine's own test (`is_work_record` in `src/goals/handoff.py`): the person's
+  replies the reply hook records and session notes are left out. Every session
+  is told to write a note before it stops, so a session that wrote nothing else
+  still counts as silent. A goal that is paused or blocked is never driven on:
+  unless it waits on you, its status takes the place of "the agent", and the
+  decision core stops the run as stuck. A failed goal also ends as stuck, not
+  done. `step_state` turns
   the session starter's end states into the decision core's. Reading writes
   nothing to the goal, its files or `GOALS_HOME`; like `goals check`, the brief
   runs `git status` in the repo's other worktrees, which can refresh git's own
@@ -158,7 +164,19 @@ The runner will keep the lock and the stop file in the goal's own folder, under
 
 Not built yet: the loop that starts sessions and calls `decide()`, any
 command-line option, `waiting.md`, and delivering your reply to the session that
-asked.
+asked. When the loop is built, it must:
+
+- find the goal again and check its workspace before each step. The reader does
+  not check that the folder and branch are still the goal's own, which `goals check`
+  does, and the engine's pick of goal in a folder can change between steps;
+- save where the run began in the goal's log (the `since_event` from
+  `event_offset`) in the run's ledger, so a resumed run counts failed reviews from
+  the same place. The ledger has no field for it yet;
+- decide who clears a `STOP` file left from an earlier run when a new run starts,
+  so an old request neither stops a new run at once nor is lost;
+- never fork or turn itself into a background process after taking the lock: the
+  lock holds the pid of the process that took it, and a child with another pid
+  would make it look dead and open to takeover.
 
 ## Today's `goals run` and the planned autopilot
 

@@ -19,8 +19,11 @@ per goal, not per run. It holds the owner's pid, host name and start time as JSO
   owner's record; so a run that read the dead record late cannot remove the lock
   another run has just taken. A guard left behind by a process that died
   mid-takeover is never broken automatically: the person is asked to remove it.
-- An empty or garbled lock, or a symlink, is refused with a request to remove it
-  by hand. It may be a run that is starting right now and has not written yet.
+- An empty or garbled lock, a symlink, or anything that cannot be read is refused
+  with a request to remove it by hand. It may be a run that is starting right now
+  and has not written yet.
+- Every failure to take the lock is a LockError, including the file system's own
+  (a folder this user may not write to), whose text it keeps.
 - Giving it back removes the file only while it still holds our own record.
 
 Standard library only, and no import from the rest of `goals`, like the session
@@ -44,6 +47,8 @@ TAKEOVER_NAME = "runner.lock.takeover"
 _TRIES = 3
 #: More than any real lock record needs; a bigger file is not one.
 _MAX_BYTES = 4096
+#: The largest process id the liveness probe can take (a signed 32-bit number).
+_MAX_PID = 2**31 - 1
 
 
 class LockError(RuntimeError):
@@ -59,19 +64,23 @@ class LockOwner:
 
 def acquire_lock(folder: Path, *, started_at: str) -> LockOwner:
     """Take the goal's lock for this process, or raise LockError. Makes `folder` if needed."""
-    folder.mkdir(parents=True, exist_ok=True)
     path = folder / LOCK_NAME
     me = LockOwner(pid=os.getpid(), host=socket.gethostname(), started_at=started_at)
-    for _ in range(_TRIES):
-        if _create(path, me):
-            return me
-        held = read_lock(folder)
-        if held is None:
-            continue  # given back between our create and our read: try again
-        if _alive(held):
-            raise LockError(_busy(held, path))
-        if _take_over(folder, held, me):
-            return me
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for _ in range(_TRIES):
+            if _create(path, me):
+                return me
+            held = read_lock(folder)
+            if held is None:
+                continue  # given back between our create and our read: try again
+            if _alive(held):
+                raise LockError(_busy(held, path))
+            if _take_over(folder, held, me):
+                return me
+    except OSError as exc:
+        raise LockError(f"cannot take the lock in {folder}: {exc}. Check that the folder "
+                        "exists and that this user may write to it.") from exc
     raise LockError(f"the lock {path} kept changing hands while this run tried to take it; "
                     "try again")
 
@@ -90,20 +99,30 @@ def release_lock(folder: Path, mine: LockOwner) -> bool:
 
 @contextmanager
 def hold_lock(folder: Path, *, started_at: str) -> Iterator[LockOwner]:
-    """Hold the goal's lock for the length of a `with` block, and give it back after."""
+    """Hold the goal's lock for the length of a `with` block, and give it back after.
+
+    When the block raises and giving the lock back fails too, the block's own error
+    is the one raised; the failure to give it back is added to it as a note.
+    """
     mine = acquire_lock(folder, started_at=started_at)
     try:
         yield mine
-    finally:
-        release_lock(folder, mine)
+    except BaseException as error:
+        try:
+            release_lock(folder, mine)
+        except Exception as release_error:  # noqa: BLE001 - keep the block's own error
+            error.add_note(f"giving the lock back also failed: {release_error}")
+        raise
+    release_lock(folder, mine)
 
 
 def read_lock(folder: Path) -> LockOwner | None:
     """Who holds the lock in `folder`, or None when no one does.
 
     Raises LockError for a lock that cannot be read or is not a lock record: empty,
-    not JSON, keys missing or unknown, a pid that is not a whole number above zero,
-    an empty host, or a symlink (never followed).
+    not JSON, keys missing or unknown, a pid that is not a whole number from 1 to
+    2**31 - 1, an empty host, a symlink (never followed), or anything else that
+    cannot be read, such as a folder of that name.
     """
     path = folder / LOCK_NAME
     try:
@@ -112,8 +131,17 @@ def read_lock(folder: Path) -> LockOwner | None:
         return None
     except OSError as exc:
         raise LockError(_garbled(path, f"it cannot be read ({exc.strerror or exc})")) from exc
-    with os.fdopen(fd, "rb") as handle:
-        raw = handle.read(_MAX_BYTES + 1)
+    try:
+        raw = b""
+        while len(raw) <= _MAX_BYTES:
+            chunk = os.read(fd, _MAX_BYTES + 1 - len(raw))
+            if not chunk:
+                break
+            raw += chunk
+    except OSError as exc:
+        raise LockError(_garbled(path, f"it cannot be read ({exc.strerror or exc})")) from exc
+    finally:
+        os.close(fd)
     try:
         data = json.loads(raw.decode("utf-8"))
     except ValueError:
@@ -128,7 +156,7 @@ def _owner(data: object) -> LockOwner | None:
     if not isinstance(data, dict) or set(data) != {f.name for f in fields(LockOwner)}:
         return None
     pid, host, started_at = data["pid"], data["host"], data["started_at"]
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or not 0 < pid <= _MAX_PID:
         return None
     if not isinstance(host, str) or not host or not isinstance(started_at, str):
         return None

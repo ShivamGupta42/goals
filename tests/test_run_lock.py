@@ -190,6 +190,7 @@ GARBLED = [
     ("pid a bool", json.dumps({"pid": True, "host": HOST, "started_at": "x"})),
     ("pid zero", json.dumps({"pid": 0, "host": HOST, "started_at": "x"})),
     ("pid negative", json.dumps({"pid": -5, "host": HOST, "started_at": "x"})),
+    ("pid too big for a process id", json.dumps({"pid": 2**31, "host": HOST, "started_at": "x"})),
     ("host empty", json.dumps({"pid": 12, "host": "", "started_at": "x"})),
     ("start time a number", json.dumps({"pid": 12, "host": HOST, "started_at": 3})),
 ]
@@ -258,10 +259,61 @@ def test_a_failed_write_leaves_no_empty_lock_behind(tmp_path: Path, monkeypatch)
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "write", write)
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(LockError, match="disk full"):
         acquire_lock(tmp_path, started_at="10:00")
     monkeypatch.undo()
     assert not (tmp_path / LOCK_NAME).exists()
+
+
+def open_files() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_a_folder_where_the_lock_should_be_cannot_be_read_and_leaks_nothing(
+        tmp_path: Path) -> None:
+    (tmp_path / LOCK_NAME).mkdir()
+    before = open_files()
+    with pytest.raises(LockError, match="cannot be read.*remove it by hand"):
+        acquire_lock(tmp_path, started_at="10:00")
+    with pytest.raises(LockError, match="cannot be read"):
+        read_lock(tmp_path)
+    assert release_lock(tmp_path, LockOwner(os.getpid(), HOST, "10:00")) is False
+    assert open_files() == before
+    assert (tmp_path / LOCK_NAME).is_dir()
+
+
+@pytest.fixture
+def read_only(tmp_path: Path):
+    folder = tmp_path / "runs"
+    folder.mkdir()
+    yield folder
+    folder.chmod(0o700)
+
+
+def test_a_folder_the_lock_cannot_be_made_in_is_a_lock_error(read_only: Path) -> None:
+    read_only.chmod(0o500)
+    with pytest.raises(LockError, match="cannot take the lock.*Permission denied"):
+        acquire_lock(read_only, started_at="10:00")
+
+
+def test_a_guard_that_cannot_be_made_is_a_lock_error(read_only: Path) -> None:
+    record = write_record(read_only)  # a dead owner, so a takeover is tried
+    read_only.chmod(0o500)
+    with pytest.raises(LockError, match="cannot take the lock.*Permission denied"):
+        acquire_lock(read_only, started_at="10:00")
+    assert on_disk(read_only) == record
+
+
+def test_hold_lock_keeps_the_bodys_error_when_giving_back_also_fails(tmp_path: Path,
+                                                                    monkeypatch) -> None:
+    def release(folder: Path, mine: LockOwner) -> bool:
+        raise OSError("cannot remove the lock")
+
+    monkeypatch.setattr(lock, "release_lock", release)
+    with pytest.raises(RuntimeError, match="boom") as raised:
+        with hold_lock(tmp_path, started_at="10:00"):
+            raise RuntimeError("boom")
+    assert any("cannot remove the lock" in note for note in raised.value.__notes__)
 
 
 # --- Real second processes -------------------------------------------------------------------
