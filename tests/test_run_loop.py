@@ -17,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -576,15 +577,34 @@ def test_an_agent_that_returns_no_outcome_is_treated_like_one_that_raised(tmp_pa
     assert load_ledger(ledger_file(folder)).open_step() is not None
 
 
-@pytest.mark.parametrize("state", [None, ["ok"], 3], ids=["none", "a list", "a number"])
-def test_an_outcome_whose_state_is_not_text_is_treated_like_an_agent_that_raised(
-        tmp_path: Path, state) -> None:
-    # Its figures are not trusted: the step stays open, is charged its whole allotment at
-    # the next start, and is never also charged what the outcome said.
+BAD_OUTCOMES = [
+    # what is wrong, the outcome's fields, the field named in the reason
+    ("a state that is none", {"state": None}, "state"),
+    ("a state that is a list", {"state": ["ok"]}, "state"),
+    ("a state that is a number", {"state": 3}, "state"),
+    ("a detail that is bytes", {"detail": b"bytes"}, "detail"),
+    ("a session id that is not text", {"session_id": uuid.UUID(int=1)}, "session_id"),
+    ("tokens too big for any number", {"tokens": 10**400}, "tokens"),
+    ("tokens that are not whole", {"tokens": 100.5}, "tokens"),
+    ("tokens that are a bool", {"tokens": True}, "tokens"),
+    ("a cost too big for any number", {"cost_usd": 10**400}, "cost_usd"),
+    ("seconds too big for any number", {"seconds": 10**400}, "seconds"),
+]
+
+
+@pytest.mark.parametrize("name, changes, field_name", BAD_OUTCOMES,
+                         ids=[row[0] for row in BAD_OUTCOMES])
+def test_an_outcome_with_a_bad_field_is_treated_like_an_agent_that_raised(
+        tmp_path: Path, name: str, changes: dict, field_name: str) -> None:
+    # Its figures are not trusted, and some could not even be saved: the step stays open,
+    # is charged its whole allotment at the next start, and is never also charged what
+    # the outcome said.
     folder = project(tmp_path)
-    odd = StepOutcome(state=state, cost_usd=0.4, tokens=1, seconds=1.0)
+    odd = StepOutcome(**{"state": "ok", "cost_usd": 0.4, "tokens": 1, "seconds": 1.0,
+                         **changes})
     result = run(folder, lambda request: odd, caps=Caps(money_usd=5.0), allotment_usd=1.0)
-    assert result.exit_code == ERROR and "state" in result.decision.reason
+    assert result.exit_code == ERROR and f"outcome's {field_name}" in result.decision.reason
+    assert len(result.decision.reason) < 300  # a plain reason, not a 400-digit number
     saved = load_ledger(ledger_file(folder))
     assert (saved.open_step().number, saved.spent_usd) == (1, 0.0)
 
@@ -643,6 +663,34 @@ def test_a_session_id_that_is_not_text_ends_the_run_before_the_step_is_recorded(
     assert "session id" in result.decision.reason
     saved = load_ledger(ledger_file(folder))
     assert (saved.steps, saved.records) == (0, ())
+
+
+@pytest.mark.parametrize("bad", [1.5, None, ""], ids=["a number", "none", "empty"])
+def test_a_clock_that_does_not_give_text_stops_the_run_before_the_lock(tmp_path: Path,
+                                                                       bad) -> None:
+    # The lock records the start time; one that is not text would make the run's own lock
+    # unreadable and leave it behind.
+    folder = project(tmp_path)
+    agent = Script(step())
+    result = run_loop(folder, agent, run_id="r1", caps=MONEY, clock=lambda: bad,
+                      new_session_id=Ticker("S-{}"))
+    assert (result.exit_code, result.ledger, agent.requests) == (ERROR, None, [])
+    assert result.decision.reason.startswith("the run did not start: ")
+    assert "clock" in result.decision.reason
+    assert not runs(folder).exists()  # no lock left behind, no folder made
+
+
+def test_a_clock_that_stops_giving_text_ends_the_run_before_the_step_is_recorded(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    times = iter(["2026-12-07T10:00:00Z", 1.5])
+    agent = Script(step())
+    result = run_loop(folder, agent, run_id="r1", caps=MONEY, clock=lambda: next(times),
+                      new_session_id=Ticker("S-{}"))
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert result.decision.reason.startswith("starting step 1: ") and "clock" in \
+        result.decision.reason
+    assert load_ledger(ledger_file(folder)).steps == 0
 
 
 def test_a_relative_folder_is_made_absolute_first(tmp_path: Path, monkeypatch) -> None:
@@ -1119,6 +1167,29 @@ def test_a_lock_removed_during_a_step_ends_the_run_and_nothing_more_is_written(
     assert load_ledger(ledger_file(folder)).open_step().number == 1
 
 
+def test_a_lock_rewritten_with_another_record_of_this_same_process_is_not_ours(
+        tmp_path: Path) -> None:
+    # Same pid, same host, still alive, so the lock looks held: but by another record.
+    # Only the comparison with this run's own record sees it.
+    folder = project(tmp_path)
+    on_disk = []
+
+    def restamp(request: StepRequest) -> StepOutcome:
+        path = runs(request.folder) / LOCK_NAME
+        record = json.loads(path.read_text())
+        assert (record["pid"], record["host"]) == (os.getpid(), socket.gethostname())
+        path.write_text(json.dumps({**record, "started_at": "a later start"}))
+        on_disk.append(files(folder))
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    agent = Script(restamp, step())
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert f"the goal's lock was taken by pid {os.getpid()}" in result.decision.reason
+    assert files(folder) == on_disk[0]  # nothing written, the other record left in place
+
+
 def test_a_lock_lost_between_steps_is_noticed_before_the_next_step_makes_anything(
         tmp_path: Path, monkeypatch) -> None:
     folder = project(tmp_path)
@@ -1292,6 +1363,28 @@ def crash_before_the_closing_save(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(loop_module, "save_ledger", save)
 
 
+def test_what_a_step_spent_is_on_disk_before_the_goal_is_read(tmp_path: Path,
+                                                             monkeypatch) -> None:
+    # The process dies inside the read of the goal right after a step. The step was
+    # already closed with what it reported and saved, so nothing it spent is lost.
+    folder = project(tmp_path)
+    real = loop_module.read_run_state
+    reads = []
+
+    def read(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == 2:  # the read right after step 1
+            raise Crash
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(loop_module, "read_run_state", read)
+        with pytest.raises(Crash):
+            run(folder, Script(step(cost=1.5)), caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.open_step(), saved.records[0].result, saved.spent_usd) == (None, "ok", 1.5)
+
+
 CRASHES = [
     ("after the start is saved, before the agent runs", crash_after_the_start_is_saved, False),
     ("mid-agent", None, True),
@@ -1371,32 +1464,59 @@ def test_a_run_killed_mid_step_is_charged_and_its_lock_taken_over(tmp_path: Path
 
 # --- Starting again after each kind of end --------------------------------------------------
 
+def ctrl_c(request: StepRequest) -> StepOutcome:
+    raise KeyboardInterrupt
+
+
+def the_final_save_fails(patch: pytest.MonkeyPatch) -> None:
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        if ledger.stop_reason is not None:
+            raise OSError("no space left on device")
+        real(ledger, path)
+
+    patch.setattr(loop_module, "save_ledger", save)
+
+
+ask_stop = step(lambda f: request_stop(runs(f)))
+
 RESUMES = [
-    # name, first run's step, its caps, what happens between, first exit, then exit, then steps
-    ("done: reports done at once", step(accept_current_phase), MONEY, None, DONE, DONE, 0),
-    ("needs you: still needs you", step(ask_the_person), MONEY, None, NEEDS_YOU, NEEDS_YOU, 0),
-    ("needs you, answered: goes on", step(ask_the_person), MONEY, the_person_answers,
+    # name, first run's step, its caps, what goes wrong in it, what happens between, first
+    # exit, then exit, then steps
+    ("done: reports done at once", step(accept_current_phase), MONEY, None, None, DONE, DONE, 0),
+    ("needs you: still needs you", step(ask_the_person), MONEY, None, None, NEEDS_YOU,
+     NEEDS_YOU, 0),
+    ("needs you, answered: goes on", step(ask_the_person), MONEY, None, the_person_answers,
      NEEDS_YOU, NEEDS_YOU, 1),
-    ("cap: stops again at once", step(), Caps(money_usd=0.5), None, CAP_HIT, CAP_HIT, 0),
+    ("cap: stops again at once", step(), Caps(money_usd=0.5), None, None, CAP_HIT, CAP_HIT, 0),
     ("stuck on stalls: stops again at once", step(), Caps(money_usd=10.0, max_stalled_steps=3),
-     None, STUCK, STUCK, 0),
+     None, None, STUCK, STUCK, 0),
     ("stuck on reviews: stops again at once", step(fail_a_review),
-     Caps(money_usd=10.0, max_failed_reviews=2), None, STUCK, STUCK, 0),
-    ("error: not blamed for the old failure, goes on", step(state="error"), MONEY, None,
+     Caps(money_usd=10.0, max_failed_reviews=2), None, None, STUCK, STUCK, 0),
+    ("error: not blamed for the old failure, goes on", step(state="error"), MONEY, None, None,
      ERROR, NEEDS_YOU, 1),
-    ("stopped: goes on, the STOP was removed", step(lambda f: request_stop(runs(f))), MONEY,
-     None, STOPPED, NEEDS_YOU, 1),
+    ("stopped by the stop file: goes on, the file was removed", ask_stop, MONEY, None, None,
+     STOPPED, NEEDS_YOU, 1),
+    ("stopped by Ctrl-C: the open step uses up the cap", ctrl_c, MONEY, None, None, STOPPED,
+     CAP_HIT, 0),
+    ("stopped, but its final save failed: the file is still there, stops again", ask_stop,
+     MONEY, the_final_save_fails, None, STOPPED, STOPPED, 0),
 ]
 
 
-@pytest.mark.parametrize("name, action, caps, between, first_code, then_code, then_steps",
+@pytest.mark.parametrize("name, action, caps, arm, between, first_code, then_code, then_steps",
                          RESUMES, ids=[row[0] for row in RESUMES])
-def test_starting_again_after_each_kind_of_end(tmp_path: Path, name: str, action: Action,
-                                               caps: Caps, between, first_code: int,
-                                               then_code: int, then_steps: int) -> None:
+def test_starting_again_after_each_kind_of_end(tmp_path: Path, monkeypatch, name: str,
+                                               action: Action, caps: Caps, arm, between,
+                                               first_code: int, then_code: int,
+                                               then_steps: int) -> None:
     folder = git_project(tmp_path)
     the_person_said_yes(folder)  # as after an attended first phase, so phases can be accepted
-    first = run(folder, Script(action), caps=caps)
+    with monkeypatch.context() as patch:
+        if arm is not None:
+            arm(patch)
+        first = run_catching_ctrl_c(folder, Script(action), caps=caps)
     assert first.exit_code == first_code
     if between is not None:
         between(folder)

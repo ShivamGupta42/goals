@@ -87,10 +87,13 @@ Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
 reason, never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found
 or its workspace is wrong, a git command fails, the ledger is damaged or does not fit
 the goal's log, the caps are bad or differ from the saved ones, another run holds the
-lock, a save fails, the session id source gives anything but a non-empty text, or the
-agent raises or returns something other than a `StepOutcome` whose state is text. An
-agent that fails like that leaves its step open, so the next start charges it its
-whole allotment and never also what a bad outcome said. When saving a step as started
+lock, a save fails, the clock or the session id source gives anything but a non-empty
+text (the clock is checked before the lock is taken, since the lock keeps the time),
+or the agent raises or returns something other than a good `StepOutcome`: its state
+must be text, its session id and detail text or None, its tokens a whole number or
+None, and no figure a whole number too big for a float. An agent that fails like that
+leaves its step open, so the next start charges it its whole allotment and never also
+what a bad outcome said. When saving a step as started
 fails, the step was never recorded, so its agent does not run. If the lock cannot be
 given back, the run ends with exit 5 too, and the reason gives both the run's own
 reason and the error; the saved ledger keeps the run's own reason.
@@ -244,6 +247,7 @@ def run_loop(
         with _reading_the_goal():
             goal_dir = find_goal(folder, goal_id)
             claim_worktree(folder)
+        started_at = _check_time(clock())  # before the lock, which keeps it
     except _FAILURES as exc:
         return RunResult(_not_started(exc), None, None)
     run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
@@ -251,7 +255,7 @@ def run_loop(
                allotment_usd=allotment_usd, allotment_tokens=allotment_tokens)
     result: RunResult | None = None
     try:
-        with hold_lock(run.runs, started_at=clock()) as mine:
+        with hold_lock(run.runs, started_at=started_at) as mine:
             result = run.go(caps, mine)
     except LockError as exc:
         return RunResult(_not_started(exc), None, run.path)
@@ -351,10 +355,9 @@ class _Run:
             prompt = NEXT_PROMPT
             try:
                 outcome = self.agent(request)
-                if not isinstance(outcome, StepOutcome):
-                    raise TypeError(f"it returned {outcome!r}, not a StepOutcome")
-                if not isinstance(outcome.state, str):
-                    raise TypeError(f"its outcome's state {outcome.state!r} is not text")
+                problem = _outcome_problem(outcome)
+                if problem:
+                    raise TypeError(problem)
             except KeyboardInterrupt:
                 return Decision("stopped", f"interrupted by you (Ctrl-C) during step {number}; "
                                 f"step {number} is left open and is charged its whole "
@@ -402,12 +405,13 @@ class _Run:
         tokens = _allotment(self.allotment_tokens, caps.tokens, ledger.tokens_used)
         session_id = self.new_session_id()
         if not isinstance(session_id, str) or not session_id:
-            raise ValueError(f"the session id source gave {session_id!r}; a step needs a "
+            raise ValueError(f"the session id source gave {_short(session_id)}; a step needs a "
                              "non-empty text id")
+        started_at = _check_time(self.clock())
         log_folder = self.runs / self.run_id / f"step-{number:04d}"
         log_folder.mkdir(exist_ok=True)  # no parents: a goal folder that is gone stays gone
         started = start_step(ledger, session_id=session_id, phase_id=before.phase_id,
-                             started_at=self.clock(), allotment_usd=usd,
+                             started_at=started_at, allotment_usd=usd,
                              allotment_tokens=tokens)
         self._save(started)  # if this fails, the step was never recorded and does not run
         self.ledger = started
@@ -470,6 +474,49 @@ def _reading_the_goal() -> Iterator[None]:
         raise
     except Exception as exc:  # noqa: BLE001 - see above
         raise GoalsError(f"the goal's log could not be read: {type(exc).__name__}: {exc}") from exc
+
+
+def _outcome_problem(outcome: object) -> str | None:
+    """What is wrong with what the agent returned, or None. Checked before anything uses it:
+    a value that is not text or a usable number could not be saved, or could not even be
+    compared with a cap (a whole number too big for a float raises OverflowError)."""
+    if not isinstance(outcome, StepOutcome):
+        return f"it returned {_short(outcome)}, not a StepOutcome"
+    if not isinstance(outcome.state, str):
+        return f"its outcome's state {_short(outcome.state)} is not text"
+    for name in ("session_id", "detail"):
+        value = getattr(outcome, name)
+        if value is not None and not isinstance(value, str):
+            return f"its outcome's {name} {_short(value)} is not text"
+    tokens = outcome.tokens
+    if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)
+                               or not _fits_a_float(tokens)):
+        return f"its outcome's tokens {_short(tokens)} is not a whole number of a usable size"
+    for name in ("cost_usd", "seconds"):
+        value = getattr(outcome, name)
+        if isinstance(value, int) and not _fits_a_float(value):
+            return f"its outcome's {name} {_short(value)} is too big for any number"
+    return None
+
+
+def _fits_a_float(value: int) -> bool:
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
+
+
+def _short(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def _check_time(value: object) -> str:
+    """A time from the clock: the lock and the ledger keep it as text."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"the clock gave {_short(value)}; a run needs the time as text")
+    return value
 
 
 def _allotment(given: float | None, cap: float | None, used: float) -> float | None:
