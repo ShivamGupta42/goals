@@ -15,6 +15,7 @@ what is only planned.
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
 | `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, nothing calls it yet** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
+| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, nothing calls it yet** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
 | Unattended autopilot under the `goals run` name | **PLANNED, not built** | A runner that would drive agent sessions through a goal on its own. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
 | Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |
@@ -118,9 +119,41 @@ decision with an exit code: `0` done, `2` needs you, `3` a cap hit, `4` stuck,
 `5` an agent or tool error, `130` stopped by you, or continue. Its docstring
 gives the order the rules are checked in.
 
-Not built yet: the loop that starts sessions, any command-line option, reading
-the goal's real state, the lock, the stop file, and delivering your reply to
-the session that asked. Nothing in `src/goals/` calls the decision core today.
+## Goal reader, lock and stop file
+
+The second piece gives the decision core real inputs and keeps a run safe. Nothing
+in `src/goals/` calls any of it yet, and no command-line option starts it.
+
+- **Goal reader** (`src/goals/run_state.py`). `find_goal` picks the goal to run
+  with the engine's own lookup (`active_goal_dir`), so the run and its agent
+  sessions see the same goal. With no goal id it refuses when more than one goal
+  in the folder is still in progress, and it refuses any goal other than the one
+  the agent's own `goals` commands there would act on. `read_run_state` reads the
+  goal's log once and builds the decision core's `RunState`: who the goal waits on
+  comes from the same brief `goals check` and the Stop hook use. Failed reviews are
+  counted only from where the run began (`since_event`, the log length from
+  `event_offset`), so a review the goal failed long ago cannot stop a new run.
+  The event count leaves out the person's replies the reply hook records, so a
+  session where the agent did nothing still counts as silent. `step_state` turns
+  the session starter's end states into the decision core's. Reading writes
+  nothing. The reader is the one module that joins the runner to the engine: it
+  sits with the views, and the modules in `src/goals/runner/` still import nothing
+  from the rest of Goals.
+- **Lock** (`src/goals/runner/lock.py`). One lock per goal, a file holding the
+  owner's pid, host and start time, so two runs never work one goal at once. It is
+  taken with an exclusive create. A live owner is refused by name; a dead owner's
+  lock is taken over under a second guard file, and only if it still holds the
+  dead owner's record, so two runs that both find it dead cannot both take it. A
+  garbled lock is refused and left for you to remove.
+- **Stop file** (`src/goals/runner/stop.py`). You leave a file named `STOP` in the
+  run's folder to ask it to stop; the run only checks whether it exists.
+
+The runner will keep the lock and the stop file in the goal's own folder, under
+`.agent-workflow/goals/<goal id>/runs/`, which git already ignores.
+
+Not built yet: the loop that starts sessions and calls `decide()`, any
+command-line option, the `waiting.md` note that tells you what the run is waiting
+for, and delivering your reply to the session that asked.
 
 ## Today's `goals run` and the planned autopilot
 
@@ -151,6 +184,11 @@ The dashed arrows are planned connections. Today nothing sets
   programs.
 - `tests/test_run_decision_core.py` tests the ledger and the decision rules
   with no process and no model; its only files are ledgers in a temp folder.
+- `tests/test_run_goal_state.py` tests the goal reader on real goals in temp
+  folders, the hooks called as plain functions, and checks that a read changes no
+  file. `tests/test_run_lock.py` and `tests/test_run_stop.py` test the lock and
+  the stop file; a few lock tests start small Python processes that take the lock,
+  never an agent.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -168,6 +206,9 @@ The dashed arrows are planned connections. Today nothing sets
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending` |
 | Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
 | Decision core | `src/goals/runner/decide.py` | `decide`, `after_step`, `Decision` |
+| Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |
+| Run lock | `src/goals/runner/lock.py` | `acquire_lock`, `hold_lock`, `release_lock` |
+| Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |
 | `goals run` today | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |
