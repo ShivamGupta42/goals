@@ -1,9 +1,10 @@
 """Decide, with no model involved, whether an unattended run takes another step.
 
-    decision = decide(ledger, state, now, stop_requested)
+    decision = decide(ledger, state, stop_requested)
     if decision.kind == "continue":
         ledger = start_step(ledger, ...)       # then save, run the session, read the goal again
         ledger = after_step(ledger, before, after, outcome)
+        decision = decide(ledger, after, stop_requested, outcome)
 
 `decide` reads only the run's ledger and the goal's state, both passed in, so the
 same inputs always give the same decision. It imports nothing from the rest of
@@ -65,30 +66,32 @@ class Decision:
     exit_code: int | None  # None for "continue": the run goes on
 
 
-def decide(ledger: Ledger, state: RunState, now: str, stop_requested: bool) -> Decision:
+def decide(
+    ledger: Ledger, state: RunState, stop_requested: bool, outcome: StepOutcome | None = None
+) -> Decision:
     """What the run does next. The first rule that matches wins:
 
     1. A stop request from the person: stopped (130).
-    2. The last step ended in an agent or tool error: agent_error (5).
-    3. A money, token, active-time or step cap is reached: cap_hit (3).
-    4. The goal is complete: done (0).
+    2. The goal is complete: done (0).
+    3. The step just run (`outcome`) ended in an agent or tool error: agent_error (5).
+    4. A money, token, active-time or step cap is reached: cap_hit (3).
     5. The goal waits on you: needs_you (2).
     6. The current phase has failed review `max_failed_reviews` times: stuck (4).
     7. `max_stalled_steps` steps in a row got no phase accepted (stalled): stuck (4).
     8. The goal waits on no one but is not complete: stuck (4).
     9. Otherwise: continue.
 
-    Caps come before done and needs-you because the run checks them first and a
-    "needs you" answer invites a reply that would start another session past the
-    cap, so a goal completed by the step that reached a cap reports the cap (its
-    reason says the goal is complete). A tool error comes right after a stop
-    because it is known as soon as the step ends, before the goal is read again.
-    Waiting on you comes before the stuck rules, so a goal waiting on a decision
-    is never mistaken for a stalled one.
+    A complete goal needs nothing more, so it is done even when the step that
+    finished it also reached a cap (the reason says so). Caps come before
+    needs-you because a reply to a question would start another session past the
+    cap. Waiting on you comes before the stuck rules, so a goal waiting on a
+    decision is never mistaken for a stalled one.
 
-    `now` is taken for the caller's record; no rule reads it, because active time
-    is the sum of step durations, not time on the clock. A ledger with a step
-    still open raises ValueError: charge it with `charge_interrupted` first.
+    The error rule reads `outcome`, which only the loop has, right after a step. A
+    run that is resumed later passes none, so a fixed tool is not blamed for an
+    old failure. A ledger with a step still open raises ValueError: charge it with
+    `charge_interrupted` first. Nothing here reads a clock: active time is the sum
+    of step durations.
     """
     open_step = ledger.open_step()
     if open_step is not None:
@@ -96,17 +99,17 @@ def decide(ledger: Ledger, state: RunState, now: str, stop_requested: bool) -> D
                          "close it, or charge it with charge_interrupted, before deciding")
     if stop_requested:
         return Decision("stopped", "stopped by you", EXIT_STOPPED)
-    last = ledger.records[-1] if ledger.records else None
-    if last is not None and last.result in AGENT_ERRORS:
-        detail = f": {last.detail}" if last.detail else ""
-        return Decision("agent_error", f"step {last.number} ended with {last.result}{detail}",
+    if state.complete:
+        reached = _caps_reached(ledger)
+        also = f" (a cap was reached too: {'; '.join(reached)})" if reached else ""
+        return Decision("done", "the goal is complete" + also, EXIT_DONE)
+    if outcome is not None and outcome.state in AGENT_ERRORS:
+        detail = f": {outcome.detail}" if outcome.detail else ""
+        return Decision("agent_error", f"the last step ended with {outcome.state}{detail}",
                         EXIT_AGENT_ERROR)
     reached = _caps_reached(ledger)
     if reached:
-        also = "; the goal is also complete" if state.complete else ""
-        return Decision("cap_hit", "cap reached: " + "; ".join(reached) + also, EXIT_CAP)
-    if state.complete:
-        return Decision("done", "the goal is complete", EXIT_DONE)
+        return Decision("cap_hit", "cap reached: " + "; ".join(reached), EXIT_CAP)
     if state.waiting_on == "you":
         return Decision("needs_you", "the goal is waiting on you", EXIT_NEEDS_YOU)
     caps = ledger.caps

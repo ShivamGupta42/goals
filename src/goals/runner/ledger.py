@@ -21,6 +21,12 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 
+def _usable(value: object) -> bool:
+    """A real, finite number of at least zero (a bool is not one)."""
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and value >= 0)
+
+
 @dataclass(frozen=True)
 class Caps:
     """The limits one run must stay under. None means no limit of that kind.
@@ -84,6 +90,10 @@ class Ledger:
 
     def __post_init__(self) -> None:
         self.caps.validate()
+        for name in ("spent_usd", "tokens_used", "active_seconds"):
+            if not _usable(getattr(self, name)):
+                raise ValueError(f"{name} must be a finite number of at least zero, "
+                                 f"got {getattr(self, name)!r}")
 
     def open_step(self) -> StepRecord | None:
         """The step recorded as started and not yet closed, if there is one."""
@@ -137,15 +147,20 @@ def close_step(
 ) -> Ledger:
     """Close the open step and add what it used to the run's totals.
 
-    A cost or token figure of None was not reported, so the step is charged its
-    whole allotment of it: the real figure is unknown, and a low guess could spend
-    past a cap.
+    A figure that was not reported, or is not a usable number (negative, not finite,
+    not a number), is charged the step's whole allotment of it: the real figure is
+    unknown, and a low guess could spend past a cap. For time that is the step's
+    clock when the caps set one.
     """
     step = ledger.open_step()
     if step is None:
         raise ValueError("no step is open: record one with start_step first")
-    cost = step.allotment_usd if cost_usd is None else cost_usd
-    used = step.allotment_tokens if tokens is None else tokens
+    cost = cost_usd if _usable(cost_usd) else step.allotment_usd
+    used = tokens if _usable(tokens) else step.allotment_tokens
+    if _usable(seconds):
+        seconds = float(seconds)
+    else:
+        seconds = None if ledger.caps.step_minutes is None else ledger.caps.step_minutes * 60.0
     closed = replace(step, result=result, cost_usd=cost, tokens=used, seconds=seconds,
                      session_id=session_id or step.session_id, detail=detail)
     return replace(
@@ -161,8 +176,8 @@ def close_step(
 def charge_interrupted(ledger: Ledger) -> Ledger:
     """Close a step that was started and never got a result, as after a crash.
 
-    What it spent is unknown, so it is charged its whole money and token allotment.
-    No time is added, since how long it ran is unknown too. A ledger with no open
+    What it spent is unknown, so it is charged its whole money and token allotment,
+    and its whole clock (`step_minutes`) when the caps set one. A ledger with no open
     step comes back unchanged.
     """
     if ledger.open_step() is None:

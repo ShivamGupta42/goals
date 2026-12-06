@@ -121,7 +121,7 @@ def test_a_phase_accepted_and_goal_not_complete_continues() -> None:
     ledger = one_step(Ledger(caps=Caps(money_usd=5.0, max_stalled_steps=1)), before, after,
                       outcome())
     assert ledger.stalled_steps == 0
-    assert decide(ledger, after, NOW, False) == Decision("continue", "next step", None)
+    assert decide(ledger, after, False) == Decision("continue", "next step", None)
 
 
 def test_a_failed_review_under_the_cap_continues() -> None:
@@ -129,12 +129,12 @@ def test_a_failed_review_under_the_cap_continues() -> None:
     after = state(event_count=13, failed_reviews={"P2": 2})
     ledger = one_step(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)), before, after,
                       outcome())
-    assert decide(ledger, after, NOW, False).kind == "continue"
+    assert decide(ledger, after, False).kind == "continue"
 
 
 def test_failed_reviews_on_a_phase_reaching_the_cap_is_stuck() -> None:
     now_state = state(failed_reviews={"P2": 3})
-    decision = decide(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)), now_state, NOW,
+    decision = decide(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)), now_state,
                       False)
     assert (decision.kind, decision.exit_code) == ("stuck", EXIT_STUCK)
     assert "P2" in decision.reason and "3" in decision.reason
@@ -142,7 +142,7 @@ def test_failed_reviews_on_a_phase_reaching_the_cap_is_stuck() -> None:
 
 def test_failed_reviews_count_only_for_the_current_phase() -> None:
     now_state = state(phase_id="P3", failed_reviews={"P2": 5, "P3": 1})
-    decision = decide(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)), now_state, NOW,
+    decision = decide(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)), now_state,
                       False)
     assert decision.kind == "continue"
 
@@ -151,19 +151,19 @@ def test_the_ledger_keeps_failed_reviews_the_state_no_longer_shows() -> None:
     # The run keeps its own count, so a lower count read later cannot lift the limit.
     ledger = replace(Ledger(caps=Caps(money_usd=5.0, max_failed_reviews=3)),
                      failed_reviews={"P2": 3})
-    decision = decide(ledger, state(failed_reviews={"P2": 1}), NOW, False)
+    decision = decide(ledger, state(failed_reviews={"P2": 1}), False)
     assert decision.kind == "stuck"
 
 
 def test_no_phase_accepted_in_n_steps_is_stuck() -> None:
     ledger = replace(Ledger(caps=Caps(money_usd=5.0, max_stalled_steps=3)), stalled_steps=3)
-    decision = decide(ledger, state(), NOW, False)
+    decision = decide(ledger, state(), False)
     assert (decision.kind, decision.exit_code) == ("stuck", EXIT_STUCK)
     assert "3 steps" in decision.reason
 
 
 def test_waiting_on_you_needs_you() -> None:
-    decision = decide(Ledger(caps=FAR), state(waiting_on="you"), NOW, False)
+    decision = decide(Ledger(caps=FAR), state(waiting_on="you"), False)
     assert (decision.kind, decision.exit_code) == ("needs_you", EXIT_NEEDS_YOU)
 
 
@@ -171,38 +171,45 @@ def test_waiting_on_a_decision_is_not_mistaken_for_stuck() -> None:
     # A goal that waits on the person also looks stalled: the person must be told.
     ledger = replace(Ledger(caps=Caps(money_usd=5.0, max_stalled_steps=3, max_failed_reviews=3)),
                      stalled_steps=5, failed_reviews={"P2": 4})
-    decision = decide(ledger, state(waiting_on="you"), NOW, False)
+    decision = decide(ledger, state(waiting_on="you"), False)
     assert (decision.kind, decision.exit_code) == ("needs_you", EXIT_NEEDS_YOU)
 
 
 def test_waiting_on_no_one_but_not_complete_does_not_continue() -> None:
-    decision = decide(Ledger(caps=FAR), state(waiting_on="none"), NOW, False)
+    decision = decide(Ledger(caps=FAR), state(waiting_on="none"), False)
     assert (decision.kind, decision.exit_code) == ("stuck", EXIT_STUCK)
 
 
 def test_a_stop_request_stops() -> None:
-    decision = decide(Ledger(caps=FAR), state(), NOW, True)
+    decision = decide(Ledger(caps=FAR), state(), True)
     assert (decision.kind, decision.exit_code) == ("stopped", EXIT_STOPPED)
 
 
 @pytest.mark.parametrize("bad", sorted(AGENT_ERRORS))
 def test_a_step_that_failed_to_run_is_an_agent_error(bad: str) -> None:
-    ledger = one_step(Ledger(caps=FAR), state(), state(),
-                      outcome(state=bad, cost_usd=0.0, tokens=0, detail="goals plugin absent"))
-    decision = decide(ledger, state(), NOW, False)
+    failed = outcome(state=bad, cost_usd=0.0, tokens=0, detail="goals plugin absent")
+    ledger = one_step(Ledger(caps=FAR), state(), state(), failed)
+    decision = decide(ledger, state(), False, failed)
     assert (decision.kind, decision.exit_code) == ("agent_error", EXIT_AGENT_ERROR)
     assert bad in decision.reason and "goals plugin absent" in decision.reason
 
 
 @pytest.mark.parametrize("fine", ["ok", "budget_hit", "timed_out"])
 def test_a_step_cut_short_by_its_own_limit_is_not_an_agent_error(fine: str) -> None:
-    ledger = one_step(Ledger(caps=FAR), state(event_count=10), state(event_count=12),
-                      outcome(state=fine))
-    assert decide(ledger, state(event_count=12), NOW, False).kind == "continue"
+    ended = outcome(state=fine)
+    ledger = one_step(Ledger(caps=FAR), state(event_count=10), state(event_count=12), ended)
+    assert decide(ledger, state(event_count=12), False, ended).kind == "continue"
+
+
+def test_a_resumed_run_is_not_blamed_for_an_old_tool_error() -> None:
+    failed = outcome(state="plugin_missing", cost_usd=0.0, tokens=0)
+    ledger = one_step(Ledger(caps=FAR), state(), state(), failed)
+    assert decide(ledger, state(), False, failed).kind == "agent_error"
+    assert decide(ledger, state(), False).kind == "continue"  # the tool was fixed; resume
 
 
 def test_the_goal_complete_is_done() -> None:
-    decision = decide(Ledger(caps=FAR), state(complete=True, waiting_on="none"), NOW, False)
+    decision = decide(Ledger(caps=FAR), state(complete=True, waiting_on="none"), False)
     assert decision == Decision("done", "the goal is complete", EXIT_DONE)
 
 
@@ -219,15 +226,15 @@ AT_CAP = [
 
 @pytest.mark.parametrize("name, caps, reached, under", AT_CAP, ids=[row[0] for row in AT_CAP])
 def test_each_cap_on_its_own(name: str, caps: Caps, reached: dict, under: dict) -> None:
-    hit = decide(replace(Ledger(caps=caps), **reached), state(), NOW, False)
+    hit = decide(replace(Ledger(caps=caps), **reached), state(), False)
     assert (hit.kind, hit.exit_code) == ("cap_hit", EXIT_CAP)
     assert name in hit.reason
-    assert decide(replace(Ledger(caps=caps), **under), state(), NOW, False).kind == "continue"
+    assert decide(replace(Ledger(caps=caps), **under), state(), False).kind == "continue"
 
 
 def test_two_caps_at_once_name_both() -> None:
     ledger = replace(Ledger(caps=Caps(money_usd=2.0, max_steps=4)), spent_usd=2.5, steps=4)
-    decision = decide(ledger, state(), NOW, False)
+    decision = decide(ledger, state(), False)
     assert (decision.kind, decision.exit_code) == ("cap_hit", EXIT_CAP)
     assert "money" in decision.reason and "steps" in decision.reason
 
@@ -237,65 +244,67 @@ def test_minutes_per_step_alone_never_hits_a_cap() -> None:
     with pytest.raises(ValueError, match="money cap or a token cap"):
         replace(caps, money_usd=None).validate()
     ledger = replace(Ledger(caps=caps), active_seconds=10 * 3600.0, steps=50)
-    assert decide(ledger, state(), NOW, False).kind == "continue"
+    assert decide(ledger, state(), False).kind == "continue"
 
 
-def test_a_goal_complete_on_the_step_that_reaches_a_cap_reports_the_cap() -> None:
+def test_a_goal_complete_on_the_step_that_reaches_a_cap_is_done() -> None:
     ledger = replace(Ledger(caps=Caps(money_usd=2.0)), spent_usd=2.0)
-    decision = decide(ledger, state(complete=True, waiting_on="none"), NOW, False)
-    assert (decision.kind, decision.exit_code) == ("cap_hit", EXIT_CAP)
-    assert "complete" in decision.reason
+    decision = decide(ledger, state(complete=True, waiting_on="none"), False)
+    assert (decision.kind, decision.exit_code) == ("done", EXIT_DONE)
+    assert "cap was reached too" in decision.reason and "money" in decision.reason
 
 
 # --- Precedence --------------------------------------------------------------------------
 
-CHAIN = ["stopped", "agent_error", "cap_hit", "done", "needs_you", "stuck: reviews",
+CHAIN = ["stopped", "done", "agent_error", "cap_hit", "needs_you", "stuck: reviews",
          "stuck: stalled", "continue"]
 
 
-def everything_on() -> tuple[Ledger, RunState, bool]:
+def everything_on() -> tuple[Ledger, RunState, bool, StepOutcome | None]:
     caps = Caps(money_usd=2.0, max_failed_reviews=3, max_stalled_steps=3)
-    ledger = one_step(Ledger(caps=caps), state(), state(),
-                      outcome(state="plugin_missing", cost_usd=0.0, tokens=0))
+    failed = outcome(state="plugin_missing", cost_usd=0.0, tokens=0)
+    ledger = one_step(Ledger(caps=caps), state(), state(), failed)
     ledger = replace(ledger, spent_usd=2.0, stalled_steps=3)
-    return ledger, state(complete=True, waiting_on="you", failed_reviews={"P2": 3}), True
+    return (ledger, state(complete=True, waiting_on="you", failed_reviews={"P2": 3}), True,
+            failed)
 
 
-def switch_off(rule: str, ledger: Ledger, now_state: RunState, stop: bool):
+def switch_off(rule: str, ledger: Ledger, now_state: RunState, stop: bool,
+               last: StepOutcome | None):
     if rule == "stopped":
         stop = False
-    elif rule == "agent_error":
-        ledger = replace(ledger, records=(replace(ledger.records[-1], result="ok"),))
-    elif rule == "cap_hit":
-        ledger = replace(ledger, spent_usd=1.0)
     elif rule == "done":
         now_state = replace(now_state, complete=False)
+    elif rule == "agent_error":
+        last = None
+    elif rule == "cap_hit":
+        ledger = replace(ledger, spent_usd=1.0)
     elif rule == "needs_you":
         now_state = replace(now_state, waiting_on="agent")
     elif rule == "stuck: reviews":
         now_state = replace(now_state, failed_reviews={})
     elif rule == "stuck: stalled":
         ledger = replace(ledger, stalled_steps=0)
-    return ledger, now_state, stop
+    return ledger, now_state, stop, last
 
 
 def test_precedence_first_matching_rule_wins_in_documented_order() -> None:
-    ledger, now_state, stop = everything_on()
+    ledger, now_state, stop, last = everything_on()
     seen = []
     for rule in CHAIN:
-        decision = decide(ledger, now_state, NOW, stop)
+        decision = decide(ledger, now_state, stop, last)
         label = decision.kind
         if decision.kind == "stuck":
             label += ": reviews" if "review" in decision.reason else ": stalled"
         seen.append(label)
-        ledger, now_state, stop = switch_off(rule, ledger, now_state, stop)
+        ledger, now_state, stop, last = switch_off(rule, ledger, now_state, stop, last)
     assert seen == CHAIN
 
 
 def test_precedence_is_written_in_the_docstring() -> None:
     rules = [line.strip() for line in (decide.__doc__ or "").splitlines()
              if re.match(r"\s*\d+\. ", line)]
-    order = ["stop", "agent or tool error", "cap", "complete", "waits on you", "failed review",
+    order = ["stop", "complete", "agent or tool error", "cap", "waits on you", "failed review",
              "stalled", "waits on no one", "Otherwise"]
     assert len(rules) == len(order), rules
     for rule, words in zip(rules, order):
@@ -303,7 +312,7 @@ def test_precedence_is_written_in_the_docstring() -> None:
 
 
 def test_stop_beats_even_a_finished_goal() -> None:
-    assert decide(Ledger(caps=FAR), state(complete=True), NOW, True).kind == "stopped"
+    assert decide(Ledger(caps=FAR), state(complete=True), True).kind == "stopped"
 
 
 # --- Starting, closing and interrupted steps ---------------------------------------------
@@ -336,7 +345,7 @@ def test_a_step_allotment_must_fit_under_a_set_cap(caps: Caps, changes: dict, wo
 def test_decide_refuses_a_ledger_with_an_open_step() -> None:
     ledger = started(Ledger(caps=Caps(money_usd=5.0)))
     with pytest.raises(ValueError, match="charge_interrupted"):
-        decide(ledger, state(), NOW, False)
+        decide(ledger, state(), False)
 
 
 def test_an_interrupted_step_is_charged_its_whole_allotment(tmp_path: Path) -> None:
@@ -349,12 +358,39 @@ def test_an_interrupted_step_is_charged_its_whole_allotment(tmp_path: Path) -> N
     charged = charge_interrupted(load_ledger(path))
     assert charged.spent_usd == pytest.approx(4.25)
     assert charged.tokens_used == 31_000
-    assert charged.active_seconds == 60.0  # how long it ran is unknown, so no time is added
+    assert charged.active_seconds == 60.0  # no step clock is set, so no time is guessed
     assert charged.steps == 2
     last = charged.records[-1]
     assert (last.result, last.cost_usd, last.tokens) == ("interrupted", 4.0, 30_000)
     assert charged.open_step() is None
-    assert decide(charged, state(), NOW, False).kind == "continue"
+    assert decide(charged, state(), False).kind == "continue"
+
+
+def test_an_interrupted_step_is_charged_its_whole_clock_when_one_is_set() -> None:
+    caps = Caps(money_usd=5.0, step_minutes=30)
+    ledger = started(Ledger(caps=caps))
+    assert charge_interrupted(ledger).active_seconds == 1800.0
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True, "0.01", [0.01]],
+                         ids=["negative", "nan", "infinite", "bool", "string", "list"])
+def test_a_reported_figure_that_is_not_a_usable_number_is_charged_the_allotment(bad) -> None:
+    caps = Caps(money_usd=5.0, tokens=50_000, step_minutes=10)
+    ledger = started(Ledger(caps=caps), allotment_usd=2.0, allotment_tokens=9000)
+
+    closed = close_step(ledger, result="ok", cost_usd=bad, tokens=bad, seconds=bad)
+
+    assert (closed.spent_usd, closed.tokens_used, closed.active_seconds) == (2.0, 9000, 600.0)
+
+
+def test_a_ledger_whose_totals_are_not_numbers_does_not_load() -> None:
+    good = Ledger(caps=Caps(money_usd=5.0))
+    for field_name in ("spent_usd", "tokens_used", "active_seconds"):
+        for bad in ("NaN", "Infinity", "-3"):
+            text = re.sub(rf'("{field_name}": )[0-9.]+', rf"\g<1>{bad}", to_json(good))
+            assert f'"{field_name}": {bad}' in text
+            with pytest.raises(ValueError, match=field_name):
+                from_json(text)
 
 
 def test_charging_with_no_open_step_changes_nothing() -> None:
@@ -449,7 +485,7 @@ def test_the_json_form_is_deterministic(tmp_path: Path) -> None:
 
 def test_decide_gives_the_same_decision_twice() -> None:
     for now_state in (state(), state(waiting_on="you"), state(complete=True)):
-        assert decide(a_run(), now_state, NOW, False) == decide(a_run(), now_state, NOW, False)
+        assert decide(a_run(), now_state, False) == decide(a_run(), now_state, False)
 
 
 def test_a_crash_during_save_leaves_the_old_ledger(tmp_path: Path, monkeypatch) -> None:
