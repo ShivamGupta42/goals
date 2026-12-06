@@ -266,13 +266,15 @@ never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found or it
 workspace is wrong, a git command fails, the goal's log cannot be read (any error
 while reading it, such as a log the engine cannot replay), the ledger is damaged or
 does not fit the goal's log, the caps are bad or differ from the saved ones,
-another run holds the lock or it was lost, a save fails, the session id source gives
-anything but a non-empty text, or the agent raises or returns something that is not
-a step outcome with a text state. An agent that fails like that leaves its step
-open, and the next start charges it its whole allotment, never also what a bad
-outcome said. If the lock cannot be given back, the run ends with exit 5 too; the
-reason gives the run's own reason and the error, and the saved ledger keeps the
-run's own reason.
+another run holds the lock or it was lost, a save fails, the clock or the session id
+source gives anything but a non-empty text (the clock is checked before the lock is
+taken), or the agent raises or returns something that is not a good step outcome:
+text for its state, text or nothing for its session id and detail, a whole number or
+nothing for its tokens, and no figure too big to use. An agent that fails like that
+leaves its step open, and the next start charges it its whole allotment, never also
+what a bad outcome said. If the lock cannot be given back, the run ends with exit 5
+too; the reason gives the run's own reason and the error, and the saved ledger keeps
+the run's own reason.
 
 **Starting again** on the same run id, after each kind of end:
 
@@ -283,7 +285,9 @@ run's own reason.
 | 3, a cap | Stops at the cap again at once. A saved run's caps cannot be raised: start a new run id with new caps. |
 | 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
 | 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first, which with the default allotment reaches the cap. |
-| 130, stopped | Goes on: the run that stopped removed the stop file. |
+| 130, stopped by the stop file | Goes on: the run that stopped saved its ledger with nothing left open and removed the stop file. |
+| 130, stopped by Ctrl-C | Ends at the cap (exit 3). Ctrl-C left a step open, and the next start charges it its whole allotment, which with no per-step share is everything that was left. |
+| 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
 **Not tested, because this slice cannot do it:** stopping a step while it runs; the
 live reply flow, where your answer reaches the session that asked; and the check
@@ -306,8 +310,9 @@ took it, and a child with another pid would make it look dead and open to takeov
 - Supply token figures before a token-only cap is useful. The session starter
   reports none, and a missing figure is charged the whole allotment, so a token-only
   cap ends a run after one step.
-- Derive or require a money allotment and a clock under a token-only cap. The loop
-  gives neither then, and the session starter needs both.
+- Derive or require a money allotment under a token-only cap, and a clock when the
+  caps set no `step_minutes`. The loop gives no money allotment without a money cap,
+  and a clock only when `step_minutes` is set; the session starter needs both.
 - Merge `StepRequest.env` over the process environment, never pass it alone.
 - Not count on `GOALS_ENFORCE`, `GOALS_MAX_TOKENS` or `GOALS_MAX_PHASE_ATTEMPTS`
   being set on a step: the loop sets none of them. Whether steps get them is decided
