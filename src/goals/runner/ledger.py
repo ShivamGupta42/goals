@@ -101,7 +101,10 @@ class Ledger:
     failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> count
     last_session_id: str | None = None
     asking_session_id: str | None = None  # the session that asked; set by a later slice
-    stop_reason: str | None = None  # why the run ended; set by a later slice
+    stop_reason: str | None = None  # why the run last ended; the loop saves it as it stops
+    # Where the run began in the goal's log: the log's length when the run was created.
+    # Failed reviews are counted from here, so ones from before the run cannot stop it.
+    log_start: int = 0
     records: tuple[StepRecord, ...] = ()
 
     def __post_init__(self) -> None:
@@ -212,10 +215,11 @@ def to_json(ledger: Ledger) -> str:
 def from_json(text: str) -> Ledger:
     """Read a ledger written by `to_json`, refusing a damaged one with ValueError.
 
-    Every key must be present and known; the counters must be whole numbers of at
-    least zero; the step records must be numbered 1 to n, match `steps`, and be
-    closed except the last; and every record needs an allotment for each money or
-    token cap. So a damaged file never loads as a fresh or looser ledger.
+    Every key must be present and known; the counters and `log_start` must be whole
+    numbers of at least zero (the loop checks `log_start` against the goal's log,
+    which this module cannot read); the step records must be numbered 1 to n, match
+    `steps`, and be closed except the last; and every record needs an allotment for
+    each money or token cap. So a damaged file never loads as a fresh or looser ledger.
     """
     data = json.loads(text)
     _exact_keys("ledger", data, Ledger)
@@ -247,7 +251,7 @@ def _exact_keys(what: str, data: object, cls: type) -> None:
 
 def _damage(ledger: Ledger) -> str | None:
     """What makes a loaded ledger inconsistent, or None when nothing does."""
-    for name in ("steps", "stalled_steps"):
+    for name in ("steps", "stalled_steps", "log_start"):
         if not _count(getattr(ledger, name)):
             return f"{name} must be a whole number of at least zero, got {getattr(ledger, name)!r}"
     reviews = ledger.failed_reviews

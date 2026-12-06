@@ -535,7 +535,7 @@ def a_run() -> Ledger:
                       outcome(cost_usd=0.11, tokens=900, seconds=31.5))
     ledger = one_step(ledger, state(accepted=1, event_count=9), state(accepted=1, event_count=9),
                       outcome(cost_usd=0.07, tokens=400, seconds=12.0), n=2)
-    return replace(ledger, asking_session_id="S-1")
+    return replace(ledger, asking_session_id="S-1", log_start=7, stop_reason="stopped by you")
 
 
 def test_save_and_load_round_trip(tmp_path: Path) -> None:
@@ -543,6 +543,11 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     save_ledger(a_run(), path)
     assert load_ledger(path) == a_run()
     assert from_json(to_json(a_run())) == a_run()
+    assert (load_ledger(path).log_start, load_ledger(path).stop_reason) == (7, "stopped by you")
+
+
+def test_a_new_ledger_begins_at_the_start_of_the_log() -> None:
+    assert Ledger(caps=Caps(money_usd=5.0)).log_start == 0
 
 
 def test_the_json_form_is_deterministic(tmp_path: Path) -> None:
@@ -607,6 +612,12 @@ DAMAGE = [
     ("failed reviews a list", lambda d: d.update(failed_reviews=[["P1", 1]])),
     ("failed reviews negative", lambda d: d.update(failed_reviews={"P1": -1})),
     ("failed reviews a bool", lambda d: d.update(failed_reviews={"P1": True})),
+    ("log start missing", lambda d: d.pop("log_start")),
+    ("log start negative", lambda d: d.update(log_start=-1)),
+    ("log start a bool", lambda d: d.update(log_start=True)),
+    ("log start a fraction", lambda d: d.update(log_start=7.5)),
+    ("log start a string", lambda d: d.update(log_start="7")),
+    ("log start null", lambda d: d.update(log_start=None)),
     ("records out of order", lambda d: d["records"].reverse()),
     ("records numbered from 0", lambda d: [r.update(number=r["number"] - 1)
                                            for r in d["records"]]),
