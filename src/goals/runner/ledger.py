@@ -17,14 +17,24 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
+
+
+#: How far a money total may fall short of a cap and still count as reaching it.
+#: Sums of cents drift in floating point: ten steps of 0.1 add up to just under 1.0.
+FLOAT_SLACK = 1e-9
 
 
 def _usable(value: object) -> bool:
     """A real, finite number of at least zero (a bool is not one)."""
     return (not isinstance(value, bool) and isinstance(value, (int, float))
             and math.isfinite(value) and value >= 0)
+
+
+def _count(value: object) -> bool:
+    """A whole number of at least zero (a bool is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 @dataclass(frozen=True)
@@ -40,19 +50,23 @@ class Caps:
     step_minutes: float | None = None  # one session's clock, enforced by whoever starts it
     max_steps: int | None = None
     max_failed_reviews: int | None = None  # per phase
-    max_stalled_steps: int | None = None  # steps in a row that got no phase accepted
+    max_stalled_steps: int | None = None  # limit on the stall count; see Ledger.stalled_steps
 
     def validate(self) -> None:
-        """Raise ValueError unless a money or token cap is set and every set cap is above zero."""
+        """Raise ValueError unless the caps can bound a run.
+
+        A money or token cap must be set, every set cap must be a number above zero,
+        and an active-hours cap needs `step_minutes` too, so a step that reports no
+        usable time can still be charged its clock.
+        """
         if self.money_usd is None and self.tokens is None:
             raise ValueError("set a money cap or a token cap: without one a run has no spend limit")
         for name, value in asdict(self).items():
-            if value is None:
-                continue
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not (
-                math.isfinite(value) and value > 0
-            ):
+            if value is not None and not (_usable(value) and value > 0):
                 raise ValueError(f"cap {name} must be a number above zero, got {value!r}")
+        if self.active_hours is not None and self.step_minutes is None:
+            raise ValueError("an active_hours cap needs step_minutes too, so a step that reports "
+                             "no usable time can be charged its clock")
 
 
 @dataclass(frozen=True)
@@ -81,11 +95,13 @@ class Ledger:
     tokens_used: int = 0
     active_seconds: float = 0.0
     steps: int = 0  # started steps, interrupted ones included
+    # The stall count: a step that got no phase accepted adds 1, and a silent one (the
+    # goal's log did not grow) adds 2; a step that got a phase accepted resets it to 0.
     stalled_steps: int = 0
     failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> count
     last_session_id: str | None = None
-    asking_session_id: str | None = None  # the session that asked the open question
-    stop_reason: str | None = None
+    asking_session_id: str | None = None  # the session that asked; set by a later slice
+    stop_reason: str | None = None  # why the run ended; set by a later slice
     records: tuple[StepRecord, ...] = ()
 
     def __post_init__(self) -> None:
@@ -128,9 +144,12 @@ def start_step(
 
 
 def _check_allotment(kind: str, allotment: float | None, cap: float | None, used: float) -> None:
+    if allotment is not None and not _usable(allotment):
+        raise ValueError(f"a step's {kind} allotment must be a finite number of at least zero, "
+                         f"got {allotment!r}")
     if cap is None:
         return
-    if allotment is None or allotment > cap - used:
+    if allotment is None or allotment > cap - used + FLOAT_SLACK:
         raise ValueError(f"a step's {kind} allotment must be set and at most {cap - used!r}, "
                          f"what is left under the cap; got {allotment!r}")
 
@@ -191,21 +210,74 @@ def to_json(ledger: Ledger) -> str:
 
 
 def from_json(text: str) -> Ledger:
-    """Read a ledger written by `to_json`. Unknown or missing keys raise ValueError."""
+    """Read a ledger written by `to_json`, refusing a damaged one with ValueError.
+
+    Every key must be present and known; the counters must be whole numbers of at
+    least zero; the step records must be numbered 1 to n, match `steps`, and be
+    closed except the last; and every record needs an allotment for each money or
+    token cap. So a damaged file never loads as a fresh or looser ledger.
+    """
     data = json.loads(text)
+    _exact_keys("ledger", data, Ledger)
+    _exact_keys("caps", data["caps"], Caps)
+    if not isinstance(data["records"], list):
+        raise ValueError("not a run ledger: records is not a list")
+    for record in data["records"]:
+        _exact_keys("step record", record, StepRecord)
     try:
         caps = Caps(**data.pop("caps"))
         records = tuple(StepRecord(**record) for record in data.pop("records"))
-        return Ledger(caps=caps, records=records, **data)
-    except (TypeError, KeyError, AttributeError) as exc:
+        ledger = Ledger(caps=caps, records=records, **data)
+    except TypeError as exc:
         raise ValueError(f"not a run ledger: {exc}") from exc
+    problem = _damage(ledger)
+    if problem:
+        raise ValueError(f"not a run ledger: {problem}")
+    return ledger
+
+
+def _exact_keys(what: str, data: object, cls: type) -> None:
+    if not isinstance(data, dict):
+        raise ValueError(f"not a run ledger: the {what} is not a JSON object")
+    expected = {f.name for f in fields(cls)}
+    if set(data) != expected:
+        raise ValueError(f"not a run ledger: the {what} lacks {sorted(expected - set(data))} "
+                         f"and has unknown {sorted(set(data) - expected)}")
+
+
+def _damage(ledger: Ledger) -> str | None:
+    """What makes a loaded ledger inconsistent, or None when nothing does."""
+    for name in ("steps", "stalled_steps"):
+        if not _count(getattr(ledger, name)):
+            return f"{name} must be a whole number of at least zero, got {getattr(ledger, name)!r}"
+    reviews = ledger.failed_reviews
+    if not isinstance(reviews, dict) or not all(
+        isinstance(phase, str) and _count(count) for phase, count in reviews.items()
+    ):
+        return f"failed_reviews must map phase ids to whole numbers, got {reviews!r}"
+    numbers = [record.number for record in ledger.records]
+    if not all(_count(n) for n in numbers) or numbers != list(range(1, len(numbers) + 1)):
+        return f"step records must be numbered 1 to {len(numbers)} in order, got {numbers}"
+    if ledger.steps != len(numbers):
+        return f"steps is {ledger.steps} but there are {len(numbers)} step records"
+    if any(record.result is None for record in ledger.records[:-1]):
+        return "a step record before the last one is still open"
+    for record in ledger.records:
+        for kind, cap, allotment in (("money", ledger.caps.money_usd, record.allotment_usd),
+                                     ("token", ledger.caps.tokens, record.allotment_tokens)):
+            if (cap is not None or allotment is not None) and not _usable(allotment):
+                return f"step {record.number} has no usable {kind} allotment, got {allotment!r}"
+    return None
 
 
 def save_ledger(ledger: Ledger, path: Path) -> None:
     """Write the ledger so a crash leaves either the old file or the new one, never part of one.
 
     The text goes to a temp file in the same folder, then a rename replaces the
-    ledger in one step. A failed write removes its temp file.
+    ledger in one step, and the folder is synced so the rename itself survives a
+    power cut (skipped where the platform cannot sync a folder). The file is
+    private to its owner (mode 0600). A symlink at `path` is replaced by the file,
+    never followed. A failed write removes its temp file.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -219,6 +291,20 @@ def save_ledger(ledger: Ledger, path: Path) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    _sync_folder(path.parent)
+
+
+def _sync_folder(folder: Path) -> None:
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # some platforms and file systems cannot sync a folder
+    finally:
+        os.close(fd)
 
 
 def load_ledger(path: Path) -> Ledger:

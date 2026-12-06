@@ -106,8 +106,9 @@ own checkout even when another `goals` is installed.
 
 The first piece of the planned autopilot is plain code with no model, no clock
 and no agent process. `src/goals/runner/ledger.py` holds a run's caps (money,
-tokens, active hours, minutes per step, steps, failed reviews per phase, stalled
-steps; no defaults, and at least a money or a token cap is required) and its
+tokens, active hours, minutes per step, steps, failed reviews per phase, a stall
+count; no defaults, at least a money or a token cap is required, and an
+active-hours cap needs minutes per step too) and its
 ledger: spend, active time, step and stall counts, failed reviews per phase,
 session ids, and one record per step. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
