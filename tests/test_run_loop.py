@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -269,6 +270,15 @@ def run(folder: Path, agent, *, caps: Caps | None = MONEY, run_id: str = "r1",
                     new_session_id=Ticker(session_ids + "-{}"), **options)
 
 
+def run_catching_ctrl_c(folder: Path, agent, **options) -> RunResult:
+    """`run`, for an agent that raises KeyboardInterrupt. If the loop ever let it out, pytest
+    would stop the whole session; this turns that into this one test failing."""
+    try:
+        return run(folder, agent, **options)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl-C in the agent escaped the loop")
+
+
 # --- A run from start to end ----------------------------------------------------------------
 
 
@@ -401,6 +411,23 @@ def test_the_loop_writes_only_in_the_goals_runs_folder(tmp_path: Path) -> None:
     after = files(folder, home)
     changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
     assert changed and all(Path(path).is_relative_to(runs(folder)) for path in changed), changed
+
+
+def test_reviews_failed_before_the_run_began_do_not_stop_it(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    fail_a_review(folder)
+    fail_a_review(folder)  # two failed reviews before any run: at the cap below
+    caps = Caps(money_usd=10.0, max_failed_reviews=2, max_steps=2)
+
+    agent = Script(step(decide_something))
+    result = run(folder, agent, caps=caps)
+    assert (result.exit_code, len(agent.requests)) == (CAP_HIT, 2)  # the step cap, not stuck
+    assert (result.ledger.log_start, result.ledger.failed_reviews) == (3, {})
+
+    failing = Script(step(fail_a_review))
+    second = run(folder, failing, caps=replace(caps, max_steps=None), run_id="r2")
+    assert (second.exit_code, len(failing.requests)) == (STUCK, 2)
+    assert second.ledger.failed_reviews == {"P1": 2}  # its own two, not four
 
 
 # --- Allotments and the step clock ----------------------------------------------------------
@@ -574,7 +601,8 @@ def test_ctrl_c_in_a_step_ends_the_run_as_stopped_and_leaves_the_step_open(tmp_p
         decide_something(request.folder)
         raise KeyboardInterrupt
 
-    result = run(folder, interrupted, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    result = run_catching_ctrl_c(folder, interrupted, caps=Caps(money_usd=5.0),
+                                 allotment_usd=1.0)
 
     assert (result.exit_code, result.decision.kind) == (STOPPED, "stopped")
     assert "interrupted" in result.decision.reason
@@ -694,7 +722,7 @@ NOT_ON_STOP = [("the agent raised", stop_then_raise, ERROR),
 def test_a_stop_file_the_run_did_not_end_on_is_left_for_the_next_start(
         tmp_path: Path, name: str, agent, code: int) -> None:
     folder = project(tmp_path)
-    result = run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    result = run_catching_ctrl_c(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
     assert result.exit_code == code and result.decision.reason != "stopped by you"
     assert (runs(folder) / STOP_NAME).exists()
 
@@ -723,6 +751,33 @@ def test_a_stop_file_stays_when_the_ledger_saying_why_could_not_be_saved(
     assert "stop file was left in place" in result.decision.reason
     assert (runs(folder) / STOP_NAME).exists()
     assert load_ledger(ledger_file(folder)).stop_reason is None
+
+
+def test_a_stop_asked_in_the_step_that_reaches_a_cap_wins(tmp_path: Path) -> None:
+    # The stop file is read right after each step, not only before the next: a stop
+    # request beats every other rule, so the run ends on it and removes it.
+    folder = project(tmp_path)
+    agent = Script(step(lambda f: request_stop(runs(f), "going out"), cost=0.25))
+    result = run(folder, agent, caps=Caps(money_usd=0.25))
+    assert (result.exit_code, result.decision.reason) == (STOPPED, "stopped by you")
+    assert not (runs(folder) / STOP_NAME).exists()
+
+
+def test_a_resumed_run_forgets_why_it_last_ended_while_it_runs(tmp_path: Path) -> None:
+    # A crash during the resumed run must not leave the old reason looking current.
+    folder = project(tmp_path)
+    first = run(folder, Script(step(ask_the_person)))
+    assert load_ledger(ledger_file(folder)).stop_reason == first.decision.reason
+    seen = []
+
+    def look(request: StepRequest) -> StepOutcome:
+        seen.append(load_ledger(ledger_file(folder)).stop_reason)
+        ask_a_blocking_decision(request.folder)
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    the_person_answers(folder)
+    resumed = run(folder, look, caps=None, session_ids="R")
+    assert (resumed.exit_code, seen) == (NEEDS_YOU, [None])
 
 
 def test_a_stop_that_cannot_be_removed_is_named_in_the_reason(tmp_path: Path) -> None:
@@ -786,6 +841,67 @@ def test_a_goal_folder_moved_during_a_step_ends_the_run_and_is_not_made_again(
     assert not folder.exists()
     # The run knows what the step cost even though it could not save it.
     assert (result.ledger.records[0].result, result.ledger.spent_usd) == ("ok", 0.25)
+
+
+def test_a_folder_that_now_leads_to_another_goal_of_the_same_name_ends_the_run(
+        tmp_path: Path) -> None:
+    # Mid-run, the folder around the project becomes a git repo holding its own goal
+    # "ship-it". Commands in the project now act on that goal, and its workspace is fine,
+    # so only the check that the goal found is still the run's own goal folder sees it.
+    outer = tmp_path / "outer"
+    folder = project(outer)
+
+    def another_goal_around(f: Path) -> None:
+        subprocess.run(["git", "init", "-q", str(outer)], check=True)
+        add_goal(outer, "ship-it")
+
+    agent = Script(step(another_goal_around), step())
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "checking the goal before step 2" in result.decision.reason
+    assert f"now leads to the goal folder {goal_dir(outer)}" in result.decision.reason
+
+
+def test_a_goal_named_by_id_runs_when_goals_commands_there_act_on_it(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    add_goal(folder, "older-goal", last_updated="2000-01-01T00:00:00Z")  # in progress too
+
+    named = run(folder, Script(step(ask_the_person)), goal_id="ship-it")
+    assert (named.exit_code, named.ledger_path) == (NEEDS_YOU, ledger_file(folder))
+
+    unnamed = run(folder, Script(step()), run_id="r2")
+    assert unnamed.exit_code == ERROR and "2 goals are in progress" in unnamed.decision.reason
+    other = run(folder, Script(step()), goal_id="older-goal", run_id="r3")
+    assert other.exit_code == ERROR and "not the one" in other.decision.reason
+
+
+def test_a_goal_in_a_linked_worktree_runs_there(tmp_path: Path) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    for cmd in (["git", "init", "-q", "-b", "main"], ["git", "config", "user.email", "t@e.com"],
+                ["git", "config", "user.name", "T"]):
+        subprocess.run(cmd, cwd=base, check=True)
+    (base / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "add", "-A"], cwd=base, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=base, check=True)
+    worktree = Path(create_goal("ship it", base, workspace="worktree").topology.worktree_path)
+    home = Path(os.environ["GOALS_HOME"])
+    before = files(tmp_path, home)
+    agent = Script(step())
+
+    result = run(worktree, agent, caps=Caps(money_usd=10.0, max_steps=2))
+
+    assert (result.exit_code, len(agent.requests)) == (CAP_HIT, 2)
+    assert all(r.folder == worktree for r in agent.requests)
+    assert result.ledger_path == ledger_file(worktree)
+    after = files(tmp_path, home)
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
+    # Like `goals check`, reading the goal may refresh git's own index in the base checkout.
+    assert all(Path(path).is_relative_to(runs(worktree)) or Path(path).name == "index"
+               for path in changed), changed
+    from_base = run(base, Script(step()), run_id="r2")
+    assert from_base.exit_code == ERROR and "No active goal" in from_base.decision.reason
 
 
 def test_a_folder_that_now_leads_to_another_goal_ends_the_run(tmp_path: Path) -> None:
@@ -1001,6 +1117,28 @@ def test_a_lock_removed_during_a_step_ends_the_run_and_nothing_more_is_written(
     assert "lock" in result.decision.reason and "removed" in result.decision.reason
     assert files(folder) == on_disk[0]  # not the ledger, not the STOP file, not the lock
     assert load_ledger(ledger_file(folder)).open_step().number == 1
+
+
+def test_a_lock_lost_between_steps_is_noticed_before_the_next_step_makes_anything(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    real = loop_module.stop_requested
+    calls = []
+
+    def stop_requested(path: Path) -> bool:
+        calls.append(path)
+        if len(calls) == 2:  # right after step 1's last save
+            (runs(folder) / LOCK_NAME).unlink()
+        return real(path)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+    agent = Script(step())
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert result.decision.reason.startswith(
+        "checking the lock before step 2: the goal's lock was removed")
+    assert not (runs(folder) / "r1" / "step-0002").exists()
 
 
 def test_a_run_that_lost_its_lock_to_another_leaves_that_runs_ledger_alone(
