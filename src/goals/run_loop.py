@@ -41,7 +41,13 @@ The order of work:
    error while reading the goal (a log the engine cannot replay raises `KeyError`,
    say) ends the run with exit 5 and a reason.
 5. At the end: save the ledger with `stop_reason`; when the run stopped on a stop
-   file, remove it, so the next start is not stopped at once; give the lock back.
+   file and that save worked, remove it, so the next start is not stopped at once;
+   give the lock back.
+
+The lock is read again before each step and before every save. When it no longer
+holds this run's record (removed by hand, or taken by another run), the run ends at
+once with exit 5 and writes nothing more, not even its final ledger or the stop file:
+another run may own the ledger now. It does not give back a lock that is not its own.
 
 The workspace check is the first thing `goals check` does: `runtime.claim_worktree`.
 The goal's folder must still exist, and a goal on a git branch must still have that
@@ -71,8 +77,10 @@ at its cap the next time it starts. A per-step share would avoid that, but it is
 number the owner must choose; a later slice may add one.
 
 A stop file is checked before each step and right after one. The run that honours it
-removes it after saving the final ledger and ends with exit 130. A stop file left from
-before is honoured the same way when a run starts.
+ends with exit 130 and removes it only after its final ledger is saved; if that save
+fails, the file stays and the reason says so. A run that ends for any other reason
+(Ctrl-C included) leaves a stop file in place, and the next start honours it. A stop
+file left from before is honoured the same way when a run starts.
 
 Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
 reason, never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found
@@ -131,7 +139,14 @@ from goals.runner.ledger import (
     save_ledger,
     start_step,
 )
-from goals.runner.lock import LOCK_NAME, TAKEOVER_NAME, LockError, hold_lock
+from goals.runner.lock import (
+    LOCK_NAME,
+    TAKEOVER_NAME,
+    LockError,
+    LockOwner,
+    hold_lock,
+    read_lock,
+)
 from goals.runner.stop import STOP_NAME, clear_stop, stop_requested
 from goals.runtime import claim_worktree
 from goals.storage import GoalsError
@@ -153,6 +168,11 @@ _TAKEN = {name.lower() for name in (STOP_NAME, LOCK_NAME, TAKEOVER_NAME)}
 #: Anything else is a bug and is raised.
 _FAILURES = (GoalsError, ValueError, OSError, subprocess.SubprocessError)
 _STOPPED = Decision("stopped", "stopped by you", EXIT_STOPPED)
+
+
+class _LockLost(Exception):
+    """The goal's lock no longer holds this run's record. Another run may own the ledger
+    now, so the run writes nothing more: not the ledger, not the stop file."""
 
 
 @dataclass(frozen=True)
@@ -230,8 +250,8 @@ def run_loop(
                allotment_usd=allotment_usd, allotment_tokens=allotment_tokens)
     result: RunResult | None = None
     try:
-        with hold_lock(run.runs, started_at=clock()):
-            result = run.go(caps)
+        with hold_lock(run.runs, started_at=clock()) as mine:
+            result = run.go(caps, mine)
     except LockError as exc:
         return RunResult(_not_started(exc), None, run.path)
     except OSError as exc:  # giving the lock back failed; the run itself caught its own
@@ -255,6 +275,8 @@ class _Run:
     allotment_tokens: int | None
     ledger: Ledger | None = None  # what the run knows; saved after each change
     where: str = "starting"  # what the run was doing, for the reason of a failure
+    mine: LockOwner | None = None  # the lock record this run wrote
+    ended_on_stop_file: bool = False
 
     @property
     def runs(self) -> Path:
@@ -264,16 +286,19 @@ class _Run:
     def path(self) -> Path:
         return self.runs / self.run_id / LEDGER_NAME
 
-    def go(self, caps: Caps | None) -> RunResult:
+    def go(self, caps: Caps | None, mine: LockOwner) -> RunResult:
         """The run, once it holds the lock."""
+        self.mine = mine
         try:
             ledger = replace(charge_interrupted(self._open(caps)), stop_reason=None)
             self._save(ledger)
-        except _FAILURES as exc:
+        except (*_FAILURES, _LockLost) as exc:
             return RunResult(_not_started(exc), None, self.path)
         self.ledger = ledger
         try:
             decision = self._steps()
+        except _LockLost as exc:
+            return RunResult(_error(f"{self.where}: {exc}"), self.ledger, self.path)
         except _FAILURES as exc:
             decision = _error(f"{self.where}: {exc}")
         return self._end(decision)
@@ -309,7 +334,10 @@ class _Run:
         prompt = self.first_prompt
         while True:
             number = self.ledger.steps + 1
+            self.where = f"checking the lock before step {number}"
+            self._check_lock()
             if stop_requested(self.runs):
+                self.ended_on_stop_file = True
                 return _STOPPED
             self.where = f"checking the goal before step {number}"
             self._check_goal()
@@ -344,7 +372,9 @@ class _Run:
             self.where = f"saving step {number}"
             self.ledger = count_progress(self.ledger, before, after, outcome)
             self._save(self.ledger)
-            decision = decide(self.ledger, after, stop_requested(self.runs), outcome)
+            stop = stop_requested(self.runs)
+            decision = decide(self.ledger, after, stop, outcome)
+            self.ended_on_stop_file = stop  # a stop request wins over every other rule
             if decision.exit_code is not None:
                 return decision
 
@@ -386,22 +416,40 @@ class _Run:
                            log_folder=log_folder,
                            env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"})
 
+    def _check_lock(self) -> None:
+        """Raise _LockLost unless the goal's lock still holds this run's record."""
+        try:
+            held = read_lock(self.runs)
+        except LockError as exc:
+            raise _LockLost(f"the goal's lock was taken or damaged ({exc}); another run may "
+                            "own the ledger now, so this run wrote nothing more") from exc
+        if held != self.mine:
+            what = "removed" if held is None else f"taken by pid {held.pid} on {held.host}"
+            raise _LockLost(f"the goal's lock was {what} while this run held it; another run "
+                            "may own the ledger now, so this run wrote nothing more")
+
     def _save(self, ledger: Ledger) -> None:
         # save_ledger makes missing folders; a goal folder that was moved must not be made again.
         if not self.goal_dir.is_dir():
             raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
                              "removed")
+        self._check_lock()  # never write a ledger another run may own
         save_ledger(ledger, self.path)
 
     def _end(self, decision: Decision) -> RunResult:
-        """Save why the run ended; remove the stop file it honoured."""
+        """Save why the run ended; then, only if that worked, remove a stop file it ended on."""
         reason = decision.reason
         self.ledger = replace(self.ledger, stop_reason=decision.reason)
         try:
             self._save(self.ledger)
-        except _FAILURES as exc:
+            saved = True
+        except (*_FAILURES, _LockLost) as exc:
+            saved = False
             reason += f"; the ledger was not saved: {exc}"
-        if decision.kind == "stopped":
+        if self.ended_on_stop_file and not saved:
+            reason += ("; the stop file was left in place, since the ledger saying why the run "
+                       "stopped was not saved")
+        elif self.ended_on_stop_file:
             try:
                 clear_stop(self.runs)
             except OSError as exc:

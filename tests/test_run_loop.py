@@ -676,6 +676,55 @@ def test_a_stop_left_from_before_is_honoured_at_once_then_removed(tmp_path: Path
     assert (second.exit_code, len(agent.requests)) == (NEEDS_YOU, 1)
 
 
+def stop_then_raise(request: StepRequest) -> StepOutcome:
+    request_stop(runs(request.folder), "going out")
+    raise RuntimeError("adapter bug")
+
+
+def stop_then_ctrl_c(request: StepRequest) -> StepOutcome:
+    request_stop(runs(request.folder), "going out")
+    raise KeyboardInterrupt
+
+
+NOT_ON_STOP = [("the agent raised", stop_then_raise, ERROR),
+               ("Ctrl-C", stop_then_ctrl_c, STOPPED)]
+
+
+@pytest.mark.parametrize("name, agent, code", NOT_ON_STOP, ids=[row[0] for row in NOT_ON_STOP])
+def test_a_stop_file_the_run_did_not_end_on_is_left_for_the_next_start(
+        tmp_path: Path, name: str, agent, code: int) -> None:
+    folder = project(tmp_path)
+    result = run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    assert result.exit_code == code and result.decision.reason != "stopped by you"
+    assert (runs(folder) / STOP_NAME).exists()
+
+    again = Script(step())
+    resumed = run(folder, again, caps=None, allotment_usd=1.0)
+    assert (resumed.exit_code, resumed.decision.reason, again.requests) == (
+        STOPPED, "stopped by you", [])
+    assert not (runs(folder) / STOP_NAME).exists()
+
+
+def test_a_stop_file_stays_when_the_ledger_saying_why_could_not_be_saved(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    real = loop_module.save_ledger
+
+    def save(ledger: Ledger, path: Path) -> None:
+        if ledger.stop_reason is not None:
+            raise OSError("no space left on device")
+        real(ledger, path)
+
+    monkeypatch.setattr(loop_module, "save_ledger", save)
+    result = run(folder, Script(step(lambda f: request_stop(runs(f), "going out"))))
+
+    assert result.exit_code == STOPPED
+    assert "the ledger was not saved: no space left on device" in result.decision.reason
+    assert "stop file was left in place" in result.decision.reason
+    assert (runs(folder) / STOP_NAME).exists()
+    assert load_ledger(ledger_file(folder)).stop_reason is None
+
+
 def test_a_stop_that_cannot_be_removed_is_named_in_the_reason(tmp_path: Path) -> None:
     folder = project(tmp_path)
     (runs(folder) / STOP_NAME).mkdir(parents=True)  # only whether it exists counts
@@ -931,6 +980,51 @@ def test_a_second_run_while_one_holds_the_lock_changes_nothing(tmp_path: Path) -
     assert all("another run holds the lock" in r.decision.reason for r in seen["results"])
     assert seen["unchanged"] and seen["holder"] == os.getpid()
     assert (first.exit_code, first.ledger.steps) == (NEEDS_YOU, 2)  # the first run went on
+
+
+def test_a_lock_removed_during_a_step_ends_the_run_and_nothing_more_is_written(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    on_disk = []
+
+    def remove_the_lock(request: StepRequest) -> StepOutcome:
+        (runs(request.folder) / LOCK_NAME).unlink()
+        request_stop(runs(request.folder), "going out")
+        on_disk.append(files(folder))
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    agent = Script(remove_the_lock, step())
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        ERROR, "agent_error", 1)
+    assert "lock" in result.decision.reason and "removed" in result.decision.reason
+    assert files(folder) == on_disk[0]  # not the ledger, not the STOP file, not the lock
+    assert load_ledger(ledger_file(folder)).open_step().number == 1
+
+
+def test_a_run_that_lost_its_lock_to_another_leaves_that_runs_ledger_alone(
+        tmp_path: Path) -> None:
+    # The lock is removed by hand mid-step and a second run starts: it takes the lock,
+    # charges the open step, runs its own step and ends. The first run's step then
+    # returns; it must not write over what the second run saved.
+    folder = project(tmp_path)
+    second = {}
+
+    def lose_the_lock(request: StepRequest) -> StepOutcome:
+        (runs(request.folder) / LOCK_NAME).unlink()
+        second["result"] = run(request.folder, Script(step(ask_the_person, cost=0.5)),
+                               caps=None, allotment_usd=1.0, session_ids="B")
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0)
+
+    first = run(folder, lose_the_lock, caps=Caps(money_usd=10.0), allotment_usd=1.0)
+
+    assert first.exit_code == ERROR and "lock" in first.decision.reason
+    assert second["result"].exit_code == NEEDS_YOU
+    saved = load_ledger(ledger_file(folder))
+    assert saved == second["result"].ledger
+    assert [(r.session_id, r.result, r.cost_usd) for r in saved.records] == [
+        ("S-1", "interrupted", 1.0), ("B-1", "ok", 0.5)]
 
 
 def test_a_lock_that_cannot_be_given_back_ends_with_exit_5_and_says_so(
