@@ -14,7 +14,7 @@ what is only planned.
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
-| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, nothing calls it yet** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
+| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, only the loop calls them** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
 | `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
 | `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in; only the tests' scripted fake exists. See [The loop](#the-loop). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
@@ -119,7 +119,11 @@ allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one
 decision with an exit code: `0` done, `2` needs you, `3` a cap hit, `4` stuck,
 `5` an agent or tool error, `130` stopped by you, or continue. Its docstring
-gives the order the rules are checked in.
+gives the order the rules are checked in. `after_step` updates the ledger after a
+step in two halves: `close_with_outcome` adds what the step reported, and
+`count_progress` updates the stall count and failed reviews from the goal read
+before and after it. The loop calls them one by one, so it saves what a step spent
+before it reads the goal.
 
 ## Goal reader, lock and stop file
 
@@ -194,14 +198,24 @@ The order of work:
    length then), so a resumed run counts failed reviews from the same place. Caps
    are fixed when a run is created: a start with other caps is refused, and a start
    with none uses the saved ones. A `log_start` past the end of the log is refused.
-   A refused start changes no file.
+   A start refused here writes no file, but it may leave an empty `runs/` folder:
+   taking the lock makes that folder.
 3. Charge a step that a crash left open its whole allotment, and save.
-4. Before each step: the stop file; find the goal again and check its workspace;
-   read the goal; decide. Then record the step as started and save, before the
-   agent runs; run the agent; read the goal; close the step and save; decide with
-   the step's outcome.
-5. At the end: save the ledger with why the run ended (`stop_reason`), remove a stop
-   file the run honoured, and give the lock back.
+4. Before each step: check the lock is still this run's; the stop file; find the
+   goal again and check its workspace; read the goal; decide. Then record the step
+   as started and save, before the agent runs; run the agent; close the step with
+   the figures it reported and save, before the goal is read, so a read that fails
+   cannot lose what the step spent; read the goal; update the stall count and failed
+   reviews and save; decide with the step's outcome.
+5. At the end: save the ledger with why the run ended (`stop_reason`); if the run
+   ended on the stop file and that save worked, remove the file; give the lock back.
+
+**The lock** is read again before each step and before every save. If it no longer
+holds this run's record, because someone removed it by hand or another run took it,
+the run ends with exit 5 and writes nothing more, not even its final ledger or the
+stop file: another run may own the ledger now. Checking before every save, not only
+before a step, matters when the lock is taken while a step runs: the step's closing
+save would otherwise write over the other run's ledger.
 
 **The workspace check.** Before each step the loop runs the check `goals check`
 starts with, `claim_worktree` in `src/goals/runtime.py`: the goal's folder must
@@ -237,19 +251,28 @@ run ends at its cap the next time it starts. A per-step share would avoid that,
 but it is a number the owner must choose; a later slice may add one.
 
 **The stop file** is checked before each step and right after one. The run that
-honours it saves its final ledger, removes the file, and ends with exit 130, so
-the next start is not stopped at once. A stop file left from before is honoured the
-same way when a run starts.
+honours it ends with exit 130. It removes the file only after its final ledger is
+saved, so the next start is not stopped at once; if that save fails, the file stays
+and the reason says so. A run that ends for any other reason, Ctrl-C included,
+leaves the file in place, and the next start honours it. A stop file left from
+before is honoured the same way when a run starts.
+
+**Ctrl-C** while the agent runs ends the run as stopped, exit 130. The ledger is
+saved with a reason saying which step was left open, and the next start charges
+that step its whole allotment. Nothing else that ends the process is caught.
 
 **Failures.** Every expected failure ends the run with exit 5 and a plain reason,
 never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found or its
-workspace is wrong, a git command fails, the ledger is damaged or does not fit the
-goal's log, the caps are bad or differ from the
-saved ones, another run holds the lock, a save fails, or the agent raises or
-returns something that is not a step outcome. An agent that fails like that leaves
-its step open, and the next start charges it its whole allotment. If the lock
-cannot be given back, the run ends with exit 5 too; the reason gives the run's own
-reason and the error, and the saved ledger keeps the run's own reason.
+workspace is wrong, a git command fails, the goal's log cannot be read (any error
+while reading it, such as a log the engine cannot replay), the ledger is damaged or
+does not fit the goal's log, the caps are bad or differ from the saved ones,
+another run holds the lock or it was lost, a save fails, the session id source gives
+anything but a non-empty text, or the agent raises or returns something that is not
+a step outcome with a text state. An agent that fails like that leaves its step
+open, and the next start charges it its whole allotment, never also what a bad
+outcome said. If the lock cannot be given back, the run ends with exit 5 too; the
+reason gives the run's own reason and the error, and the saved ledger keeps the
+run's own reason.
 
 **Starting again** on the same run id, after each kind of end:
 
@@ -274,6 +297,32 @@ session that asked, the default limit numbers, and stopping a step while it runs
 When the command line is built, it must never fork or turn itself into a background
 process after the loop takes the lock: the lock holds the pid of the process that
 took it, and a child with another pid would make it look dead and open to takeover.
+
+**The real adapter must** (for the slice that adds it):
+
+- Report cost 0.0 for a session that never started (no init record) when it knows
+  that. A missing cost is charged the step's whole allotment, so otherwise a start
+  failure burns the cap: exit 5, then exit 3 at the next start.
+- Supply token figures before a token-only cap is useful. The session starter
+  reports none, and a missing figure is charged the whole allotment, so a token-only
+  cap ends a run after one step.
+- Derive or require a money allotment and a clock under a token-only cap. The loop
+  gives neither then, and the session starter needs both.
+- Merge `StepRequest.env` over the process environment, never pass it alone.
+- Not count on `GOALS_ENFORCE`, `GOALS_MAX_TOKENS` or `GOALS_MAX_PHASE_ATTEMPTS`
+  being set on a step: the loop sets none of them. Whether steps get them is decided
+  later, with the limit numbers.
+- Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
+  session that asked. Every loop step carries that variable, so the reply hook
+  records nothing in it. Until that step exists, a goal waiting on your yes ends the
+  run with exit 2.
+- Expect a run whose agent never asks you and never gets the first phase accepted
+  to step until its money cap, unless a stall limit is set. The stall limit is a
+  number for the owner to choose.
+- Expect the tool to overshoot the budget it is given by up to one turn. A crash
+  then loses that excess, since an interrupted step is charged its allotment.
+- Expect a session to outlive a loop that is killed hard: it runs in its own process
+  group. The next start takes the dead lock over but does not stop that session.
 
 ## Today's `goals run` and the planned autopilot
 
@@ -315,9 +364,10 @@ yet, and nothing in `src/goals/` imports `runner/claude.py`.
 - `tests/test_run_loop.py` tests the loop on real goals in temp folders, driven by
   a scripted fake agent that may call the engine (record a decision, ask you, fail
   a review, accept a phase). It covers each cap, each kind of end and starting
-  again after it, the failures that end a run with exit 5, crashes at three points
-  in a step, and one run in a child process that is killed mid-step and then
-  resumed. No model and no agent process.
+  again after it, the failures that end a run with exit 5, a goal log damaged five
+  ways, a lock removed or taken mid-step, Ctrl-C, crashes at three points in a step,
+  and one run in a child process that is killed mid-step and then resumed. No model
+  and no agent process.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -334,7 +384,7 @@ yet, and nothing in `src/goals/` imports `runner/claude.py`.
 | Report | `bench/report.py` | `main`, `render` |
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending` |
 | Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
-| Decision core | `src/goals/runner/decide.py` | `decide`, `after_step`, `Decision` |
+| Decision core | `src/goals/runner/decide.py` | `decide`, `after_step` (`close_with_outcome`, `count_progress`), `Decision` |
 | Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |
 | Run lock | `src/goals/runner/lock.py` | `acquire_lock`, `hold_lock`, `release_lock` |
 | Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |

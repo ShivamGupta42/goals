@@ -30,7 +30,8 @@ The order of work:
    there is none: a new run needs caps, and its `log_start` is the goal log's length
    now. Caps are fixed when the run is created: a start with other caps is refused, a
    start with none uses the saved ones. A `log_start` past the end of the log is
-   refused. None of these refusals changes a file.
+   refused. None of these refusals writes a file, but one may leave an empty `runs/`
+   folder behind: taking the lock makes it.
 3. Charge a step that a crash left open its whole allotment (`charge_interrupted`),
    forget why the run last ended, and save.
 4. Before each step: the stop file, then find the goal again and check its workspace,
