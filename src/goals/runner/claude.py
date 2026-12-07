@@ -5,7 +5,8 @@
 The session runs as `claude -p ... --output-format stream-json`, in its own
 process group, with its record saved to `log_path` as it goes (stderr beside it,
 with the suffix `.stderr`). When the clock runs out, the session and every
-process it started are stopped: SIGTERM, then SIGKILL.
+process it started are stopped: SIGTERM, then SIGKILL. An interrupt that arrives
+while a session is being stopped waits until it is gone (see `stop_group`).
 
 Two things only an unattended run asks for (the bench asks for neither):
 
@@ -131,17 +132,47 @@ def build_command(req: SessionRequest) -> list[str]:
 
 
 def stop_group(proc: subprocess.Popen, signals: Sequence[str] = CLOCK_SIGNALS) -> None:
-    """Stop a session and every process it started: they all share its process group."""
+    """Stop a session and every process it started: they all share its process group.
+
+    Each signal in turn, with up to 3 seconds' wait after it. An interrupt that arrives
+    meanwhile (Ctrl-C, or a signal the runner turns into one) does not cut the stopping
+    short, which would leave the session running: it is kept, the wait goes on to the same
+    deadline, and the interrupt is raised again once the session has ended.
+    """
+    interrupts: list[KeyboardInterrupt] = []
     for name in signals:
         try:
             os.killpg(proc.pid, getattr(signal, name))
         except (ProcessLookupError, PermissionError):  # nothing left that can be signalled
             break
+        except KeyboardInterrupt as exc:  # it came after the signal was sent
+            interrupts.append(exc)
+        _wait_through_interrupts(proc, 3, interrupts)
+    _wait_through_interrupts(proc, None, interrupts)
+    if interrupts:
+        raise interrupts[0]
+
+
+def _wait_through_interrupts(proc: subprocess.Popen, seconds: float | None,
+                             interrupts: list[KeyboardInterrupt]) -> None:
+    """Wait for the process up to `seconds` from now (None: until it ends), as one plain
+    `wait` when nothing interrupts it. An interrupt is added to `interrupts` and the wait
+    goes on to the same deadline."""
+    deadline = None if seconds is None else time.monotonic() + seconds
+    timeout = seconds
+    while True:
         try:
-            proc.wait(timeout=3)
+            if timeout is None:
+                proc.wait()
+            else:
+                proc.wait(timeout=timeout)
+            return
         except subprocess.TimeoutExpired:
-            continue
-    proc.wait()
+            return
+        except KeyboardInterrupt as exc:
+            interrupts.append(exc)
+            if deadline is not None:
+                timeout = max(deadline - time.monotonic(), 0)
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -266,10 +297,16 @@ def run_session(req: SessionRequest) -> SessionResult:
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:  # the clock ran out, a stop was asked for, or the runner itself was interrupted
+            interrupted = None
             if proc.poll() is None:
-                stop_group(proc, STOP_SIGNALS if stopped else CLOCK_SIGNALS)
+                try:
+                    stop_group(proc, STOP_SIGNALS if stopped else CLOCK_SIGNALS)
+                except KeyboardInterrupt as exc:  # raised only once the session has ended
+                    interrupted = exc
             if req.pid_path is not None:  # not reached if stopping it failed: it may still run
                 req.pid_path.unlink(missing_ok=True)
+            if interrupted is not None:
+                raise interrupted
     seconds = round(time.monotonic() - started, 1)
     end = session_ending(read_jsonl(req.log_path))
     code = proc.returncode

@@ -10,7 +10,9 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -949,3 +951,162 @@ def test_a_pid_file_that_is_not_a_pid_record_is_refused_and_kept(tmp_path: Path,
         stop_leftover(pid_file, LEFT)
     assert signals_sent == []
     assert pid_file.exists()
+
+
+# --- An interrupt while a session is being stopped ------------------------------------------
+
+#: A session deaf to SIGINT and SIGTERM that notes each one it gets, so a test can act at the
+#: moment the stopping has begun, with no sleep to guess it.
+NOTING = '''#!{python}
+import json, os, signal, time
+from pathlib import Path
+
+noted = Path({noted!r})
+
+
+def note(signum, frame):
+    with noted.open("a") as out:
+        out.write(signal.Signals(signum).name + "\\n")
+
+
+for name in ("SIGINT", "SIGTERM"):
+    signal.signal(getattr(signal, name), note)
+print(json.dumps({init!r}), flush=True)
+Path({ready!r}).write_text(str(os.getpid()))
+time.sleep(60)
+'''
+
+
+def noting_claude(tmp_path: Path) -> Path:
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(NOTING.format(python=sys.executable, init=INIT,
+                                    noted=str(tmp_path / "noted"), ready=str(tmp_path / "ready")))
+    script.chmod(0o755)
+    return script
+
+
+def noted(tmp_path: Path) -> list[str]:
+    path = tmp_path / "noted"
+    return path.read_text().split() if path.exists() else []
+
+
+def interrupt_once_noted(tmp_path: Path, signal_noted: str, send: int) -> threading.Thread:
+    """Send `send` to this process once the session has noted `signal_noted`: the runner is
+    then waiting to escalate."""
+    def watch() -> None:
+        deadline = time.monotonic() + 30
+        while signal_noted not in noted(tmp_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        os.kill(os.getpid(), send)
+
+    thread = threading.Thread(target=watch, daemon=True)
+    thread.start()
+    return thread
+
+
+@contextmanager
+def sigterm_raises_keyboard_interrupt():
+    """As the unattended command does: SIGTERM takes the Ctrl-C path."""
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def test_an_interrupt_during_a_stop_requests_escalation_does_not_leave_the_session(
+        tmp_path: Path) -> None:
+    # A stop request sends SIGINT, waits, then SIGTERM, then SIGKILL. One Ctrl-C in those
+    # waits must not end them early: the session would be left running, with its pid file.
+    claude = noting_claude(tmp_path)
+    pid_file = tmp_path / "session.pid"
+    watcher = interrupt_once_noted(tmp_path, "SIGINT", signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt):
+        run_session(request(tmp_path, claude, timeout_seconds=120,
+                            should_stop=StopWhenReady(tmp_path), poll_seconds=0.1,
+                            pid_path=pid_file))
+    watcher.join(5)
+    pid = int((tmp_path / "ready").read_text())
+    if not gone(pid, seconds=1):
+        kill_group(pid)
+        pytest.fail("the session was left running")
+    assert noted(tmp_path) == ["SIGINT", "SIGTERM"]  # then SIGKILL, which cannot be noted
+    assert not pid_file.exists()
+
+
+def test_a_signal_after_the_clock_ran_out_does_not_leave_the_session(tmp_path: Path) -> None:
+    claude = noting_claude(tmp_path)
+    pid_file = tmp_path / "session.pid"
+    started = time.monotonic()
+    with sigterm_raises_keyboard_interrupt():
+        watcher = interrupt_once_noted(tmp_path, "SIGTERM", signal.SIGTERM)
+        with pytest.raises(KeyboardInterrupt):
+            run_session(request(tmp_path, claude, timeout_seconds=1, pid_path=pid_file))
+        watcher.join(5)
+    pid = int((tmp_path / "ready").read_text())
+    if not gone(pid, seconds=1):
+        kill_group(pid)
+        pytest.fail("the session was left running")
+    assert not pid_file.exists()
+    assert time.monotonic() - started < 15  # the clock, one 3 s wait, SIGKILL: no longer
+
+
+class Interrupted:
+    """A stand-in for a session's process: its first wait is cut by an interrupt, and it
+    ends once SIGKILL reaches its group (os.killpg is recorded)."""
+
+    pid = 4242
+
+    def __init__(self) -> None:
+        self.waits: list[float | None] = []
+        self.killed = False
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.waits.append(timeout)
+        if len(self.waits) == 1:
+            raise KeyboardInterrupt
+        if self.killed:
+            return -9
+        raise subprocess.TimeoutExpired("claude", timeout)
+
+
+def test_stop_group_finishes_its_escalation_on_time_then_raises_the_interrupt(
+        monkeypatch) -> None:
+    proc, sent = Interrupted(), []
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append((pgid, signal.Signals(signum).name))
+        proc.killed = proc.killed or signum == signal.SIGKILL
+        if len(sent) > 2:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    with pytest.raises(KeyboardInterrupt):
+        starter.stop_group(proc, starter.CLOCK_SIGNALS)
+    assert sent[:2] == [(4242, "SIGTERM"), (4242, "SIGKILL")]
+    # The interrupted wait goes on to the same deadline, never a fresh 3 s.
+    assert proc.waits[0] == 3 and 0 <= proc.waits[1] <= 3
+
+
+def test_stop_group_with_no_interrupt_is_unchanged(monkeypatch) -> None:
+    class Ends:
+        pid, waits = 4243, []
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            return 0
+
+    proc, sent = Ends(), []
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append(signal.Signals(signum).name)
+        if len(sent) > 1:
+            raise ProcessLookupError
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    starter.stop_group(proc, starter.STOP_SIGNALS)
+    assert sent == ["SIGINT", "SIGTERM"] and proc.waits == [3, None]

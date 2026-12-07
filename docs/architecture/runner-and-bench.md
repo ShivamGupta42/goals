@@ -102,7 +102,7 @@ own checkout even when another `goals` is installed.
 | Request | `SessionRequest` | prompt, folder, model (None: no `--model`), plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note; for an unattended run also a session id, denied tools, a stop check with its poll interval, and a pid file |
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
-| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two |
+| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
 | Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
@@ -661,10 +661,14 @@ goals run --status [--run-id ID]                             # read-only
   `sed` inside the working folder; the built-in read-only commands (`head`, `tail`,
   `grep`, `find`, `cd`, read-only `git` and others) run without asking; and in a `-p`
   session a read outside the working folder runs without the first-read prompt.
-  `--setting-sources project,local` means the project's own settings load (its
-  `.claude/settings.json` and the untracked `.claude/settings.local.json`, with their
-  allow rules and hooks, and the `.mcp.json` servers they enable), while your user
-  settings in `~/.claude` do not.
+  `--setting-sources project,local` means the project's own settings load, while your
+  user settings in `~/.claude` do not. Per Claude Code's permissions page, the allow
+  rules (and extra folders) of a project's `.claude/settings.json` apply only once that
+  folder has been trusted, and a `-p` session never shows the trust dialog; so assume
+  they apply whenever this repository was ever trusted in an interactive session on
+  this machine. An untracked `.claude/settings.local.json` applies its allow rules
+  without that step (a `-p` session counts as trusted for its check). Deny and ask rules
+  always apply. Project hooks and the `.mcp.json` servers settings enable may run too.
 - Variables a session may need that the allowlist drops, to name with `--pass-env`:
   `GOALS_MAX_PHASE_ATTEMPTS`, `PYTHONPATH`, `VIRTUAL_ENV`, `UV_*`, `XDG_CONFIG_HOME`,
   `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`, `GPG_TTY`, `LC_ALL`, `TZ`, `HTTPS_PROXY`,

@@ -757,6 +757,22 @@ def test_what_earlier_runs_on_the_goal_spent_is_shown(tmp_path) -> None:
             status_text(goal_dir(folder)))
 
 
+def test_a_resumed_run_does_not_count_itself_among_the_earlier_runs(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, StandIn(decide_something), run_id="r1", limits=Limits(max_usd=5.0,
+                                                                          max_steps=2))
+    start(folder, StandIn(decide_something, interrupt_at=2), run_id="r2",
+          limits=Limits(max_usd=4.0, max_stalled_steps=50))
+    out = Output()
+
+    assert start(folder, StandIn(decide_something), out=out, resume=True, run_id="r2",
+                 limits=Limits()) != REFUSED
+
+    header = "\n".join(out.out)
+    assert ("Earlier runs on this goal spent $0.50 of their caps ($5.00 in all, 1 run)" in
+            header)
+
+
 def test_status_names_a_lock_held_and_a_stop_file(tmp_path) -> None:
     folder = goal_repo(tmp_path)
     start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
@@ -1106,6 +1122,67 @@ def test_a_second_sigterm_does_not_leave_a_deaf_session_running(tmp_path) -> Non
             pytest.fail("the session was left running")
     assert child.returncode == STOPPED, output
     assert gone(pid)
+    assert list(runs(folder).glob("r1/step-*/session.pid")) == []
+
+
+NOTING_CLAUDE = '''#!{python}
+import os, signal, time
+from pathlib import Path
+
+noted = Path({noted!r})
+
+
+def note(signum, frame):
+    with noted.open("a") as out:
+        out.write(signal.Signals(signum).name + "\\n")
+
+
+for name in ("SIGINT", "SIGTERM"):
+    signal.signal(getattr(signal, name), note)
+Path({ready!r}).write_text(str(os.getpid()))
+time.sleep(60)
+'''
+
+
+def test_ctrl_c_while_a_stop_is_under_way_still_ends_the_session(tmp_path) -> None:
+    # `goals run --stop`, then one Ctrl-C while the run waits to escalate from the stop's
+    # SIGINT: the session (deaf to both) must still be stopped, and its pid file removed.
+    folder = goal_repo(tmp_path)
+    ready, noted = tmp_path / "session-pid", tmp_path / "noted"
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(NOTING_CLAUDE.format(python=sys.executable, noted=str(noted),
+                                           ready=str(ready)))
+    claude.chmod(0o755)
+    script = tmp_path / "child.py"
+    script.write_text(REAL_AGENT_CHILD.format(claude=str(claude), folder=str(folder),
+                                              plugin=str(REPO)))
+    child = subprocess.Popen([sys.executable, str(script)], cwd=folder,
+                             env={**os.environ, "PYTHONPATH": str(SRC)},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pid = None
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists() or not ready.read_text():
+            assert child.poll() is None, child.communicate()[0]
+            assert time.monotonic() < deadline, "the session never started"
+            time.sleep(0.05)
+        pid = int(ready.read_text())
+        ask_to_stop(goal_dir(folder))
+        while "SIGINT" not in (noted.read_text() if noted.exists() else ""):
+            assert child.poll() is None, child.communicate()[0]
+            assert time.monotonic() < deadline, "the stop never reached the session"
+            time.sleep(0.05)
+        child.send_signal(signal.SIGINT)
+        output, _ = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        if pid is not None and not gone(pid):
+            os.killpg(pid, signal.SIGKILL)
+            pytest.fail("the session was left running")
+    assert child.returncode == STOPPED, output
+    assert noted.read_text().split() == ["SIGINT", "SIGTERM"]  # then SIGKILL
     assert list(runs(folder).glob("r1/step-*/session.pid")) == []
 
 
