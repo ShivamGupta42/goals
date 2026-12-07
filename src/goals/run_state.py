@@ -168,6 +168,7 @@ class AnsweredQuestion:
     phase_id: str
     checkpoint_id: str
     reply_id: str  # the latest reply that may close it (`replies_since_asked`)
+    reply_text: str  # its words, as recorded
 
 
 def answered_questions(snapshot: GoalSnapshot) -> list[AnsweredQuestion]:
@@ -188,7 +189,7 @@ def answered_questions(snapshot: GoalSnapshot) -> list[AnsweredQuestion]:
             replies = replies_since_asked(snapshot, checkpoint)
             if replies:
                 found.append(AnsweredQuestion(phase.phase_id, checkpoint.checkpoint_id,
-                                              replies[-1].message_id))
+                                              replies[-1].message_id, replies[-1].text))
     return found
 
 

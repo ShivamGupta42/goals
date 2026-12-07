@@ -849,8 +849,10 @@ whichever session closes it. So the goal reader (`read_run_state`) says the goal
 on the agent when every reason it waits on you is such a question (`answered_questions`),
 and a start neither asks you again nor sends a reply twice. Since a fresh session is still
 told the goal waits on you, each normal step in that state carries a note
-(`--append-system-prompt`) naming the question, the reply id and the command that closes
-it. Whether a real session follows that note is unproven.
+(`--append-system-prompt`) quoting your words (one line, at most as long as the hook keeps),
+with the question, the reply id and what to do: if they say yes, close the question citing
+them; if they say no or ask for a change, act on that and do not close it as passed.
+Whether a real session follows that note is unproven.
 
 **Money.** A resumed session's result record covers the whole conversation, so the
 Claude Code agent charges a reply step only what it grew by since the ledger's earlier

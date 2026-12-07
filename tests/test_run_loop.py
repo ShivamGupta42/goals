@@ -27,7 +27,7 @@ import pytest
 
 from goals import run_loop as loop_module
 from goals.agent_hooks import RUNNER_STEP_ENV as HOOK_RUNNER_STEP_ENV
-from goals.agent_hooks import record_user_prompt
+from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, record_user_prompt
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
 from goals.decision_workflows import record_decision
 from goals.gates import UNATTENDED_ENV
@@ -58,6 +58,7 @@ from goals.run_loop import (
     LEDGER_NAME,
     NEXT_PROMPT,
     REPLY_NOTE,
+    REPLY_QUOTE_CHARS,
     WAITING_NAME,
     RUNNER_STEP_ENV,
     RUNS_FOLDER,
@@ -904,13 +905,36 @@ def test_an_answered_question_gets_a_normal_step_that_is_told_to_close_it(
     assert (request.prompt, request.resume_session_id) == (NEXT_PROMPT, None)
     assert RUNNER_STEP_ENV in request.env
     assert "alignment" in request.note and reply_id in request.note
-    assert "Do not ask them again" in request.note
+    assert '"yes, that is it"' in request.note  # the person's words, quoted
     assert "goals checkpoint record P1 alignment --status passed --user-message " + reply_id \
         in request.note
+    assert "If it says no or asks for a change, act on that instead" in request.note
+    assert "do not close it as passed" in request.note
+    assert "ask" + " them again" not in request.note.lower()
     assert again.exit_code == CAP_HIT
     assert agent.requests[1].note is None  # closed: nothing more to say
     closed = load_active_snapshot(folder).phases[0].checkpoints[-1]
     assert closed.user_message_id == reply_id
+
+
+def test_the_note_quotes_a_long_or_odd_reply_on_one_bounded_line(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=4))
+    words = "no: put the tags `above` the title\nand\x1b[2J make them blue " + "x" * 3000
+    run(folder, Script(hears_only, step(lambda f: request_stop(runs(f)))), caps=None,
+        session_ids="T", reply=words)
+    agent = Script(step())
+    run(folder, agent, caps=None, session_ids="U")
+    note = agent.requests[0].note
+    quoted = note.split('"')[1]
+    assert quoted.startswith("no: put the tags above the title and[2J make them blue")
+    assert "`" not in quoted and "\n" not in note and "\x1b" not in note
+    assert len(quoted) <= REPLY_QUOTE_CHARS and quoted.endswith("…")
+
+
+def test_the_quote_bound_is_the_reply_hooks_own() -> None:
+    assert REPLY_QUOTE_CHARS == MAX_USER_MESSAGE_CHARS
 
 
 def test_a_reply_step_cut_off_is_charged_in_full_and_the_next_reply_pays_its_whole_share(

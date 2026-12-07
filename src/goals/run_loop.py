@@ -132,7 +132,8 @@ After it the run goes on with fresh sessions, as always.
 A question you answered that the agent has not closed yet reads as waiting on the agent
 (`run_state.read_run_state`), so a start then neither asks you again nor sends a reply
 twice: a reply is refused as already recorded, and each normal step's request carries a
-note naming the question and the reply that answers it.
+note quoting your words, with what to do with them: close the question citing them if
+they say yes, act on them and leave it open if they say no or ask for a change.
 
 Ctrl-C while the agent runs (`KeyboardInterrupt` from the agent call) ends the run as
 stopped, exit 130: the ledger is saved with a reason saying the step was left open,
@@ -226,6 +227,10 @@ WAITING_NAME = "waiting.md"
 #: Added to the system prompt of the fresh session that gets your reply when no session
 #: asked (the wait comes from a decision or another item `goals brief` names). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
+#: The most of the person's words the note for an answered question quotes: the reply
+#: hook's own limit (`agent_hooks.MAX_USER_MESSAGE_CHARS`, written out: views do not import
+#: hooks), so a reply the hook recorded is quoted whole.
+REPLY_QUOTE_CHARS = 2000
 REPLY_NOTE = ("The message above is the person's reply to the question or decision that "
               "`goals brief` lists as waiting on them. Record their answer with the goals "
               "command for that kind of item, then go on to the next step as `/goals:next` "
@@ -677,20 +682,22 @@ class _Run:
                            note=note, prior_usd=prior_usd, prior_tokens=prior_tokens)
 
     def _answered_note(self) -> str | None:
-        """For a normal step while a question you answered is still open: which reply answers
-        it, so the session closes it instead of asking you again. None otherwise."""
+        """For a normal step while a question the person answered is still open: their words,
+        and what to do with them, so the session acts on the answer instead of asking again
+        or taking it for a yes. None otherwise."""
         with _reading_the_goal():
             answered = answered_in(self.goal_dir)
         if not answered:
             return None
-        first = answered[0]
-        return (f"The person already answered {_named_questions(answered)}: their reply is "
-                "recorded in the goal's log (a user_message_recorded event in events.jsonl "
-                "with that message id). Do not ask them again. Record their answer with the "
-                "goals command that fits it (for a yes: `goals checkpoint record "
-                f"{one_line(first.phase_id)} {one_line(first.checkpoint_id)} --status passed "
-                f"--user-message {one_line(first.reply_id)}`), then continue as `/goals:next` "
-                "describes.")
+        said = " ".join(
+            f"The person has replied to checkpoint {one_line(item.checkpoint_id)} of "
+            f"{one_line(item.phase_id)} (reply {one_line(item.reply_id)}): "
+            f"\"{_quoted(item.reply_text)}\". If the reply is a yes, close the checkpoint "
+            f"citing it: `goals checkpoint record {one_line(item.phase_id)} "
+            f"{one_line(item.checkpoint_id)} --status passed --user-message "
+            f"{one_line(item.reply_id)}`. If it says no or asks for a change, act on that "
+            "instead, and do not close it as passed." for item in answered)
+        return f"{said} Then go on to the next step as `/goals:next` says."
 
     def _clear_waiting(self) -> None:
         """Before the first step this start runs: an old `waiting.md` no longer holds."""
@@ -805,6 +812,13 @@ def _same_words(recorded: str, sent: str) -> bool:
 
 def _replies_counted(number: int) -> str:
     return f"{number} {'reply' if number == 1 else 'replies'}"
+
+
+def _quoted(text: str) -> str:
+    """The person's words for a note: one line, no backticks or control characters, at most
+    `REPLY_QUOTE_CHARS`."""
+    flat = one_line(text)
+    return flat if len(flat) <= REPLY_QUOTE_CHARS else flat[:REPLY_QUOTE_CHARS - 1] + "…"
 
 
 def _named_questions(answered: list[AnsweredQuestion]) -> str:

@@ -461,7 +461,8 @@ def test_an_answered_question_names_its_checkpoint_and_the_reply(tmp_path: Path,
     record_user_prompt(folder, "yes, that is it", session_id=ASKER)
     snapshot = EventStore(goal_dir(folder)).snapshot()
     reply = snapshot.user_messages[-1].message_id
-    assert answered_questions(snapshot) == [AnsweredQuestion("P1", "alignment", reply)]
+    assert answered_questions(snapshot) == [
+        AnsweredQuestion("P1", "alignment", reply, "yes, that is it")]
 
 
 def test_a_fresh_session_may_close_an_answered_question_unattended(tmp_path: Path,
