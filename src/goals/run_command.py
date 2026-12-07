@@ -161,10 +161,13 @@ CLAUDE_LOGIN_ENV = (
     # A client certificate (mTLS)
     "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
 )
-#: File names that usually hold a secret (matched on the name alone, in any case). A run
-#: refuses to start while git neither tracks nor ignores one: a session could read it.
-SECRET_FILE_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ecdsa*",
-                        "id_ed25519*")
+#: File names that usually hold a secret (matched on the name alone, in any case), and the
+#: ones among them that do not (templates and public keys). A run refuses to start while
+#: git neither tracks nor ignores such a file: a session could read it.
+SECRET_FILE_PATTERNS = (".env", ".env.*", "*.env", ".envrc", ".netrc", ".npmrc", ".pypirc",
+                        "credentials.json", "*.pem", "*.key", "*.p12", "*.pfx", "*.jks",
+                        "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*")
+NOT_SECRET_PATTERNS = (".env.example", ".env.sample", ".env.template", "*.pub", "public.pem")
 
 # --- Numbers the owner has not been asked about ------------------------------------------
 
@@ -508,7 +511,8 @@ def untracked_secrets(folder: Path) -> list[str]:
 
 def _secret_name(path: str) -> bool:
     name = path.rstrip("/").rsplit("/", 1)[-1].lower()
-    return any(fnmatchcase(name, pattern) for pattern in SECRET_FILE_PATTERNS)
+    return (any(fnmatchcase(name, pattern) for pattern in SECRET_FILE_PATTERNS)
+            and not any(fnmatchcase(name, pattern) for pattern in NOT_SECRET_PATTERNS))
 
 
 def check_secrets(folder: Path) -> None:
@@ -519,10 +523,15 @@ def check_secrets(folder: Path) -> None:
     root = require_git(folder)
     shown = ", ".join(str(root / path) for path in found[:5])
     more = f" (and {len(found) - 5} more)" if len(found) > 5 else ""
+    key = (" A .key file that holds no private key (a Keynote deck, say) cannot be told apart "
+           "by its name: move it, or accept the risk the same way."
+           if any(path.lower().endswith(".key") for path in found) else "")
     raise GoalsError(
-        f"{shown}{more} looks like a secret (a .env or private key file), and git neither tracks "
-        "nor ignores it, so an agent session could read it. Add it to .gitignore (or "
-        ".git/info/exclude), or move it out of the repository, then start again.")
+        f"{shown}{more} may hold a secret, by its name (an environment, credentials or private "
+        "key file), and git neither tracks nor ignores it. A session can read any file in the "
+        "folder, even one git ignores (cat is allowed), so move it out of the folder. To "
+        "accept that risk instead, add it to .gitignore (or .git/info/exclude), then start "
+        f"again.{key}")
 
 
 # --- Signals -----------------------------------------------------------------------------

@@ -412,13 +412,25 @@ def test_a_run_id_comes_from_the_clock_and_the_id_source() -> None:
 # --- The secrets pre-flight ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", [".env", ".ENV", ".env.local", "deploy.pem", "server.key",
-                                  "id_rsa", "id_ed25519.pub", "keys/nested/id_ecdsa"])
+@pytest.mark.parametrize("name", [
+    ".env", ".ENV", ".env.local", "config/.env.production", "prod.env", ".envrc", ".netrc",
+    ".npmrc", ".pypirc", "credentials.json", "deploy.pem", "server.key", "cert.p12",
+    "store.pfx", "keystore.jks", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "keys/nested/id_ecdsa"])
 def test_an_untracked_secret_file_that_git_does_not_ignore_is_found(tmp_path, name) -> None:
     folder = repo(tmp_path)
     (folder / name).parent.mkdir(parents=True, exist_ok=True)
     (folder / name).write_text("secret")
     assert untracked_secrets(folder) == [name]
+
+
+def test_templates_and_public_keys_are_not_secrets(tmp_path) -> None:
+    folder = repo(tmp_path)
+    for name in (".env.example", ".env.sample", ".env.template", "id_rsa.pub",
+                 "id_ed25519.pub", "public.pem", "docs/.ENV.EXAMPLE"):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("not a secret")
+    assert untracked_secrets(folder) == []
 
 
 def test_ignored_tracked_and_ordinary_files_are_not_secrets(tmp_path) -> None:
@@ -442,8 +454,44 @@ def test_the_pre_flight_says_which_file_and_how_to_fix_it(tmp_path) -> None:
 
     assert code == REFUSED and agent.requests == []
     assert str(folder / ".env") in out.text
-    assert ".gitignore" in out.text and "move it" in out.text
+    assert "move it out of the folder" in out.text
+    assert "accept that risk" in out.text and ".gitignore" in out.text
+    assert "even one git ignores" in out.text and "Keynote" not in out.text
     assert not runs(folder).exists()
+
+
+def test_a_key_file_refusal_says_how_to_go_on_when_it_holds_no_key(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    (folder / "slides.key").write_text("a slide deck")
+    out = Output()
+    assert start(folder, out=out) == REFUSED
+    assert "slides.key" in out.text and "cannot be told apart" in out.text
+
+
+def test_an_objective_worked_in_place_is_checked_before_its_goal_is_made(tmp_path) -> None:
+    folder = repo(tmp_path)
+    (folder / ".env").write_text("TOKEN=x")
+    out = Output()
+    assert start(folder, out=out, objective="ship it") == REFUSED
+    assert str(folder / ".env") in out.text and "was created" not in out.text
+    assert not (folder / ".agent-workflow").exists()
+
+
+def test_a_new_goals_folder_is_checked_again_once_it_is_made(tmp_path, monkeypatch) -> None:
+    # A worktree starts clean, but its folder is checked again before any session.
+    folder = repo(tmp_path, branch="main")
+    real = run_command.start_workflow
+
+    def start_and_drop_a_secret(*args, **kwargs):
+        report = real(*args, **kwargs)
+        (Path(report.snapshot.topology.worktree_path) / "id_rsa").write_text("key")
+        return report
+
+    monkeypatch.setattr(run_command, "start_workflow", start_and_drop_a_secret)
+    agent, out = StandIn(), Output()
+    assert start(folder, agent, out=out, objective="ship it") == REFUSED
+    assert "id_rsa" in out.text and "The goal ship-it was created in" in out.text
+    assert agent.requests == []
 
 
 def test_a_folder_outside_git_is_refused_before_a_goal_is_made(tmp_path) -> None:

@@ -584,9 +584,18 @@ goals run --status [--run-id ID]                             # read-only
 7. The goal's folder must be in a git repository and hold no untracked secret file:
    `git status --porcelain -z --untracked-files=all` (with optional locks off, so not
    even git's index is refreshed) must list no file git neither tracks nor ignores
-   whose name matches `SECRET_FILE_PATTERNS` (`.env`, `.env.*`, `*.pem`, `*.key`,
-   `id_rsa*`, `id_ecdsa*`, `id_ed25519*`). The message names each file and says to
-   ignore it or move it.
+   whose name matches `SECRET_FILE_PATTERNS` (`.env`, `.env.*`, `*.env`, `.envrc`,
+   `.netrc`, `.npmrc`, `.pypirc`, `credentials.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+   `*.jks`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`) and not
+   `NOT_SECRET_PATTERNS` (`.env.example`, `.env.sample`, `.env.template`, `*.pub`,
+   `public.pem`). The message names each file and says to move it out of the folder,
+   since a session can read a file git ignores too (`cat` is allowed), or to accept
+   that risk by ignoring it. A `*.key` file that holds no private key (a Keynote deck)
+   cannot be told apart by its name, and the message says so. The check reads git
+   status only, so it does not cover: the base checkout of a goal in its own worktree
+   (untracked files stay behind there, but a session can still read them by path), a
+   nested git repository (git lists only its folder), a file a global gitignore hides,
+   or a secret staged but never committed (git tracks it).
 8. The run id: `--run-id`, or the time and a random part. A new run under an id that
    exists is refused; `--resume` without `--run-id` takes the goal's only run, and
    refuses when there are several.
