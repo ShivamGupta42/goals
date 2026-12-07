@@ -701,9 +701,38 @@ def status_text(goal_dir: Path, run_id: str | None = None) -> str:
         lines.append(f"No unattended run of this goal yet (no ledger under {runs}).")
     for name in ids:
         lines += _run_lines(name, runs / name / LEDGER_NAME)
+    spent = spend_line(goal_dir, "All runs")
+    if spent:
+        lines.append(spent)
     lines.append(f"Lock: {_lock_text(runs)}")
     lines.append(f"Stop file: {_stop_text(runs)}")
     return "\n".join(lines)
+
+
+def spend_line(goal_dir: Path, which: str, *, leave_out: str | None = None) -> str | None:
+    """What the goal's runs (all but `leave_out`) spent against their caps, or None when
+    there are none. Each plain start gets a whole new cap, so a run started again and
+    again shows here. Shown only: it is no limit."""
+    spent = caps = 0.0
+    count = unreadable = 0
+    for name in list_runs(goal_dir):
+        if name == leave_out:
+            continue
+        try:
+            ledger = load_ledger(runs_folder(goal_dir) / name / LEDGER_NAME)
+        except (ValueError, OSError, RecursionError):
+            unreadable += 1
+            continue
+        count += 1
+        spent += ledger.spent_usd
+        caps += ledger.caps.money_usd or 0.0
+    if not count and not unreadable:
+        return None
+    line = (f"{which} on this goal spent ${spent:.2f} of their caps (${caps:.2f} in all, "
+            f"{_counted(count, 'run')})")
+    if unreadable:
+        line += f"; {_counted(unreadable, 'ledger')} could not be read"
+    return line
 
 
 def _run_lines(run_id: str, path: Path) -> list[str]:
@@ -969,6 +998,9 @@ def _header(plan: _Plan, options: RunOptions, goals_bin: str) -> str:
                  + (f" and {tokens} tokens" if tokens is not None else "")
                  + f"; model: {options.model or 'Claude Code picks'}")
     where = shlex.quote(str(plan.folder))
+    earlier = spend_line(plan.goal_dir, "Earlier runs", leave_out=plan.run_id)
+    if earlier:
+        lines.append(f"{earlier}. This run's cap is on top of that.")
     lines.append(f"Sessions run goals from {goals_bin}")
     lines.append(f"From a second terminal: cd {where} && goals run --stop  (or --status)")
     return "\n".join(lines)

@@ -717,6 +717,24 @@ def test_status_shows_the_run_and_changes_nothing(tmp_path) -> None:
         assert line in text
 
 
+def test_what_earlier_runs_on_the_goal_spent_is_shown(tmp_path) -> None:
+    # Each plain start gets a whole new cap, so a retry loop must be visible.
+    folder = goal_repo(tmp_path)
+    out = Output()
+    start(folder, StandIn(decide_something), out=out, run_id="r1",
+          limits=Limits(max_usd=5.0, max_steps=2))
+    assert "Earlier runs" not in "\n".join(out.out)
+
+    out = Output()
+    start(folder, StandIn(decide_something), out=out, run_id="r2",
+          limits=Limits(max_usd=4.0, max_steps=1))
+
+    assert ("Earlier runs on this goal spent $0.50 of their caps ($5.00 in all, 1 run)" in
+            "\n".join(out.out))
+    assert ("All runs on this goal spent $0.75 of their caps ($9.00 in all, 2 runs)" in
+            status_text(goal_dir(folder)))
+
+
 def test_status_names_a_lock_held_and_a_stop_file(tmp_path) -> None:
     folder = goal_repo(tmp_path)
     start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))

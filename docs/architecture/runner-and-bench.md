@@ -653,8 +653,8 @@ goals run --status [--run-id ID]                             # read-only
 
 **During the run.** The command prints a warning to stderr that this is not a sandbox
 (allowing `python` already allows any code; use a throwaway copy of a repository you
-would not hand to a stranger; the work stays on the goal's branch, the run itself pushes nothing, and you merge it),
-and how to reach the run from another terminal. It sets `GOALS_UNATTENDED=1` in its own
+would not hand to a stranger; the work stays on the goal's branch, the run itself
+pushes nothing, and you merge it), and how to reach the run from a second terminal. It sets `GOALS_UNATTENDED=1` in its own
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
 `recover` to the loop. Only the first signal acts; later ones are remembered and
@@ -691,8 +691,13 @@ stops its session within a few seconds and ends with exit 130 (the stopped step 
 charged its whole allotment), or, with no run going, the next start stops at once.
 **`--status`** prints each run (or the one named): steps, spend against the cap,
 tokens when capped, active time, why it last ended, an open step, where the ledger is;
-then who holds the lock (pid, host, since when) and whether a stop file is there. It
-reads only, and never takes the lock.
+what all runs on the goal spent against their caps; then who holds the lock (pid, host,
+since when) and whether a stop file is there. It reads only, and never takes the lock.
+
+**Spending across runs.** Every plain start is a new run with a whole new cap, so a run
+started again and again can spend its cap many times over. The header says what earlier
+runs on the goal spent against their caps, and `--status` what all of them did. It is
+shown only: no limit spans runs.
 
 **The end.** A short report: why the run ended, spend against the cap, steps, active
 time, where the ledger is, and what to do next. After exit 2, 5 or 130 that is the whole
