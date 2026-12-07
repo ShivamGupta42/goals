@@ -1,0 +1,837 @@
+"""Tests for `goals run --unattended`, `--resume`, `--stop` and `--status` (goals.run_command).
+
+Real goals in temp git repositories, GOALS_HOME a temp folder (conftest.py). The agent is a
+stand-in that calls the engine on the temp goal; one test runs the real Claude Code agent
+with a stand-in `claude` script. No model, no real `claude`, no network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from goals import run_command
+from goals.agent_hooks import record_user_prompt
+from goals.checkpoint_workflows import record_checkpoint
+from goals.cli import app
+from goals.decision_workflows import record_decision
+from goals.mode_a import build_mode_a_plan
+from goals.models import CheckpointKind, CheckpointStatus, Evidence, Verification
+from goals.phase_workflows import (
+    accept_phase,
+    record_phase_evidence,
+    review_phase_workflow,
+    verify_phase_workflow,
+)
+from goals.run_claude import stop_leftover_sessions
+from goals.run_command import (
+    ALLOWED_TOOLS,
+    BASE_ENV,
+    CLAUDE_LOGIN_ENV,
+    DEFAULT_LIMITS,
+    DENIED_TOOLS,
+    Limits,
+    RunOptions,
+    ask_to_stop,
+    check_resume_limits,
+    find_plugin_dir,
+    new_caps,
+    new_run_id,
+    recover_session,
+    session_env,
+    signals_as_ctrl_c,
+    start_run,
+    status_text,
+    step_shares,
+    tool_rules,
+    untracked_secrets,
+)
+from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, check_run_id
+from goals.runner.decide import StepOutcome
+from goals.runner.ledger import Caps, load_ledger
+from goals.runner.lock import acquire_lock, release_lock
+from goals.runner.stop import STOP_NAME
+from goals.runtime import create_goal, load_active_snapshot
+
+#: Written out here, not read from the code, so a change there must change the tests too.
+DONE, REFUSED, NEEDS_YOU, CAP_HIT, STUCK, STOPPED = 0, 1, 2, 3, 4, 130
+UNATTENDED = "GOALS_UNATTENDED"
+SRC = Path(run_command.__file__).resolve().parents[1]
+REPO = SRC.parent
+cli = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _restore_unattended(monkeypatch) -> None:
+    """The command sets GOALS_UNATTENDED in its own process; put it back after each test.
+
+    conftest.py removed it; set-then-delete makes monkeypatch remove it again at the end.
+    """
+    monkeypatch.setenv(UNATTENDED, "x")
+    monkeypatch.delenv(UNATTENDED)
+
+
+# --- Temp repositories and goals ------------------------------------------------------------
+
+
+def git(folder: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True,
+                          text=True).stdout
+
+
+def repo(base: Path, *, branch: str = "feature", name: str = "repo") -> Path:
+    """A git repo with one commit, on `branch`."""
+    folder = base / name
+    folder.mkdir(parents=True)
+    git(folder, "init", "-q", "-b", branch)
+    git(folder, "config", "user.email", "t@e.com")
+    git(folder, "config", "user.name", "T")
+    (folder / "README.md").write_text("# demo\n")
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", "init")
+    return folder
+
+
+def goal_repo(base: Path) -> Path:
+    """A repo on a feature branch holding one goal, `ship-it`, worked in place."""
+    folder = repo(base)
+    create_goal("ship it", folder, workspace="in_place")
+    return folder
+
+
+def goal_dir(folder: Path, goal_id: str = "ship-it") -> Path:
+    return folder / ".agent-workflow" / "goals" / goal_id
+
+
+def runs(folder: Path, goal_id: str = "ship-it") -> Path:
+    return goal_dir(folder, goal_id) / RUNS_FOLDER
+
+
+def files(*roots: Path) -> dict[str, str]:
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for root in roots for path in sorted(root.rglob("*"))
+            if path.is_file() and not path.is_symlink() and ".git" not in path.parts}
+
+
+# --- What the stand-in agent does on the goal (real engine calls) ---------------------------
+
+
+def the_person_said_yes(folder: Path) -> None:
+    """The person's yes on record, so an unattended session may accept the first phase."""
+    record_checkpoint(folder, "P1", "confirm-outcome", kind=CheckpointKind.UNDERSTANDING,
+                      status=CheckpointStatus.NEEDS_USER)
+    assert record_user_prompt(folder, "yes, that is what I want") == 1
+    reply = load_active_snapshot(folder).user_messages[-1].message_id
+    record_checkpoint(folder, "P1", "confirm-outcome", status=CheckpointStatus.PASSED,
+                      user_message_id=reply)
+
+
+def accept_current_phase(folder: Path) -> None:
+    snapshot = load_active_snapshot(folder)
+    phase = next(p for p in snapshot.phases if p.phase_id == snapshot.current_phase)
+    if phase.phase_id == "P1":
+        the_person_said_yes(folder)
+    checks = [Verification(covers=f"{phase.phase_id}.C{n}", kind="auto",
+                           command="test -f README.md")
+              for n in range(1, len(phase.acceptance_criteria) + 1)]
+    record_phase_evidence(folder, phase.phase_id,
+                          Evidence(acceptance_met=["done"], verifications=checks))
+    verify_phase_workflow(folder, phase.phase_id)
+    assert review_phase_workflow(folder, phase.phase_id).verdict == "pass"
+    accept_phase(folder, phase.phase_id)
+
+
+def decide_something(folder: Path) -> None:
+    record_decision(folder, question="Which store?", choice="sqlite", decided_by="agent")
+
+
+class StandIn:
+    """A stand-in for `claude_agent`: called with the agent's options, it keeps them and
+    returns an agent that does `act` in the step's folder each step."""
+
+    def __init__(self, act=None, *, cost: float = 0.25, interrupt_at: int | None = None) -> None:
+        self.act, self.cost, self.interrupt_at = act, cost, interrupt_at
+        self.options: dict | None = None
+        self.requests: list = []
+        self.environ_seen: list[str | None] = []
+
+    def __call__(self, **options):
+        self.options = options
+        return self.step
+
+    def step(self, request) -> StepOutcome:
+        self.requests.append(request)
+        self.environ_seen.append(os.environ.get(UNATTENDED))
+        if self.interrupt_at == len(self.requests):
+            raise KeyboardInterrupt
+        if self.act is not None:
+            self.act(request.folder)
+        return StepOutcome(state="ok", cost_usd=self.cost, tokens=100, seconds=60.0)
+
+
+class Output:
+    def __init__(self) -> None:
+        self.out: list[str] = []
+        self.err: list[str] = []
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.out + self.err)
+
+
+def start(folder: Path, agent=None, *, out: Output | None = None, environ=None, **options) -> int:
+    """`start_run` on `folder` with a stand-in agent and fixed ids."""
+    out = out if out is not None else Output()
+    options.setdefault("limits", Limits(max_usd=5.0))
+    options.setdefault("claude_bin", sys.executable)
+    ids = iter(range(1, 1000))
+    return start_run(RunOptions(**options), cwd=folder,
+                     environ=environ if environ is not None else {"PATH": os.environ["PATH"]},
+                     out=out.out.append, err=out.err.append, make_agent=agent or StandIn(),
+                     now=lambda: datetime(2026, 12, 7, 10, 15, tzinfo=timezone.utc),
+                     token=lambda: "abc123", clock=lambda: "2026-12-07T10:15:00+00:00",
+                     new_session_id=lambda: f"00000000-0000-4000-8000-{next(ids):012d}")
+
+
+# --- The defaults the owner approved ---------------------------------------------------------
+
+
+def test_the_approved_defaults_are_the_ones_in_the_table() -> None:
+    assert dict(DEFAULT_LIMITS) == {"max_hours": 4.0, "step_minutes": 30.0, "max_steps": 25,
+                                    "max_failed_reviews": 3, "max_stalled_steps": 3,
+                                    "step_share": 0.1}
+    caps = new_caps(Limits(max_usd=5.0))
+    assert caps == Caps(money_usd=5.0, tokens=None, active_hours=4.0, step_minutes=30.0,
+                        max_steps=25, max_failed_reviews=3, max_stalled_steps=3)
+    assert step_shares(caps, None) == (0.5, None)
+
+
+@pytest.mark.parametrize(("option", "value", "cap", "expected"), [
+    ("max_usd", 12.0, "money_usd", 12.0),
+    ("max_tokens", 9000, "tokens", 9000),
+    ("max_hours", 1.5, "active_hours", 1.5),
+    ("step_minutes", 10.0, "step_minutes", 10.0),
+    ("max_steps", 7, "max_steps", 7),
+    ("max_failed_reviews", 1, "max_failed_reviews", 1),
+    ("max_stalled_steps", 9, "max_stalled_steps", 9),
+])
+def test_each_limit_can_be_changed_for_one_run(option, value, cap, expected) -> None:
+    limits = Limits(**{"max_usd": 5.0, option: value})
+    assert getattr(new_caps(limits), cap) == expected
+
+
+def test_one_session_may_spend_a_tenth_of_each_cap_unless_told_otherwise() -> None:
+    caps = new_caps(Limits(max_usd=5.0, max_tokens=1000))
+    assert step_shares(caps, None) == (0.5, 100)
+    assert step_shares(caps, 0.25) == (1.25, 250)
+
+
+def test_a_money_cap_is_required_and_a_token_cap_alone_is_refused() -> None:
+    with pytest.raises(run_command.GoalsError, match="--max-usd"):
+        new_caps(Limits())
+    with pytest.raises(run_command.GoalsError, match="--max-tokens alone is not enough"):
+        new_caps(Limits(max_tokens=50_000))
+
+
+@pytest.mark.parametrize("limits", [
+    Limits(max_usd=0.0), Limits(max_usd=-1.0), Limits(max_usd=float("nan")),
+    Limits(max_usd=float("inf")), Limits(max_usd=5.0, max_steps=0),
+    Limits(max_usd=5.0, step_share=0.0), Limits(max_usd=5.0, step_share=1.5),
+])
+def test_a_limit_that_is_not_a_usable_number_is_refused(limits) -> None:
+    with pytest.raises(run_command.GoalsError, match="must be"):
+        new_caps(limits)
+
+
+def test_a_session_share_under_one_cent_or_one_token_is_refused() -> None:
+    with pytest.raises(run_command.GoalsError, match="under one cent"):
+        step_shares(new_caps(Limits(max_usd=0.05)), None)
+    with pytest.raises(run_command.GoalsError, match="under one token"):
+        step_shares(new_caps(Limits(max_usd=5.0, max_tokens=5)), None)
+
+
+# --- The environment, the tools, the plugin folder, run ids ----------------------------------
+
+
+def test_sessions_get_only_the_allowlist_and_what_is_named() -> None:
+    environ = {"PATH": "/bin", "HOME": "/home/x", "LANG": "C", "ANTHROPIC_API_KEY": "sk-1",
+               "CLAUDE_CONFIG_DIR": "/cfg", "GITHUB_TOKEN": "ghp_secret",
+               "AWS_SECRET_ACCESS_KEY": "aws-secret", "DATABASE_URL": "postgres://u:p@h/db",
+               "GOALS_ENFORCE": "1", "MY_TOOL_HOME": "/opt/tool"}
+
+    assert session_env(environ) == {"PATH": "/bin", "HOME": "/home/x", "LANG": "C",
+                                    "ANTHROPIC_API_KEY": "sk-1", "CLAUDE_CONFIG_DIR": "/cfg"}
+    passed = session_env(environ, ["MY_TOOL_HOME"])
+    assert passed["MY_TOOL_HOME"] == "/opt/tool"
+    assert not {"GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "DATABASE_URL", "GOALS_ENFORCE"} & set(
+        passed)
+
+
+def test_the_allowlist_holds_the_approved_names_once() -> None:
+    assert BASE_ENV == ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
+    names = (*BASE_ENV, *CLAUDE_LOGIN_ENV)
+    assert len(names) == len(set(names))
+    assert {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CONFIG_DIR"} <= set(CLAUDE_LOGIN_ENV)
+    assert not [name for name in names if name.startswith(("GOALS_", "GITHUB", "GH_"))]
+
+
+@pytest.mark.parametrize(("names", "says"), [
+    (["NOT_SET_ANYWHERE"], "is not set here"),
+    (["BAD-NAME"], "is not an environment variable name"),
+])
+def test_a_pass_env_name_that_cannot_be_passed_is_refused(names, says) -> None:
+    with pytest.raises(run_command.GoalsError, match=says):
+        session_env({"PATH": "/bin"}, names)
+
+
+def test_the_tool_lists_hold_the_approved_rules_and_deny_writes_under_runs(tmp_path) -> None:
+    goal = tmp_path / "wt"
+    runs_folder = goal / ".agent-workflow" / "goals" / "g" / "runs"
+    runs_folder.mkdir(parents=True)
+
+    allowed, denied = tool_rules(goal, runs_folder, ["Bash(npm test:*)"])
+
+    assert list(ALLOWED_TOOLS) == [
+        "Bash(goals:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)",
+        "Bash(git diff:*)", "Bash(git log:*)", "Bash(uv:*)", "Bash(python:*)",
+        "Bash(python3:*)", "Bash(pytest:*)", "Bash(ls:*)", "Bash(cat:*)", "Skill"]
+    assert list(DENIED_TOOLS) == [
+        "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
+        "Bash(sudo:*)", "Bash(rm -rf:*)"]
+    assert allowed[:len(ALLOWED_TOOLS)] == list(ALLOWED_TOOLS)
+    assert allowed[-1] == "Bash(npm test:*)"
+    assert f"Bash(git -C {goal} commit:*)" in allowed
+    assert f"Bash(git -C {goal} push:*)" in denied
+    assert denied[:len(DENIED_TOOLS)] == list(DENIED_TOOLS)
+    # An Edit rule covers every tool that edits files; `//` starts an absolute path.
+    assert f"Edit(/{runs_folder}/**)" in denied and f"Write(/{runs_folder}/**)" in denied
+    assert f"Edit(/{runs_folder}/**)".startswith("Edit(//")
+    assert not [rule for rule in allowed if rule in ("Edit", "Write") or "push" in rule]
+
+
+def test_a_folder_reached_through_a_symlink_is_denied_both_ways(tmp_path) -> None:
+    real = tmp_path / "real"
+    (real / "runs").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(real)
+    _, denied = tool_rules(tmp_path / "link", tmp_path / "link" / "runs")
+    resolved = Path(os.path.realpath(real / "runs"))
+    assert f"Edit(/{tmp_path / 'link' / 'runs'}/**)" in denied
+    assert f"Edit(/{resolved}/**)" in denied
+
+
+def test_a_runs_folder_a_rule_cannot_name_is_refused(tmp_path) -> None:
+    odd = tmp_path / "a[1]" / "runs"
+    with pytest.raises(run_command.GoalsError, match="cannot name plainly"):
+        tool_rules(tmp_path, odd)
+
+
+def test_the_plugin_folder_is_the_checkout_the_package_runs_from(tmp_path) -> None:
+    assert find_plugin_dir() == REPO
+    assert (REPO / ".claude-plugin" / "plugin.json").is_file()
+    empty = tmp_path / "not-a-plugin"
+    empty.mkdir()
+    assert find_plugin_dir([empty, REPO]) == REPO
+    with pytest.raises(run_command.GoalsError, match="cannot find the goals plugin folder"):
+        find_plugin_dir([empty])
+
+
+def test_a_run_id_comes_from_the_clock_and_the_id_source() -> None:
+    run_id = new_run_id(datetime(2026, 12, 7, 10, 15, 0, tzinfo=timezone.utc), "3f2a9c")
+    assert run_id == "20261207-101500-3f2a9c"
+    check_run_id(run_id)
+
+
+# --- The secrets pre-flight ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", [".env", ".ENV", ".env.local", "deploy.pem", "server.key",
+                                  "id_rsa", "id_ed25519.pub", "keys/nested/id_ecdsa"])
+def test_an_untracked_secret_file_that_git_does_not_ignore_is_found(tmp_path, name) -> None:
+    folder = repo(tmp_path)
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("secret")
+    assert untracked_secrets(folder) == [name]
+
+
+def test_ignored_tracked_and_ordinary_files_are_not_secrets(tmp_path) -> None:
+    folder = repo(tmp_path)
+    (folder / ".gitignore").write_text(".env\n")
+    (folder / ".env").write_text("ignored")
+    (folder / "tracked.pem").write_text("tracked")
+    git(folder, "add", ".gitignore", "tracked.pem")
+    git(folder, "commit", "-q", "-m", "tracked")
+    (folder / "notes.txt").write_text("plain")
+    (folder / "environment.py").write_text("plain")
+    assert untracked_secrets(folder) == []
+
+
+def test_the_pre_flight_says_which_file_and_how_to_fix_it(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    (folder / ".env").write_text("TOKEN=x")
+    agent, out = StandIn(), Output()
+
+    code = start(folder, agent, out=out)
+
+    assert code == REFUSED and agent.requests == []
+    assert str(folder / ".env") in out.text
+    assert ".gitignore" in out.text and "move it" in out.text
+    assert not runs(folder).exists()
+
+
+def test_a_folder_outside_git_is_refused_before_a_goal_is_made(tmp_path) -> None:
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    out = Output()
+    assert start(folder, out=out, objective="make a thing") == REFUSED
+    assert "not in a git repository" in out.text
+    assert not (folder / ".agent-workflow").exists()
+
+
+# --- The run ---------------------------------------------------------------------------------
+
+
+def test_the_command_sets_unattended_and_passes_cleanup_and_recover(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    seen = {}
+
+    def spy(folder_given, agent, **kwargs):
+        seen.update(kwargs, folder=folder_given, unattended=os.environ.get(UNATTENDED))
+        raise SystemExit("spy")
+
+    with pytest.raises(SystemExit, match="spy"):
+        start_run(RunOptions(limits=Limits(max_usd=5.0, max_tokens=1000),
+                             claude_bin=sys.executable),
+                  cwd=folder, environ={"PATH": os.environ["PATH"]}, out=print, err=print,
+                  make_agent=StandIn(), loop=spy)
+
+    assert seen["unattended"] == "1"
+    assert seen["cleanup"] is stop_leftover_sessions
+    assert seen["recover"] is recover_session
+    assert seen["folder"] == folder and seen["goal_id"] == "ship-it"
+    assert (seen["allotment_usd"], seen["allotment_tokens"]) == (0.5, 100)
+    assert seen["caps"] == new_caps(Limits(max_usd=5.0, max_tokens=1000))
+
+
+def test_recover_stops_the_session_the_open_steps_pid_file_names(tmp_path, monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(run_command, "stop_leftover_session",
+                        lambda folder, session_id: calls.append((folder, session_id)) or "said")
+    step = load_ledger_step("S-1")
+    assert recover_session(step, tmp_path / "step-0001") == "said"
+    assert calls == [(tmp_path / "step-0001", "S-1")]
+
+
+def load_ledger_step(session_id: str):
+    from goals.runner.ledger import Ledger, start_step
+    ledger = start_step(Ledger(caps=Caps(money_usd=1.0)), session_id=session_id, phase_id="P1",
+                        started_at="t", allotment_usd=0.1)
+    return ledger.open_step()
+
+
+def test_the_agent_gets_the_policy_the_command_settles(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    agent = StandIn(decide_something)
+    environ = {"PATH": os.environ["PATH"], "HOME": "/home/x", "GITHUB_TOKEN": "ghp_secret",
+               "EXTRA": "yes"}
+
+    code = start(folder, agent, environ=environ, model="m-small", allow=("Bash(npm test:*)",),
+                 pass_env=("EXTRA",), limits=Limits(max_usd=5.0, max_steps=1))
+
+    assert code == CAP_HIT
+    options = agent.options
+    assert options["model"] == "m-small"
+    assert options["base_env"] == {"PATH": os.environ["PATH"], "HOME": "/home/x", "EXTRA": "yes"}
+    assert options["plugin_dir"] == REPO and options["add_dir"] == folder
+    assert options["claude_bin"] == sys.executable
+    assert options["poll_seconds"] == run_command.POLL_SECONDS
+    assert "Bash(npm test:*)" in options["allowed_tools"]
+    assert f"Edit(/{runs(folder)}/**)" in options["denied_tools"]
+    assert agent.environ_seen == ["1"]
+
+
+def test_no_model_given_means_none_is_passed_on(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    agent = StandIn()
+    start(folder, agent, limits=Limits(max_usd=5.0, max_steps=1))
+    assert agent.options["model"] is None
+
+
+def test_a_run_ends_with_a_short_report(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+
+    code = start(folder, StandIn(decide_something), out=out,
+                 limits=Limits(max_usd=5.0, max_steps=2))
+
+    assert code == CAP_HIT
+    report = "\n".join(out.out)
+    assert "Run 20261207-101500-abc123 ended: cap reached: steps 2 of 2" in report
+    assert "Exit 3: a limit was reached" in report
+    assert "Steps: 2 of 2" in report and "Spent: $0.50 of $5.00" in report
+    assert "Active time: 0.03 h of 4 h" in report
+    assert str(runs(folder) / "20261207-101500-abc123" / LEDGER_NAME) in report
+    assert "not a sandbox" in "\n".join(out.err)
+
+
+def test_a_new_run_under_a_run_id_that_exists_is_refused(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    assert start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1)) == CAP_HIT
+    out = Output()
+    assert start(folder, out=out, run_id="r1") == REFUSED
+    assert "already has a run r1" in out.text and "--resume --run-id r1" in out.text
+
+
+def test_the_claude_program_must_be_there(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+    assert start(folder, out=out, claude_bin="no-such-claude-program") == REFUSED
+    assert "cannot find 'no-such-claude-program'" in out.text
+    assert not runs(folder).exists()
+
+
+# --- Stop, status and resume against a real ledger -------------------------------------------
+
+
+def test_status_shows_the_run_and_changes_nothing(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, StandIn(decide_something), run_id="r1", limits=Limits(max_usd=5.0, max_steps=2))
+    before = files(folder)
+
+    text = status_text(goal_dir(folder))
+
+    assert files(folder) == before
+    for line in ("Goal: ship-it", "Run r1", "Steps: 2 of 2", "Spent: $0.50 of $5.00",
+                 "Active time: 0.03 h of 4 h", "Why it last ended: cap reached: steps 2 of 2",
+                 f"Ledger: {runs(folder) / 'r1' / LEDGER_NAME}", "Lock: not held",
+                 "Stop file: none"):
+        assert line in text
+
+
+def test_status_names_a_lock_held_and_a_stop_file(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
+    mine = acquire_lock(runs(folder), started_at="2026-12-07T11:00:00Z")
+    try:
+        (runs(folder) / STOP_NAME).write_text("{}")
+        text = status_text(goal_dir(folder))
+    finally:
+        release_lock(runs(folder), mine)
+    assert f"Lock: held by pid {os.getpid()} on {mine.host}, since 2026-12-07T11:00:00Z" in text
+    assert f"Stop file: yes, {runs(folder) / STOP_NAME}" in text
+
+
+def test_status_with_a_garbled_lock_says_so_and_with_no_run_says_so(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    assert "No unattended run of this goal yet" in status_text(goal_dir(folder))
+    runs(folder).mkdir(parents=True)
+    (runs(folder) / "runner.lock").write_text("not json")
+    assert "Lock: cannot be read" in status_text(goal_dir(folder))
+
+
+def test_stop_with_no_run_going_says_the_next_start_stops_at_once(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    said = ask_to_stop(goal_dir(folder))
+    assert (runs(folder) / STOP_NAME).exists()
+    assert "no run holds this goal's lock now" in said
+    assert "will stop at once" in said and "remove" in said
+
+    out = Output()
+    assert start(folder, out=out) == STOPPED  # the next start honours it, then removes it
+    assert not (runs(folder) / STOP_NAME).exists()
+
+
+def test_stop_names_the_run_that_holds_the_lock(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    mine = acquire_lock(runs(folder), started_at="t")
+    try:
+        said = ask_to_stop(goal_dir(folder))
+    finally:
+        release_lock(runs(folder), mine)
+    assert f"pid {os.getpid()}" in said and "exit 130" in said
+    assert "charged its whole allotment" in said
+
+
+def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    monkeypatch.chdir(folder)
+    stopped = cli.invoke(app, ["run", "--stop"])
+    assert stopped.exit_code == 0 and "Left the stop file" in stopped.output
+    shown = cli.invoke(app, ["run", "--status"])
+    assert shown.exit_code == 0 and "Stop file: yes" in shown.output
+    assert cli.invoke(app, ["run", "--status", "--max-usd", "5"]).exit_code == REFUSED
+    assert cli.invoke(app, ["run", "--stop", "--run-id", "r1"]).exit_code == REFUSED
+
+
+def test_resume_goes_on_under_the_saved_limits_and_share(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    assert start(folder, StandIn(decide_something, interrupt_at=2), run_id="r1",
+                 limits=Limits(max_usd=5.0, max_stalled_steps=50)) == STOPPED
+    assert load_ledger(runs(folder) / "r1" / LEDGER_NAME).open_step().number == 2
+
+    agent = StandIn(decide_something)
+    code = start(folder, agent, resume=True, limits=Limits(max_usd=5.0))
+
+    ledger = load_ledger(runs(folder) / "r1" / LEDGER_NAME)
+    # The step Ctrl-C left open was charged one session's share, not all that was left.
+    assert ledger.records[1].result == "interrupted" and ledger.records[1].cost_usd == 0.5
+    allotments = [request.allotment_usd for request in agent.requests]
+    assert allotments[0] == 0.5 and max(allotments) == 0.5  # the last is cut to what is left
+    assert ledger.caps.max_stalled_steps == 50 and code == CAP_HIT
+
+
+def test_resume_refuses_a_limit_that_differs_from_the_saved_one(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
+    agent, out = StandIn(), Output()
+
+    code = start(folder, agent, out=out, resume=True, limits=Limits(max_usd=9.0))
+
+    assert code == REFUSED and agent.requests == []
+    assert "--max-usd 9 (the run has 5)" in out.text
+    check_resume_limits(Limits(max_usd=5, max_steps=1), new_caps(Limits(max_usd=5, max_steps=1)))
+
+
+def test_resume_never_guesses_which_run(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+    assert start(folder, out=out, resume=True) == REFUSED
+    assert "no unattended run to resume" in out.text
+    for run_id in ("r1", "r2"):
+        start(folder, run_id=run_id, limits=Limits(max_usd=5.0, max_steps=1))
+    out = Output()
+    assert start(folder, out=out, resume=True) == REFUSED
+    assert "2 runs: r1, r2" in out.text and "--run-id" in out.text
+
+
+# --- Signals ---------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_each_signal_takes_the_ctrl_c_path_and_the_old_handler_comes_back(name) -> None:
+    number = getattr(signal, name)
+    seen = []
+
+    def mine(signum, frame):
+        seen.append(signum)
+
+    before = signal.signal(number, mine)
+    try:
+        with pytest.raises(KeyboardInterrupt), signals_as_ctrl_c():
+            os.kill(os.getpid(), number)
+            time.sleep(1)  # the handler runs at the next bytecode; never reached
+        assert signal.getsignal(number) is mine
+        os.kill(os.getpid(), number)
+        assert seen == [number]
+    finally:
+        signal.signal(number, before)
+
+
+CHILD = '''
+import os, sys, time
+from pathlib import Path
+from goals import run_command
+from goals.run_command import Limits, RunOptions, start_run
+
+def sleepy(**options):
+    def step(request):
+        Path({marker!r}).write_text("started")
+        time.sleep(60)
+    return step
+
+sys.exit(start_run(RunOptions(run_id="r1", limits=Limits(max_usd=5.0), claude_bin=sys.executable),
+                   cwd=Path({folder!r}), environ=dict(os.environ), out=print, err=print,
+                   make_agent=sleepy, plugin_dir=Path({plugin!r})))
+'''
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_a_run_told_to_end_leaves_its_step_open_and_exits_130(tmp_path, name) -> None:
+    folder = goal_repo(tmp_path)
+    marker = tmp_path / "started"
+    script = tmp_path / "child.py"
+    script.write_text(CHILD.format(marker=str(marker), folder=str(folder), plugin=str(REPO)))
+    env = {**os.environ, "PYTHONPATH": str(SRC)}
+    child = subprocess.Popen([sys.executable, str(script)], cwd=folder, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 60
+        while not marker.exists():
+            assert child.poll() is None, child.communicate()[0]
+            assert time.monotonic() < deadline, "the child never started its step"
+            time.sleep(0.05)
+        child.send_signal(getattr(signal, name))
+        output, _ = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    assert child.returncode == STOPPED, output
+    ledger = load_ledger(runs(folder) / "r1" / LEDGER_NAME)
+    assert ledger.open_step().number == 1
+    assert "step 1 is left open" in ledger.stop_reason
+    assert not (runs(folder) / "runner.lock").exists()
+
+
+# --- The command line ------------------------------------------------------------------------
+
+
+def same_but_ids(one: str, other: str) -> bool:
+    """Equal once the made-up example ids in a handoff (`V-1a2b3c4d`) are masked."""
+    def mask(text: str) -> str:
+        return re.sub(r"V-[0-9a-f]{8}", "V-?", text)
+    return mask(one) == mask(other)
+
+
+def test_the_old_goals_run_still_prints_the_handoff(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    monkeypatch.chdir(folder)
+    expected = build_mode_a_plan(load_active_snapshot(folder), "codex").prompt
+
+    result = cli.invoke(app, ["run", "--adapter", "codex"])
+
+    assert result.exit_code == 0
+    assert same_but_ids(result.output, expected + "\n")
+    assert not runs(folder).exists() and UNATTENDED not in os.environ
+
+
+@pytest.mark.parametrize("args", [["--max-usd", "5"], ["make a thing"], ["--resume"],
+                                  ["--goal", "ship-it"], ["--allow", "Read"]])
+def test_unattended_options_without_unattended_are_refused(tmp_path, monkeypatch, args) -> None:
+    monkeypatch.chdir(goal_repo(tmp_path))
+    result = cli.invoke(app, ["run", *args])
+    assert result.exit_code == REFUSED and "only work with --unattended" in result.output
+
+
+@pytest.mark.parametrize(("args", "says"), [
+    ([], "--max-usd"),
+    (["--max-tokens", "1000"], "--max-tokens alone is not enough"),
+    (["--max-usd", "nan"], "--max-usd must be a number above zero"),
+    (["--max-usd", "0.05"], "under one cent"),
+    (["--max-usd", "5", "--adapter", "codex"], "--adapter is for the printed instruction"),
+])
+def test_the_command_refuses_before_making_anything(tmp_path, monkeypatch, args, says) -> None:
+    folder = repo(tmp_path)
+    monkeypatch.chdir(folder)
+    before = files(folder)
+
+    result = cli.invoke(app, ["run", "--unattended", "make a thing", *args])
+
+    assert result.exit_code == REFUSED and says in result.output
+    assert files(folder) == before and not (folder / ".agent-workflow").exists()
+
+
+def test_a_full_run_from_an_objective_completes_the_goal_in_its_worktree(
+        tmp_path, monkeypatch) -> None:
+    folder = repo(tmp_path, branch="main")
+    monkeypatch.chdir(folder)
+    agent = StandIn(accept_current_phase)
+    monkeypatch.setattr(run_command, "claude_agent", agent)
+
+    result = cli.invoke(app, ["run", "--unattended", "ship it", "--max-usd", "5",
+                              "--claude-bin", sys.executable])
+
+    assert result.exit_code == DONE, result.output
+    worktree = Path(load_active_snapshot(agent.requests[0].folder).topology.worktree_path)
+    assert worktree != folder and all(r.folder == worktree for r in agent.requests)
+    assert len(agent.requests) == 4  # one phase accepted per step
+    assert "Created goal ship-it in" in result.output
+    assert "ended: the goal is complete" in result.output and "Exit 0" in result.output
+    assert "Checks the engine ran" in result.output
+    assert "P1 P1.C1: `test -f README.md` (passed)" in result.output
+    assert not (folder / ".agent-workflow" / "goals" / "ship-it").exists()
+
+
+def test_a_full_run_that_never_completes_stops_at_a_cap(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    monkeypatch.chdir(folder)
+    agent = StandIn(decide_something)
+    monkeypatch.setattr(run_command, "claude_agent", agent)
+
+    result = cli.invoke(app, ["run", "--unattended", "--max-usd", "5", "--max-steps", "2",
+                              "--claude-bin", sys.executable])
+
+    assert result.exit_code == CAP_HIT, result.output
+    assert len(agent.requests) == 2
+    assert "cap reached: steps 2 of 2" in result.output
+    assert "start a new run with new limits" in result.output
+
+
+def test_a_new_goal_waits_on_the_person_before_its_first_phase(tmp_path, monkeypatch) -> None:
+    # Unattended, the first phase cannot be accepted without the person's yes; a session
+    # that asks for it ends the run with exit 2, and the report says how to go on.
+    folder = repo(tmp_path)
+    monkeypatch.chdir(folder)
+
+    def ask(work: Path) -> None:
+        record_checkpoint(work, "P1", "confirm-outcome", kind=CheckpointKind.UNDERSTANDING,
+                          status=CheckpointStatus.NEEDS_USER)
+
+    monkeypatch.setattr(run_command, "claude_agent", StandIn(ask))
+    result = cli.invoke(app, ["run", "--unattended", "ship it", "--max-usd", "5",
+                              "--claude-bin", sys.executable])
+    assert result.exit_code == NEEDS_YOU, result.output
+    assert "goals run --unattended --resume --run-id" in result.output
+
+
+# --- The whole path through the Claude Code agent, with a stand-in `claude` ------------------
+
+FAKE_CLAUDE = '''#!{python}
+import json, os, sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+Path({called!r}).write_text(json.dumps({{"argv": argv, "env": dict(os.environ)}}))
+plugin = argv[argv.index("--plugin-dir") + 1]
+session = argv[argv.index("--session-id") + 1]
+for record in (
+    {{"type": "system", "subtype": "hook_response", "hook_event": "SessionStart",
+      "outcome": "success", "session_id": session}},
+    {{"type": "system", "subtype": "init", "session_id": session, "model": "m",
+      "plugins": [{{"name": "goals", "path": plugin}}]}},
+    {{"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.03,
+      "session_id": session, "usage": {{"input_tokens": 5, "output_tokens": 7}}}},
+):
+    print(json.dumps(record), flush=True)
+'''
+
+
+def test_a_run_through_the_claude_code_agent_passes_the_policy_to_claude(
+        tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(FAKE_CLAUDE.format(python=sys.executable, called=str(tmp_path / "called")))
+    claude.chmod(0o755)
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("GITHUB_TOKEN", "ghp_not_for_the_agent")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-for-claude")
+
+    result = cli.invoke(app, ["run", "--unattended", "--max-usd", "2", "--max-steps", "1",
+                              "--claude-bin", str(claude)])
+
+    assert result.exit_code == CAP_HIT, result.output
+    called = json.loads((tmp_path / "called").read_text())
+    argv, env = called["argv"], called["env"]
+    assert argv[argv.index("--plugin-dir") + 1] == str(REPO)
+    assert argv[argv.index("--max-budget-usd") + 1] == "0.20"
+    assert "--model" not in argv
+    allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
+    denied = argv[argv.index("--disallowedTools") + 1:argv.index("--output-format")]
+    assert set(ALLOWED_TOOLS) <= set(allowed) and set(DENIED_TOOLS) <= set(denied)
+    assert any(rule.startswith("Edit(//") and rule.endswith("/runs/**)") for rule in denied)
+    assert env["ANTHROPIC_API_KEY"] == "sk-for-claude" and "GITHUB_TOKEN" not in env
+    assert env["GOALS_UNATTENDED"] == "1" and env["GOALS_RUNNER_STEP"] == "1"
+    ledger = load_ledger(next(runs(folder).glob(f"*/{LEDGER_NAME}")))
+    assert ledger.records[0].result == "ok" and ledger.spent_usd == 0.03

@@ -1,0 +1,882 @@
+"""`goals run --unattended`: drive a goal with Claude Code sessions, one after another, with
+nobody watching. Also `--resume`, `--stop` and `--status`.
+
+    code = start_run(RunOptions(objective="add tags", limits=Limits(max_usd=5.0)),
+                     cwd=Path.cwd(), environ=os.environ, out=print, err=print)
+
+This is the first piece that can spend real money, so every check that can fail does so
+before a session starts, with a plain message (exit 1, nothing spent). In order:
+
+1. The options: `--max-usd` is required for a new run (the Claude Code agent needs a
+   money budget, so a token cap alone is refused); every limit not typed takes its
+   default from `DEFAULT_LIMITS`; a session's share of the money cap must reach one cent.
+2. The goals plugin folder (`find_plugin_dir`), the `claude` program on the PATH the
+   sessions get, and every `--pass-env` name set here.
+3. The goal. An objective creates it first, with the engine's own start (`start_workflow`,
+   the workspace rules of `goals start`, never a question), and the run works in the
+   worktree it made, else in this folder. Otherwise `run_state.find_goal` picks it, and
+   refuses when two unfinished goals make the choice unclear.
+4. The goal's folder must be in a git repository, and hold no untracked secret file
+   that git does not ignore (`untracked_secrets`).
+5. The run: `GOALS_UNATTENDED=1` is set in this process (the loop refuses to start
+   without it), SIGTERM and SIGHUP take the Ctrl-C path, and `run_loop.run_loop` runs with
+   the Claude Code agent, `cleanup=stop_leftover_sessions` and `recover`.
+6. A short report, and the loop's exit code.
+
+Every number the owner approved is in `DEFAULT_LIMITS`; the tools and environment a
+session gets are in `ALLOWED_TOOLS`, `DENIED_TOOLS`, `BASE_ENV` and `CLAUDE_LOGIN_ENV`.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+from importlib import metadata
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+import goals
+from goals.empty_checks import is_empty_check, shown_command
+from goals.gates import UNATTENDED_ENV
+from goals.git_ops import find_git_root, git_in
+from goals.run_claude import claude_agent, stop_leftover_session, stop_leftover_sessions
+from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, Agent, RunResult, check_run_id, run_loop
+from goals.run_state import find_goal
+from goals.runner.decide import (
+    EXIT_AGENT_ERROR,
+    EXIT_CAP,
+    EXIT_DONE,
+    EXIT_NEEDS_YOU,
+    EXIT_STOPPED,
+    EXIT_STUCK,
+)
+from goals.runner.ledger import Caps, Ledger, StepRecord, load_ledger
+from goals.runner.lock import LockError, read_lock
+from goals.runner.stop import STOP_NAME, request_stop, stop_requested
+from goals.runtime import resolve_workspace
+from goals.storage import EventStore, GoalsError
+from goals.workflows import start_workflow
+
+# --- The numbers and lists the owner approved --------------------------------------------
+
+#: The limits a run gets for each one the person does not type. The owner approved every
+#: number here; each can be changed for one run with the option named beside it. There is
+#: no default money cap (`--max-usd` is required) and no default token cap (`--max-tokens`
+#: is an optional extra one).
+DEFAULT_LIMITS: Mapping[str, float] = {
+    "max_hours": 4.0,  # --max-hours: total active work time of the run
+    "step_minutes": 30.0,  # --step-minutes: the clock of one session
+    "max_steps": 25,  # --max-steps: sessions in the run
+    "max_failed_reviews": 3,  # --max-failed-reviews: on one phase, then the run gives up
+    "max_stalled_steps": 3,  # --max-stalled-steps: steps in a row with no phase accepted
+    "step_share": 0.1,  # --step-share: of the money cap (and of a token cap) per session
+}
+
+#: The git commands a session may run without asking.
+GIT_ALLOWED = ("add", "commit", "status", "diff", "log")
+#: The tool rules a session may use without asking (the owner's list, in the rule syntax
+#: the bench's BASE_TOOLS shows working). Editing files needs no rule: the session starter
+#: runs every session with `--permission-mode acceptEdits`. `python3` is the same program
+#: as `python` under the name the goal's handoff tells sessions to use.
+ALLOWED_TOOLS = (
+    "Bash(goals:*)",
+    *(f"Bash(git {command}:*)" for command in GIT_ALLOWED),
+    "Bash(uv:*)", "Bash(python:*)", "Bash(python3:*)", "Bash(pytest:*)",
+    "Bash(ls:*)", "Bash(cat:*)", "Skill",
+)
+#: Always refused, whatever `--allow` adds: a deny rule wins over an allow rule. A rule
+#: only matches the command as it is written (`/usr/bin/curl` or `python -c` get past it),
+#: which is one reason an unattended run is not a sandbox.
+DENIED_TOOLS = (
+    "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
+    "Bash(sudo:*)", "Bash(rm -rf:*)",
+)
+#: Passed from this process's environment to every session, when set.
+BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
+#: Claude Code's own login variables, also passed when set: what picks the account or
+#: provider a session bills and how it reaches it. Each is a row of the Claude Code
+#: environment variable reference (code.claude.com/docs/en/env-vars), except
+#: ANTHROPIC_IDENTITY_TOKEN_FILE, which the authentication page
+#: (code.claude.com/docs/en/authentication) says Claude Code reads for federation. A
+#: claude.ai login needs none of them: it is kept under HOME (or CLAUDE_CONFIG_DIR).
+#: General cloud credentials (AWS_*, GOOGLE_APPLICATION_CREDENTIALS) and regions are not
+#: Claude's own, so they pass only when named with --pass-env.
+CLAUDE_LOGIN_ENV = (
+    # Anthropic API, a gateway, a profile, federation, the config folder
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_WORKSPACE_ID",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE", "CLAUDE_CONFIG_DIR",
+    # Amazon Bedrock, its Mantle endpoint, Claude Platform on AWS
+    "CLAUDE_CODE_USE_BEDROCK", "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_BEDROCK_BASE_URL",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_USE_MANTLE",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL", "CLAUDE_CODE_SKIP_MANTLE_AUTH",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_WORKSPACE_ID", "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    # Google Cloud
+    "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_VERTEX_PROJECT_ID", "ANTHROPIC_VERTEX_BASE_URL",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "ANTHROPIC_GOOGLE_CLOUD_PROJECT", "ANTHROPIC_GOOGLE_CLOUD_LOCATION",
+    "ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID", "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    # Microsoft Foundry
+    "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_BASE_URL", "ANTHROPIC_FOUNDRY_RESOURCE", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    # A client certificate (mTLS)
+    "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+)
+#: File names that usually hold a secret (matched on the name alone, in any case). A run
+#: refuses to start while git neither tracks nor ignores one: a session could read it.
+SECRET_FILE_PATTERNS = (".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ecdsa*",
+                        "id_ed25519*")
+
+# --- Numbers the owner has not been asked about ------------------------------------------
+
+#: How often, in seconds, a running session looks for a stop request. Not one of the
+#: approved limits: it only sets how soon `--stop` reaches a session that is running.
+POLL_SECONDS = 2.0
+
+#: What each exit code of a run means, for the report and the help text.
+EXIT_MEANINGS = {
+    EXIT_DONE: "the goal is complete",
+    EXIT_NEEDS_YOU: "the goal needs you",
+    EXIT_CAP: "a limit was reached",
+    EXIT_STUCK: "the run is stuck",
+    EXIT_AGENT_ERROR: "an agent or tool error",
+    EXIT_STOPPED: "stopped by you",
+}
+#: The exit code of a run refused before any session started, or of a `--stop` or
+#: `--status` that failed. Not 2, which means the goal needs you.
+EXIT_REFUSED = 1
+
+#: Which option sets which cap, and what to call it in a message.
+_CAP_OPTIONS = {
+    "max_usd": ("money_usd", "--max-usd"),
+    "max_tokens": ("tokens", "--max-tokens"),
+    "max_hours": ("active_hours", "--max-hours"),
+    "step_minutes": ("step_minutes", "--step-minutes"),
+    "max_steps": ("max_steps", "--max-steps"),
+    "max_failed_reviews": ("max_failed_reviews", "--max-failed-reviews"),
+    "max_stalled_steps": ("max_stalled_steps", "--max-stalled-steps"),
+}
+_WHOLE = {"max_tokens", "max_steps", "max_failed_reviews", "max_stalled_steps"}
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+#: The failures a check before the run can meet: the engine's, a bad value, the file
+#: system, a git command.
+_EXPECTED = (GoalsError, ValueError, OSError, subprocess.SubprocessError)
+#: Characters a path may not hold to be named safely in an `Edit(...)` deny rule, whose
+#: path is a gitignore pattern inside parentheses.
+_PATTERN_CHARS = set("*?[]\\()!#")
+
+
+@dataclass(frozen=True)
+class Limits:
+    """The limits the person typed; None for one not typed."""
+
+    max_usd: float | None = None
+    max_tokens: int | None = None
+    max_hours: float | None = None
+    step_minutes: float | None = None
+    max_steps: int | None = None
+    max_failed_reviews: int | None = None
+    max_stalled_steps: int | None = None
+    step_share: float | None = None
+
+    def typed(self) -> dict[str, float]:
+        return {f.name: getattr(self, f.name) for f in fields(self)
+                if getattr(self, f.name) is not None}
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    """What `goals run --unattended` was asked to do."""
+
+    objective: str | None = None
+    goal_id: str | None = None
+    run_id: str | None = None
+    resume: bool = False
+    limits: Limits = field(default_factory=Limits)
+    model: str | None = None
+    allow: tuple[str, ...] = ()
+    pass_env: tuple[str, ...] = ()
+    claude_bin: str = "claude"
+
+
+Writer = Callable[[str], object]
+
+
+# --- Limits ------------------------------------------------------------------------------
+
+
+def check_limits(limits: Limits) -> None:
+    """GoalsError for a typed limit that is not a usable number."""
+    for name, value in limits.typed().items():
+        option = "--step-share" if name == "step_share" else _CAP_OPTIONS[name][1]
+        if name in _WHOLE:
+            ok = isinstance(value, int) and not isinstance(value, bool) and value > 0
+            kind = "a whole number above zero"
+        else:
+            ok = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                  and math.isfinite(value) and value > 0)
+            kind = "a number above zero"
+        if ok and name == "step_share" and value > 1:
+            ok, kind = False, "a fraction above zero and at most 1"
+        if not ok:
+            raise GoalsError(f"{option} must be {kind}; got {value!r}")
+
+
+def new_caps(limits: Limits) -> Caps:
+    """The caps of a new run: what was typed, and the approved default for the rest.
+
+    GoalsError when `--max-usd` is missing: a Claude Code session needs a money budget,
+    so a token cap alone cannot bound a run.
+    """
+    check_limits(limits)
+    if limits.max_usd is None:
+        if limits.max_tokens is not None:
+            raise GoalsError(
+                "--max-tokens alone is not enough: every Claude Code session needs a money "
+                "budget, so give a money cap too with --max-usd (for example --max-usd 5). "
+                "--max-tokens then works as an extra cap.")
+        raise GoalsError(
+            "say how much the run may spend with --max-usd (for example --max-usd 5). There "
+            "is no default money cap: the run starts sessions that you pay for.")
+    pick = {name: getattr(limits, name) for name in _CAP_OPTIONS}
+    for name, default in DEFAULT_LIMITS.items():
+        if name in pick and pick[name] is None:
+            pick[name] = default
+    caps = Caps(**{_CAP_OPTIONS[name][0]: value for name, value in pick.items()})
+    caps.validate()
+    return caps
+
+
+def step_shares(caps: Caps, share: float | None) -> tuple[float, int | None]:
+    """What one session may spend at most: a share of the money cap and of a token cap.
+
+    GoalsError when the money share is under one cent (the least a session's budget
+    takes) or the token share under one token.
+    """
+    fraction = DEFAULT_LIMITS["step_share"] if share is None else share
+    usd = caps.money_usd * fraction
+    if usd < 0.01:
+        raise GoalsError(
+            f"one session may spend {fraction:g} of the ${caps.money_usd:g} cap, which is under "
+            "one cent, the least a session's budget can be. Raise --max-usd or --step-share.")
+    tokens = None
+    if caps.tokens is not None:
+        tokens = math.floor(caps.tokens * fraction)
+        if tokens < 1:
+            raise GoalsError(f"one session's share of the {caps.tokens}-token cap is under one "
+                             "token. Raise --max-tokens or --step-share.")
+    return usd, tokens
+
+
+def check_resume_limits(limits: Limits, saved: Caps) -> None:
+    """GoalsError when a typed limit differs from the one the run was started with."""
+    check_limits(limits)
+    differ = []
+    for name, value in limits.typed().items():
+        if name == "step_share":
+            continue  # not saved with the run: a resumed run takes the one given
+        cap, option = _CAP_OPTIONS[name]
+        if getattr(saved, cap) != value:
+            differ.append(f"{option} {value:g} (the run has {_shown(getattr(saved, cap))})")
+    if differ:
+        raise GoalsError(
+            "a resumed run keeps the limits it started with, and these differ: "
+            f"{'; '.join(differ)}. Leave them out to resume, or start a new run with a new "
+            "--run-id and new limits.")
+
+
+def _shown(value: object) -> str:
+    return "none" if value is None else f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+
+# --- Tools, environment, plugin folder ---------------------------------------------------
+
+
+def tool_rules(goal_folder: Path, runs_folder: Path,
+               extra: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+    """The allowed and denied tool rules for every session of a run.
+
+    Allowed: `ALLOWED_TOOLS`, the approved git commands in the `git -C <goal folder>` form
+    the goal's handoff tells sessions to use (a rule for `git add` does not match
+    `git -C <folder> add`), and `extra` (`--allow`). Denied: `DENIED_TOOLS`, `git push` in
+    that same form, and any write under the goal's `runs/` folder, which holds what the
+    run charges, stops and trusts: its ledgers, the lock, the stop file, the pid files.
+    An `Edit` rule covers every tool that edits files; the `Write` rule is there too.
+    GoalsError when a folder's path holds a character a rule cannot name plainly.
+    """
+    allowed, denied = list(ALLOWED_TOOLS), list(DENIED_TOOLS)
+    for folder in _spellings(goal_folder):
+        prefix = git_in(folder)
+        allowed += [f"Bash({prefix} {command}:*)" for command in GIT_ALLOWED]
+        denied.append(f"Bash({prefix} push:*)")
+    for folder in _spellings(runs_folder):
+        if _PATTERN_CHARS & set(str(folder)) or any(not ch.isprintable() for ch in str(folder)):
+            raise GoalsError(
+                f"the goal's runs folder {folder} has a character (one of "
+                f"{''.join(sorted(_PATTERN_CHARS))} or a control character) that a deny rule "
+                "cannot name plainly, so sessions could not be kept from writing there. Move "
+                "the repository to a plainer path.")
+        denied += [f"Edit(/{folder}/**)", f"Write(/{folder}/**)"]
+    allowed += list(extra)
+    return allowed, denied
+
+
+def _spellings(folder: Path) -> list[Path]:
+    """A folder as given (made absolute) and its resolved path, when they differ."""
+    given = Path(os.path.abspath(folder))
+    real = Path(os.path.realpath(folder))
+    return [given] if given == real else [given, real]
+
+
+def session_env(environ: Mapping[str, str], pass_env: Sequence[str] = ()) -> dict[str, str]:
+    """The environment every session starts from: `BASE_ENV`, `CLAUDE_LOGIN_ENV` and the
+    names given with `--pass-env`, each only when set here. Nothing else.
+
+    GoalsError for a `--pass-env` name that is not a variable name or is not set here.
+    """
+    for name in pass_env:
+        if not _ENV_NAME.fullmatch(name):
+            raise GoalsError(f"--pass-env {name!r} is not an environment variable name")
+        if name not in environ:
+            raise GoalsError(f"--pass-env {name}: {name} is not set here, so it cannot be passed "
+                             "on. Set it, or leave the option out.")
+    names = (*BASE_ENV, *CLAUDE_LOGIN_ENV, *pass_env)
+    return {name: environ[name] for name in names if name in environ}
+
+
+def find_plugin_dir(candidates: Sequence[Path] | None = None) -> Path:
+    """The goals plugin folder: the one sessions load with `--plugin-dir`.
+
+    Looked for, in order: the checkout this `goals` package runs from (a source checkout
+    or an editable install), then the folder the installed package was built from, as
+    its `direct_url.json` names it (the plugin's own installer builds it from the plugin
+    folder). A folder counts only when `.claude-plugin/plugin.json` names the plugin
+    `goals` and `hooks/hooks.json` is there. GoalsError when none does.
+    """
+    if candidates is None:
+        candidates = [Path(goals.__file__).resolve().parents[2], *_installed_from()]
+    for folder in candidates:
+        if _is_goals_plugin(folder):
+            return Path(folder).resolve()
+    tried = ", ".join(str(folder) for folder in candidates) or "nothing"
+    raise GoalsError(
+        "cannot find the goals plugin folder (the one holding .claude-plugin/plugin.json and "
+        f"hooks/hooks.json); looked in {tried}. Run goals from a checkout of its repository, "
+        "or install it from one.")
+
+
+def _installed_from() -> list[Path]:
+    try:
+        text = metadata.distribution("goals").read_text("direct_url.json")
+        url = json.loads(text or "{}").get("url", "")
+    except (metadata.PackageNotFoundError, ValueError, OSError, AttributeError):
+        return []
+    parsed = urlparse(url) if isinstance(url, str) else None
+    if parsed is None or parsed.scheme != "file":
+        return []
+    return [Path(unquote(parsed.path))]
+
+
+def _is_goals_plugin(folder: Path) -> bool:
+    try:
+        manifest = json.loads((Path(folder) / ".claude-plugin" / "plugin.json")
+                              .read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(manifest, dict) and manifest.get("name") == "goals"
+            and (Path(folder) / "hooks" / "hooks.json").is_file())
+
+
+def find_claude(claude_bin: str, env: Mapping[str, str]) -> str:
+    """The `claude` program as sessions will start it, or GoalsError when it is not there."""
+    if os.sep in claude_bin or (os.altsep and os.altsep in claude_bin):
+        if os.path.isfile(claude_bin) and os.access(claude_bin, os.X_OK):
+            return claude_bin
+        raise GoalsError(f"the claude program {claude_bin} is not there or cannot be run")
+    if shutil.which(claude_bin, path=env.get("PATH", "")) is None:
+        raise GoalsError(f"cannot find {claude_bin!r} on the PATH sessions get. Install Claude "
+                         "Code, or put it on your PATH.")
+    return claude_bin
+
+
+# --- The secrets pre-flight --------------------------------------------------------------
+
+
+def require_git(folder: Path) -> Path:
+    """The root of the git repository `folder` is in, or GoalsError: a run needs one."""
+    root = find_git_root(Path(folder))
+    if root is None:
+        raise GoalsError(
+            f"{folder} is not in a git repository. An unattended run checks the goal's folder "
+            "for secret files with git, and keeps its work on the goal's branch; run it in a "
+            "git repository.")
+    return root
+
+
+def untracked_secrets(folder: Path) -> list[str]:
+    """Files in `folder`'s git repository that git neither tracks nor ignores and whose name
+    matches `SECRET_FILE_PATTERNS`, as paths from the repository's root.
+
+    Reads `git status` and nothing else (with optional locks off, so it does not even
+    refresh git's index). GoalsError when the folder is not in a git repository, or git
+    fails: then nothing can be told about its files.
+    """
+    require_git(folder)
+    done = subprocess.run(
+        ["git", "-C", str(folder), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        capture_output=True, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}, check=False)
+    if done.returncode != 0:
+        said = done.stderr.decode("utf-8", "replace").strip()
+        raise GoalsError(f"git status failed in {folder} (exit code {done.returncode})"
+                         + (f": {said}" if said else ""))
+    found, entries = [], iter(done.stdout.split(b"\0"))
+    for entry in entries:
+        code, path = entry[:2], entry[3:].decode("utf-8", "surrogateescape")
+        if code[:1] in (b"R", b"C"):
+            next(entries, None)  # a rename or copy names the old path next
+        if code == b"??" and _secret_name(path):
+            found.append(path)
+    return sorted(found)
+
+
+def _secret_name(path: str) -> bool:
+    name = path.rstrip("/").rsplit("/", 1)[-1].lower()
+    return any(fnmatchcase(name, pattern) for pattern in SECRET_FILE_PATTERNS)
+
+
+def check_secrets(folder: Path) -> None:
+    """GoalsError naming each untracked secret file and how to deal with it."""
+    found = untracked_secrets(folder)
+    if not found:
+        return
+    root = require_git(folder)
+    shown = ", ".join(str(root / path) for path in found[:5])
+    more = f" (and {len(found) - 5} more)" if len(found) > 5 else ""
+    raise GoalsError(
+        f"{shown}{more} looks like a secret (a .env or private key file), and git neither tracks "
+        "nor ignores it, so an agent session could read it. Add it to .gitignore (or "
+        ".git/info/exclude), or move it out of the repository, then start again.")
+
+
+# --- Signals -----------------------------------------------------------------------------
+
+
+def _interrupt(signum, frame) -> None:  # noqa: ARG001 - the signal handler's signature
+    raise KeyboardInterrupt
+
+
+@contextmanager
+def signals_as_ctrl_c(names: Sequence[str] = ("SIGINT", "SIGTERM", "SIGHUP")) -> Iterator[None]:
+    """While it is open, SIGINT, SIGTERM and SIGHUP all raise KeyboardInterrupt, the path
+    Ctrl-C takes: the loop stops the running session, saves the step as left open and
+    ends with exit 130. The handlers there before are put back afterwards. A signal this
+    system lacks (SIGHUP on Windows) is skipped."""
+    before = {}
+    for name in names:
+        number = getattr(signal, name, None)
+        if number is not None:
+            before[number] = signal.signal(number, _interrupt)
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+# --- Run ids, the clock, session ids -----------------------------------------------------
+
+
+def new_run_id(now: datetime, token: str) -> str:
+    """A run id from the time (UTC) and a short random token: `20261207-101500-3f2a9c`."""
+    return f"{now.astimezone(timezone.utc):%Y%m%d-%H%M%S}-{token}"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _token() -> str:
+    return secrets.token_hex(3)
+
+
+def _clock() -> str:
+    return _now().isoformat(timespec="seconds")
+
+
+def _session_id() -> str:
+    return str(uuid.uuid4())
+
+
+def recover_session(step: StepRecord, folder: Path) -> str | None:
+    """`run_loop`'s recover hook: stop the session a step a crash left open may still run."""
+    return stop_leftover_session(folder, step.session_id)
+
+
+# --- Runs of a goal: stop and status -----------------------------------------------------
+
+
+def runs_folder(goal_dir: Path) -> Path:
+    return Path(goal_dir) / RUNS_FOLDER
+
+
+def list_runs(goal_dir: Path) -> list[str]:
+    """The run ids of a goal that have a ledger (no symlinks), in name order."""
+    runs = runs_folder(goal_dir)
+    if not runs.is_dir() or runs.is_symlink():
+        return []
+    return sorted(entry.name for entry in runs.iterdir()
+                  if entry.is_dir() and not entry.is_symlink()
+                  and (entry / LEDGER_NAME).is_file() and not (entry / LEDGER_NAME).is_symlink())
+
+
+def pick_run(goal_dir: Path, run_id: str | None, *, doing: str) -> str:
+    """The run named, or the goal's only run. GoalsError when there is none, or several and
+    none was named: the run to act on is never guessed."""
+    runs = list_runs(goal_dir)
+    if run_id is not None:
+        if run_id not in runs:
+            raise GoalsError(f"goal {goal_dir.name} has no run {run_id!r}"
+                             + (f"; its runs: {', '.join(runs)}" if runs else ""))
+        return run_id
+    if not runs:
+        raise GoalsError(f"goal {goal_dir.name} has no unattended run to {doing} yet")
+    if len(runs) > 1:
+        raise GoalsError(f"goal {goal_dir.name} has {len(runs)} runs: {', '.join(runs)}. Name "
+                         f"the one to {doing} with --run-id.")
+    return runs[0]
+
+
+def ask_to_stop(goal_dir: Path) -> str:
+    """Leave the stop file in the goal's runs folder and say plainly what that does."""
+    runs = runs_folder(goal_dir)
+    path = request_stop(runs, "asked with goals run --stop")
+    try:
+        owner = read_lock(runs)
+    except LockError as exc:
+        return (f"Left the stop file {path}. The goal's lock cannot be read ({exc}), so whether "
+                "a run is going is not known; a run going now stops before its next step.")
+    if owner is None:
+        return (f"Left the stop file {path}, but no run holds this goal's lock now. The next "
+                "unattended start on this goal will stop at once (exit 130) and remove the "
+                f"file. To take the request back, remove {path}.")
+    return (f"Asked the run to stop: left {path}. The run holding the lock (pid {owner.pid} on "
+            f"{owner.host}) stops its session within about {POLL_SECONDS:g} seconds and ends "
+            "with exit 130, then removes the file. The step it stops is charged its whole "
+            "allotment, since a stopped session's cost is never known.")
+
+
+def status_text(goal_dir: Path, run_id: str | None = None) -> str:
+    """What `--status` prints: each run (or the one named), the lock and the stop file.
+    Reads only; never takes the lock."""
+    runs = runs_folder(goal_dir)
+    ids = [pick_run(goal_dir, run_id, doing="show")] if run_id else list_runs(goal_dir)
+    lines = [f"Goal: {goal_dir.name}"]
+    if not ids:
+        lines.append(f"No unattended run of this goal yet (no ledger under {runs}).")
+    for name in ids:
+        lines += _run_lines(name, runs / name / LEDGER_NAME)
+    lines.append(f"Lock: {_lock_text(runs)}")
+    lines.append(f"Stop file: {_stop_text(runs)}")
+    return "\n".join(lines)
+
+
+def _run_lines(run_id: str, path: Path) -> list[str]:
+    try:
+        ledger = load_ledger(path)
+    except (ValueError, OSError, RecursionError) as exc:
+        return [f"Run {run_id}: its ledger {path} cannot be read ({type(exc).__name__})"]
+    lines = [f"Run {run_id}", *(f"  {line}" for line in ledger_lines(ledger))]
+    step = ledger.open_step()
+    if step is not None:
+        lines.append(f"  Step {step.number} is open: it is running now, or a run that ended "
+                     "early left it, and the next start charges it its whole allotment.")
+    ended = ledger.stop_reason or "not saved yet (running now, or it ended without saving why)"
+    lines += [f"  Why it last ended: {ended}", f"  Ledger: {path}"]
+    return lines
+
+
+def ledger_lines(ledger: Ledger) -> list[str]:
+    """Steps, spend, tokens and active time, each against its cap."""
+    caps = ledger.caps
+    lines = [f"Steps: {ledger.steps}" + (f" of {caps.max_steps}" if caps.max_steps else ""),
+             f"Spent: ${ledger.spent_usd:.2f}"
+             + (f" of ${caps.money_usd:.2f}" if caps.money_usd is not None else "")]
+    if caps.tokens is not None:
+        lines.append(f"Tokens: {ledger.tokens_used} of {caps.tokens}")
+    hours = ledger.active_seconds / 3600
+    lines.append(f"Active time: {hours:.2f} h"
+                 + (f" of {caps.active_hours:g} h" if caps.active_hours is not None else ""))
+    return lines
+
+
+def _lock_text(runs: Path) -> str:
+    try:
+        owner = read_lock(runs)
+    except LockError as exc:
+        return f"cannot be read: {exc}"
+    if owner is None:
+        return "not held: no run is going"
+    return f"held by pid {owner.pid} on {owner.host}, since {owner.started_at}"
+
+
+def _stop_text(runs: Path) -> str:
+    if stop_requested(runs):
+        return (f"yes, {runs / STOP_NAME}: the run stops before its next step, or the next "
+                "start stops at once")
+    return "none"
+
+
+# --- The run -----------------------------------------------------------------------------
+
+
+NOT_A_SANDBOX = """\
+Warning: an unattended run is not a sandbox.
+- Each session runs on this computer as you. Allowing python already allows any code: it
+  can read what you can read and reach the network. The denied commands are stopped
+  only when typed plainly.
+- For a repository you would not hand to a stranger, run this in a throwaway copy (a
+  fresh clone, or a machine you can wipe).
+- The work stays on the goal's branch. Nothing is pushed: you review it and merge it."""
+
+
+@dataclass
+class _Plan:
+    """Everything the run needs, settled before it starts."""
+
+    folder: Path
+    goal_dir: Path
+    run_id: str
+    caps: Caps | None  # None: a resumed run uses its saved caps
+    shares: tuple[float, int | None]
+
+
+def start_run(
+    options: RunOptions,
+    *,
+    cwd: Path,
+    environ: Mapping[str, str],
+    out: Writer,
+    err: Writer,
+    make_agent: Callable[..., Agent] | None = None,
+    loop: Callable[..., RunResult] = run_loop,
+    now: Callable[[], datetime] = _now,
+    token: Callable[[], str] = _token,
+    clock: Callable[[], str] = _clock,
+    new_session_id: Callable[[], str] = _session_id,
+    plugin_dir: Path | None = None,
+) -> int:
+    """`goals run --unattended` and `--resume`: check, prepare, run the loop, report.
+
+    Returns the loop's exit code, or `EXIT_REFUSED` (1) when the run was refused before
+    any session started, 130 when a signal arrived outside a step. Never raises for an
+    expected failure: every one is a plain message on `err`.
+    """
+    make_agent = make_agent or claude_agent
+    try:
+        session = _check_before_the_goal(options, environ)
+        err(NOT_A_SANDBOX)
+        plugin = plugin_dir or find_plugin_dir()
+        claude_bin = find_claude(options.claude_bin, session)
+        plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token)
+        snapshot = EventStore(plan.goal_dir).snapshot()
+        allowed, denied = tool_rules(Path(snapshot.topology.worktree_path),
+                                     runs_folder(plan.goal_dir), options.allow)
+        agent = make_agent(model=options.model, allowed_tools=allowed, denied_tools=denied,
+                           base_env=session, plugin_dir=plugin, add_dir=plan.folder,
+                           claude_bin=claude_bin, poll_seconds=POLL_SECONDS)
+    except _EXPECTED as exc:
+        err(f"Refused: {exc}")
+        return EXIT_REFUSED
+    except KeyboardInterrupt:
+        err("Stopped before the run started; no session was started.")
+        return EXIT_STOPPED
+    except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
+        err(f"Refused: an unexpected error before any session started ({type(exc).__name__}: "
+            f"{exc})")
+        return EXIT_REFUSED
+    out(_header(plan, options))
+    os.environ[UNATTENDED_ENV] = "1"  # the loop reads the goal as its sessions do
+    try:
+        with signals_as_ctrl_c():
+            result = loop(plan.folder, agent, run_id=plan.run_id, caps=plan.caps, clock=clock,
+                          new_session_id=new_session_id, goal_id=plan.goal_dir.name,
+                          allotment_usd=plan.shares[0], allotment_tokens=plan.shares[1],
+                          cleanup=stop_leftover_sessions, recover=recover_session)
+    except KeyboardInterrupt:
+        err("Stopped by a signal between steps. The lock was given back; "
+            f"`goals run --status` from {plan.folder} shows where the run stands.")
+        return EXIT_STOPPED
+    except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
+        err(f"The run failed: an unexpected error ({type(exc).__name__}: {exc}). The lock was "
+            f"given back; `goals run --status` from {plan.folder} shows where it stands.")
+        return EXIT_AGENT_ERROR
+    out(end_report(result, plan.goal_dir, plan.folder, plan.run_id))
+    return result.exit_code
+
+
+def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
+    """The checks that need no goal; the sessions' environment."""
+    if options.resume and options.objective:
+        raise GoalsError("--resume continues a run of an existing goal; it takes no objective")
+    if options.objective is not None and options.goal_id is not None:
+        raise GoalsError("give an objective (a new goal) or --goal (an existing one), not both")
+    if options.objective is not None and not options.objective.strip():
+        raise GoalsError("the objective is empty")
+    if options.resume:
+        check_limits(options.limits)
+    else:
+        step_shares(new_caps(options.limits), options.limits.step_share)
+    return session_env(environ, options.pass_env)
+
+
+def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], datetime],
+          token: Callable[[], str]) -> _Plan:
+    """Find or create the goal, check its folder, and settle the run id, caps and shares."""
+    if options.objective is not None:
+        folder, goal_dir = _create_goal(options.objective, cwd, out)
+        try:
+            check_secrets(folder)
+        except GoalsError as exc:
+            raise GoalsError(f"{exc} The goal {goal_dir.name} was created in {folder}; once this "
+                             "is fixed, start it from there with: goals run --unattended "
+                             f"--goal {goal_dir.name} and your limits") from exc
+    else:
+        folder, goal_dir = cwd, find_goal(cwd, options.goal_id)
+        check_secrets(folder)
+    if options.resume:
+        run_id = pick_run(goal_dir, options.run_id, doing="resume")
+        path = runs_folder(goal_dir) / run_id / LEDGER_NAME
+        try:
+            saved = load_ledger(path).caps
+        except (ValueError, OSError, RecursionError) as exc:
+            raise GoalsError(f"the run's ledger {path} cannot be read ({type(exc).__name__})") \
+                from exc
+        check_resume_limits(options.limits, saved)
+        return _Plan(folder, goal_dir, run_id, None, step_shares(saved, options.limits.step_share))
+    caps = new_caps(options.limits)
+    run_id = options.run_id or new_run_id(now(), token())
+    check_run_id(run_id)
+    if os.path.lexists(runs_folder(goal_dir) / run_id):
+        raise GoalsError(f"goal {goal_dir.name} already has a run {run_id}. Resume it with "
+                         f"--resume --run-id {run_id}, or pick another --run-id.")
+    return _Plan(folder, goal_dir, run_id, caps, step_shares(caps, options.limits.step_share))
+
+
+def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
+    """Create the goal as `goals start` does with no question asked; its folder and goal dir.
+
+    Refuses first, creating nothing, where the run could not go on: outside git, or (for a
+    goal worked in place) a folder holding a secret file.
+    """
+    require_git(cwd)
+    plan = resolve_workspace(cwd, requested="auto")
+    if plan.mode == "in_place":
+        check_secrets(cwd)
+    report = start_workflow(objective, cwd, workspace="auto")
+    topology = report.snapshot.topology
+    worktree = Path(topology.worktree_path)
+    folder = worktree if worktree != Path(topology.base_repo) else cwd
+    out(f"Created goal {report.snapshot.goal_id} in {folder}"
+        + (f" (branch {topology.branch})" if topology.branch else ""))
+    if report.left_behind:
+        out("Not copied into the new worktree (untracked here): "
+            + ", ".join(report.left_behind[:5]) + (" ..." if len(report.left_behind) > 5 else ""))
+    return folder, find_goal(folder, report.snapshot.goal_id)
+
+
+def _header(plan: _Plan, options: RunOptions) -> str:
+    caps = plan.caps
+    lines = [f"Run {plan.run_id} on goal {plan.goal_dir.name}, in {plan.folder}"
+             + (" (resumed, with the limits it started with)" if caps is None else "")]
+    if caps is not None:
+        lines.append(f"Limits: ${caps.money_usd:g}"
+                     + (f", {caps.tokens} tokens" if caps.tokens is not None else "")
+                     + f", {caps.active_hours:g} h of work, {caps.step_minutes:g} min per "
+                     f"session, {caps.max_steps} sessions, {caps.max_failed_reviews} failed "
+                     f"reviews on a phase, {caps.max_stalled_steps} stalled steps")
+    usd, tokens = plan.shares
+    lines.append(f"One session may spend at most ${usd:.2f}"
+                 + (f" and {tokens} tokens" if tokens is not None else "")
+                 + f"; model: {options.model or 'Claude Code picks'}")
+    where = shlex.quote(str(plan.folder))
+    lines.append(f"From another terminal: cd {where} && goals run --stop  (or --status)")
+    return "\n".join(lines)
+
+
+def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str) -> str:
+    """The short report a run ends with."""
+    code = result.exit_code
+    lines = [f"Run {run_id} ended: {result.decision.reason}",
+             f"Exit {code}: {EXIT_MEANINGS.get(code, 'unknown')}"]
+    if result.ledger is not None:
+        lines += ledger_lines(result.ledger)
+    if result.ledger_path is not None:
+        lines.append(f"Ledger: {result.ledger_path}")
+    if code == EXIT_DONE:
+        lines += check_lines(goal_dir)
+    where = shlex.quote(str(folder))
+    if code == EXIT_NEEDS_YOU:
+        lines.append("The goal waits on you. Answer it in an attended session in that folder "
+                     "(`goals check` shows the question), then go on with: "
+                     f"cd {where} && goals run --unattended --resume --run-id {run_id}")
+    elif code in (EXIT_AGENT_ERROR, EXIT_STOPPED) and result.ledger is not None:
+        lines.append(f"To go on: cd {where} && goals run --unattended --resume --run-id {run_id}")
+    elif code in (EXIT_CAP, EXIT_STUCK):
+        lines.append("A run's limits are fixed when it starts: to go on, start a new run with "
+                     "new limits.")
+    return "\n".join(lines)
+
+
+def check_lines(goal_dir: Path) -> list[str]:
+    """The checks the engine ran on each phase, so a person can spot one that proves nothing."""
+    try:
+        snapshot = EventStore(goal_dir).snapshot()
+    except Exception as exc:  # noqa: BLE001 - the report must not fail on a read
+        return [f"The goal's checks could not be read ({type(exc).__name__})."]
+    lines = []
+    for phase in snapshot.phases:
+        for check in phase.evidence.verifications if phase.evidence else []:
+            if check.kind != "auto" or not check.ran:
+                continue
+            note = "passed" if check.passed else "failed"
+            if is_empty_check(check.command):
+                note += ", but it always succeeds, so it proves nothing"
+            lines.append(f"  {phase.phase_id} {check.covers}: `{shown_command(check.command)}` "
+                         f"({note})")
+    if not lines:
+        return ["The engine ran no checks on this goal: look at what proves it is done."]
+    return ["Checks the engine ran (look for any that prove nothing):", *lines]
+
+
+def stop_or_status(*, stop: bool, cwd: Path, goal_id: str | None, run_id: str | None,
+                   out: Writer, err: Writer) -> int:
+    """`--stop` or `--status` on the goal in `cwd` (or `--goal`). Exit 0, or 1 with a reason."""
+    try:
+        goal_dir = find_goal(Path(cwd), goal_id)
+        if stop:
+            if run_id is not None:
+                raise GoalsError("--stop asks whatever run holds the goal's lock to stop; it "
+                                 "takes no --run-id")
+            out(ask_to_stop(goal_dir))
+        else:
+            out(status_text(goal_dir, run_id))
+    except _EXPECTED as exc:
+        err(f"Refused: {exc}")
+        return EXIT_REFUSED
+    return 0

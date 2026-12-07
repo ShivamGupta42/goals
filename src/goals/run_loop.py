@@ -271,7 +271,7 @@ def run_loop(
                 f"set {UNATTENDED_ENV}=1 in this process's environment first. Its agents run "
                 "unattended, and the loop must read the goal between steps the same way they "
                 "do; the loop does not set it itself")
-        _check_run_id(run_id)
+        check_run_id(run_id)
         _check_allotment("money", allotment_usd, whole=False)
         _check_allotment("token", allotment_tokens, whole=True)
         if caps is not None:
@@ -646,7 +646,9 @@ def _step_clock(caps: Caps, active_seconds: float) -> float | None:
     return seconds
 
 
-def _check_run_id(run_id: object) -> None:
+def check_run_id(run_id: object) -> None:
+    """ValueError unless `run_id` can name a run's folder. The command checks it too, before
+    it creates a goal."""
     if (not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
             or run_id.lower() in _TAKEN):
         raise ValueError(f"a run id is 1 to 64 letters, digits, dots, dashes or underscores, "
