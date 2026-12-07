@@ -12,13 +12,14 @@ what is only planned.
 
 | Piece | Status | What it is today |
 |---|---|---|
-| `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
+| `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. The bench uses it, and so does the Claude Code agent below. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
 | `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, only the loop calls them** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
 | `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
-| `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in; only the tests' scripted fake exists. See [The loop](#the-loop). |
+| `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
+| `src/goals/run_claude.py` | **BUILT, nothing calls it yet** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
-| Unattended autopilot under the `goals run` name | **PLANNED, not built** | The command line and the real agent adapters that would drive sessions through a goal with the loop. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
+| Unattended autopilot under the `goals run` name | **PLANNED, not built** | The command line that would pick the agent's policy and drive sessions through a goal with the loop, and a Codex agent. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
 | Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |
 
 ## How to read this
@@ -97,12 +98,13 @@ own checkout even when another `goals` is installed.
 
 | Part | Function | Does |
 |---|---|---|
-| Request | `SessionRequest` | prompt, folder, model, plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note |
-| Command | `build_command` | `claude -p` with stream-json output and hook events included |
-| Run | `run_session` | starts it in a new process group, waits for the clock, writes stdout to the log |
-| Stop | `stop_group` | sends SIGTERM, then SIGKILL, to the whole group |
-| Read the end | `session_ending` | session id, cost, models used, budget hit, error |
-| Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `error`, `didnt_start` |
+| Request | `SessionRequest` | prompt, folder, model (None: no `--model`), plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note; for an unattended run also a session id, denied tools, a stop check with its poll interval, and a pid file |
+| Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
+| Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
+| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two |
+| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`), removed once it ended; `stop_leftover` stops the session a dead runner left running, only if that pid still leads that group and started at that time |
+| Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
+| Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
 ## Decision core
 
@@ -173,9 +175,9 @@ The loop keeps the lock and the stop file in the goal's own folder, under
 The third piece, `src/goals/run_loop.py`, runs the steps. `run_loop` takes the
 folder, an agent, a run id, the caps, a clock and a source of session ids, and
 returns a `RunResult`: the final decision, the final ledger and the exit code. The
-agent is any function that takes a `StepRequest` and returns a `StepOutcome`. The
-real Claude Code and Codex adapters are not built, so today only the tests' scripted
-fake drives it. Nothing in `src/goals/` calls the loop, and no command-line option
+agent is any function that takes a `StepRequest` and returns a `StepOutcome`: the
+tests' scripted fake, or the Claude Code agent (`run_claude.py`, below). No Codex
+agent is built. Nothing in `src/goals/` calls the loop, and no command-line option
 starts it. Every time and session id comes from what is passed in, so the same
 script, caps, clock and ids give the same ledger file, byte for byte.
 
@@ -200,7 +202,10 @@ The order of work:
    with none uses the saved ones. A `log_start` past the end of the log is refused.
    A start refused here writes no file, but it may leave an empty `runs/` folder:
    taking the lock makes that folder.
-3. Charge a step that a crash left open its whole allotment, and save.
+3. When a crash left a step open, hand it to `recover` first, when the caller gives
+   one (for Claude Code, `stop_leftover_session`, which stops a session the dead run
+   left running); then charge the step its whole allotment, and save. A `recover`
+   that raises keeps the run from starting, and nothing is charged.
 4. Before each step: check the lock is still this run's; the stop file; find the
    goal again and check its workspace; read the goal; decide. Then record the step
    as started and save, before the agent runs; run the agent; close the step with
@@ -250,10 +255,14 @@ charged its whole allotment, a crash charges everything the run had left, and th
 run ends at its cap the next time it starts. A per-step share would avoid that,
 but it is a number the owner must choose; a later slice may add one.
 
-**The stop file** is checked before each step and right after one. The run that
-honours it ends with exit 130. It removes the file only after its final ledger is
-saved, so the next start is not stopped at once; if that save fails, the file stays
-and the reason says so. A run that ends for any other reason, Ctrl-C included,
+**The stop file** is checked before each step and right after one. Each step's
+request also carries `should_stop`, which looks for it, so an agent can stop its
+session while it runs and report the step as `stopped`. The step is closed with the
+cost it reported, or charged its allotment when that is unknown, and the run ends as
+stopped even if the file was removed in between. The run that honours a stop ends
+with exit 130. It removes the file only after its final ledger is saved, so the next
+start is not stopped at once; if that save fails, the file stays and the reason says
+so. A run that ends for any other reason, Ctrl-C included,
 leaves the file in place, and the next start honours it. A stop file left from
 before is honoured the same way when a run starts.
 
@@ -286,34 +295,38 @@ the run's own reason.
 | 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
 | 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first, which with the default allotment reaches the cap. |
 | 130, stopped by the stop file | Goes on: the run that stopped saved its ledger with nothing left open and removed the stop file. |
+| 130, a step stopped at your request | Goes on when the stopped step's cost was known. When it was not, the step was charged its whole allotment, which with no per-step share is everything that was left, so the next start ends at the cap (exit 3), as after Ctrl-C. |
 | 130, stopped by Ctrl-C | Ends at the cap (exit 3). Ctrl-C left a step open, and the next start charges it its whole allotment, which with no per-step share is everything that was left. |
 | 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
-**Not tested, because this slice cannot do it:** stopping a step while it runs; the
-live reply flow, where your answer reaches the session that asked; and the check
-that the plugin and its hooks are installed, since the session starter has no state
-for a missing plugin yet. They belong to the slice that adds the command line and
-the real adapter.
+**Not tested, because nothing can do it yet:** the live reply flow, where your
+answer reaches the session that asked. Stopping a step while it runs, a session left
+running by a loop killed hard, and the plugin and hook checks are tested with the
+Claude Code agent and stand-in `claude` scripts (`tests/test_run_claude.py`).
 
-Not built yet: the command line, the real Claude Code and Codex adapters,
-`waiting.md`, telling you when a run needs you, delivering your reply to the
-session that asked, the default limit numbers, and stopping a step while it runs.
+Not built yet: the command line, a Codex agent, `waiting.md`, telling you when a run
+needs you, delivering your reply to the session that asked, and the default limit
+numbers.
 When the command line is built, it must never fork or turn itself into a background
 process after the loop takes the lock: the lock holds the pid of the process that
 took it, and a child with another pid would make it look dead and open to takeover.
 
-**The real adapter must** (for the slice that adds it):
+**What an agent must do**, and where the Claude Code agent stands:
 
 - Report cost 0.0 for a session that never started (no init record) when it knows
   that. A missing cost is charged the step's whole allotment, so otherwise a start
-  failure burns the cap: exit 5, then exit 3 at the next start.
-- Supply token figures before a token-only cap is useful. The session starter
-  reports none, and a missing figure is charged the whole allotment, so a token-only
-  cap ends a run after one step.
+  failure burns the cap: exit 5, then exit 3 at the next start. *Done.*
+- Supply token figures before a token-only cap is useful. A missing figure is
+  charged the whole allotment, so a token-only cap would end a run after one step.
+  *Done: the larger of the two sums a result record gives.*
 - Derive or require a money allotment under a token-only cap, and a clock when the
   caps set no `step_minutes`. The loop gives no money allotment without a money cap,
-  and a clock only when `step_minutes` is set; the session starter needs both.
-- Merge `StepRequest.env` over the process environment, never pass it alone.
+  and a clock only when `step_minutes` is set. *The Claude Code agent requires both:
+  without them every step is refused, so a run under a token-only cap or with no
+  `step_minutes` ends with exit 5 at its first step. The command must set them.*
+- Merge `StepRequest.env` over the session's base environment, never pass it alone.
+  *Done: over `base_env`, which the caller passes; the agent never reads its own
+  process environment.*
 - Not count on `GOALS_ENFORCE`, `GOALS_MAX_TOKENS` or `GOALS_MAX_PHASE_ATTEMPTS`
   being set on a step: the loop sets none of them. Whether steps get them is decided
   later, with the limit numbers.
@@ -325,9 +338,118 @@ took it, and a child with another pid would make it look dead and open to takeov
   to step until its money cap, unless a stall limit is set. The stall limit is a
   number for the owner to choose.
 - Expect the tool to overshoot the budget it is given by up to one turn. A crash
-  then loses that excess, since an interrupted step is charged its allotment.
+  then loses that excess, since an interrupted step is charged its allotment. *Not
+  measured: no saved session reached its budget; it needs a paid probe.*
 - Expect a session to outlive a loop that is killed hard: it runs in its own process
-  group. The next start takes the dead lock over but does not stop that session.
+  group. *Handled when the caller passes `recover`: the next start stops that session
+  (from its pid file) before it charges the step.*
+
+## The Claude Code agent
+
+`src/goals/run_claude.py` is the loop's agent for Claude Code: each step is one
+headless session through the session starter. Nothing calls it yet, and no
+command-line option builds it.
+
+**Inputs, none with a default.** `claude_agent` takes the model (None: no `--model`,
+the tool picks), the allowed tools (at least one), the denied tools (may be empty),
+the environment a session starts from (`base_env`), the plugin folder, the extra
+folder (`--add-dir`), the `claude` program and how often a stop is looked for. The
+module makes none of these choices and never reads its own process environment; the
+command will. Fixed in the session starter, as for the bench: settings from the
+project only (`--setting-sources project,local`), edits accepted, no permission
+prompts.
+
+**A step.**
+
+1. Refused, as `did_not_start` with cost 0.0 and tokens 0, when the session would
+   have no budget, no clock or an id the tool does not take: no money allotment;
+   less than one cent once rounded down to whole cents (`--max-budget-usd` takes two
+   decimals, so the allotment is rounded down, never up past it); no step clock;
+   a session id that is not a UUID (`claude --help` says `--session-id` takes only
+   one).
+2. The session: the step's prompt, its folder as the working folder, the loop's
+   session id (`--session-id`), the budget, the step's clock, `StepRequest.env` laid
+   over `base_env`, and in the step's log folder the record `session.jsonl` and the
+   pid file `session.pid`. The stop check is asked every poll; a yes sends SIGINT to
+   the session's group, then SIGTERM, then SIGKILL.
+3. The outcome (`step_outcome`), first rule that matches:
+
+| The session | The step | Cost and tokens |
+|---|---|---|
+| was stopped at your request | `stopped` | as below; 0 if it never started |
+| has no start record (`system/init`), its clock ran out first included | `did_not_start` | 0.0 and 0, unless a result record gives them |
+| has a start record that does not list the goals plugin from the plugin folder | `plugin_missing` | as below |
+| has no `SessionStart` hook response, or one that did not succeed | `hooks_missing` | as below |
+| otherwise | its state by `step_state` | as below |
+
+For a session that started, cost and tokens come from the last result record only
+when that record is the stream's last line; otherwise they are unknown (None), and
+the loop charges the step's whole allotment. A clock or a stop that cut it off before
+its result, an end with no result, and a later turn cut off after an earlier result
+all end that way. Tokens are the larger of two sums in that record: the four counters
+of `usage`, and the same four of every model in `modelUsage` (input, output, cache
+writes, cache reads; not the cache splits, thinking tokens, limits or request
+counts).
+
+**A session left running.** A loop that is killed hard leaves its session running in
+its own process group, and its pid file in place. Pass
+`recover=lambda step, folder: stop_leftover_session(folder)` to `run_loop`: the next
+start then stops that session before it charges the step. Only a process whose pid
+is alive, still leads the session's group and started at the time the file recorded
+is stopped. A pid now used by another process is left alone; a pid file that is
+damaged, or a process whose start time cannot be read again, keeps the run from
+starting (exit 5) with the file left for you to check.
+
+**What saved session records show** (from earlier bench runs; field names and shapes
+only):
+
+- The start record (`system/init`) lists `plugins`, each with `name`, `path`,
+  `source` and `version`. A plugin loaded with `--plugin-dir` has the source
+  `<name>@inline` and the folder given as its path. No start record had a field for
+  plugins that failed to load.
+- One session can hold several start and result records: a background task reporting
+  back starts another turn. Each result's `total_cost_usd` covers the session so far
+  and equals the sum of `costUSD` over `modelUsage`. Across resumes of one session
+  id it never went down: a resumed session's figures include its earlier runs.
+- With `--include-hook-events`, each hook run gives a `system/hook_started` and a
+  `system/hook_response` record, with `hook_event` (such as `SessionStart`),
+  `hook_name` (`SessionStart:startup` for a new session, `SessionStart:resume` for a
+  resumed one) and `hook_id`; the response adds `outcome`, `exit_code`, `output`,
+  `stdout` and `stderr`. `success` was the only outcome seen. Order: the
+  SessionStart hook, then the UserPromptSubmit hook, then the start record; at the
+  end the Stop hook, then the result record, the last line. No hook record names the
+  plugin it came from.
+- The reply hook's records hold no prompt text (its `output` and `stdout` were empty
+  every time). What it received shows in the goal's log instead: a
+  `user_message_recorded` event from `user-prompt-hook`, whose `text` was the reply
+  as sent.
+- The result record's `usage` has `input_tokens`, `output_tokens`,
+  `cache_creation_input_tokens` and `cache_read_input_tokens`, with nested parts that
+  repeat them. `modelUsage` gives, per model, `inputTokens`, `outputTokens`,
+  `cacheCreationInputTokens`, `cacheReadInputTokens`, the 5-minute and 1-hour cache
+  splits, `thinkingTokens`, `webSearchRequests`, `costUSD`, `contextWindow` and
+  `maxOutputTokens`. The `usage` sum matched the `modelUsage` sum in about half the
+  results and was lower in the rest, never higher, hence the larger of the two.
+
+**Needs a paid probe** (no saved record shows it, so the agent does not rely on it):
+
+- Whether `--session-id` makes the session take that id, and how it combines with
+  `--resume` (and `--fork-session`). The ledger keeps the id the start record
+  reports.
+- What `--max-budget-usd 0.00` does (the agent never sends it), and how far past its
+  budget a session goes: no saved session reached its budget.
+- Whether a session sent SIGINT writes a result record, so that a stopped step's
+  cost is known; until then it is charged its allotment.
+- What a start record shows for a plugin that fails to load, what a hook response
+  shows for a hook that fails, and how to tell the goals plugin's SessionStart hook
+  from another plugin's or the project's.
+- That `--disallowedTools` after `--allowedTools` works as meant: no saved session
+  used it.
+
+**For the command that will build it.** The loop's session id source must give UUIDs,
+or every step is refused. A step that resumes a session (to deliver your reply) must
+charge what the session's totals grew by, not the totals, which include the earlier
+runs.
 
 ## Today's `goals run` and the planned autopilot
 
@@ -336,29 +458,38 @@ flowchart LR
     today["goals run<br/>cli.py run"]
     plan["mode_a.build_mode_a_plan"]
     text["Prints the next instruction<br/>for you or the agent to paste"]
-    auto["PLANNED: unattended autopilot<br/>command line and agent adapters"]
+    auto["PLANNED: unattended autopilot<br/>command line, Codex agent"]
     loop["run_loop.py<br/>BUILT, nothing calls it yet"]
-    starter["runner/claude.py<br/>BUILT, bench only"]
+    agent["run_claude.py<br/>BUILT, nothing calls it yet"]
+    starter["runner/claude.py<br/>BUILT, used by the bench and run_claude.py"]
     env["PLANNED: sets GOALS_RUNNER_STEP<br/>on the sessions it starts"]
     hook["Reply hook records nothing<br/>while it is set, BUILT"]
     gate["GOALS_UNATTENDED proof rules<br/>BUILT"]
     stop["GOALS_ENFORCE Stop gate and caps<br/>BUILT"]
     today --> plan --> text
     auto -.-> loop
-    auto -.-> starter
+    auto -.-> agent
+    agent --> starter
     auto -.-> env -.-> hook
     auto -.-> gate
     auto -.-> stop
 ```
 
 The dashed arrows are planned connections. The loop puts `GOALS_RUNNER_STEP=1` and
-`GOALS_UNATTENDED=1` in each step's request, but no adapter passes them to a session
-yet, and nothing in `src/goals/` imports `runner/claude.py`.
+`GOALS_UNATTENDED=1` in each step's request, and the Claude Code agent passes them to
+its session, but nothing starts the loop with that agent yet.
 
 ## Tests
 
 - `tests/test_runner_claude.py` tests the session starter with stand-in
-  programs.
+  programs: the bench's command byte for byte, the new flags, a stop request
+  (SIGINT first, SIGTERM for a session deaf to it), the pid file, and stopping a
+  session left running by a runner killed hard.
+- `tests/test_run_claude.py` tests the Claude Code agent: the session it starts,
+  the budget rounding, the steps it refuses, a table of how a session's end becomes
+  a step's outcome, and three runs of the real loop with stand-in `claude` scripts
+  (a stop asked for mid-step, a missing plugin, a loop killed hard and started
+  again).
 - `tests/test_run_decision_core.py` tests the ledger and the decision rules
   with no process and no model; its only files are ledgers in a temp folder.
 - `tests/test_run_goal_state.py` tests the goal reader on real goals in temp
@@ -387,7 +518,8 @@ yet, and nothing in `src/goals/` imports `runner/claude.py`.
 | Reply script | `bench/run.py` | `next_move`, `NUDGE`, `MAX_NUDGES` |
 | Judge | `bench/run.py` | `judge`, `recheck`, `CHECKS`, `verdict`, `runner_faults` |
 | Report | `bench/report.py` | `main`, `render` |
-| Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending` |
+| Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending`, `stop_leftover` |
+| Claude Code agent | `src/goals/run_claude.py` | `claude_agent`, `step_outcome`, `stop_leftover_session` |
 | Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
 | Decision core | `src/goals/runner/decide.py` | `decide`, `after_step` (`close_with_outcome`, `count_progress`), `Decision` |
 | Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |

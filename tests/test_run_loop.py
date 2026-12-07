@@ -1628,6 +1628,16 @@ def the_final_save_fails(patch: pytest.MonkeyPatch) -> None:
 
 ask_stop = step(lambda f: request_stop(runs(f)))
 
+
+def stopped_mid_step(cost: float | None) -> Action:
+    """An agent whose session was stopped because the stop file appeared while it ran."""
+
+    def act(request: StepRequest) -> StepOutcome:
+        request_stop(runs(request.folder))
+        return StepOutcome(state="stopped", cost_usd=cost, tokens=None, seconds=5.0)
+
+    return act
+
 RESUMES = [
     # name, first run's step, its caps, what goes wrong in it, what happens between, first
     # exit, then exit, then steps
@@ -1645,6 +1655,10 @@ RESUMES = [
      ERROR, NEEDS_YOU, 1),
     ("stopped by the stop file: goes on, the file was removed", ask_stop, MONEY, None, None,
      STOPPED, NEEDS_YOU, 1),
+    ("a step stopped at your request, its cost known: goes on", stopped_mid_step(0.25),
+     MONEY, None, None, STOPPED, NEEDS_YOU, 1),
+    ("a step stopped at your request, its cost unknown: the step used up the cap",
+     stopped_mid_step(None), MONEY, None, None, STOPPED, CAP_HIT, 0),
     ("stopped by Ctrl-C: the open step uses up the cap", ctrl_c, MONEY, None, None, STOPPED,
      CAP_HIT, 0),
     ("stopped, but its final save failed: the file is still there, stops again", ask_stop,
