@@ -1,5 +1,5 @@
 """`goals run --unattended`: drive a goal with Claude Code sessions, one after another, with
-nobody watching. Also `--resume`, `--stop` and `--status`.
+nobody watching. Also `--resume`, `--reply`, `--stop` and `--status`.
 
     code = start_run(RunOptions(objective="add tags", limits=Limits(max_usd=5.0)),
                      cwd=Path.cwd(), environ=os.environ, out=print, err=print)
@@ -21,8 +21,11 @@ before a session starts, with a plain message (exit 1, nothing spent). In order:
    that git does not ignore (`untracked_secrets`).
 5. The run: `GOALS_UNATTENDED=1` is set in this process (the loop refuses to start
    without it), SIGTERM and SIGHUP take the Ctrl-C path, and `run_loop.run_loop` runs with
-   the Claude Code agent, `cleanup=stop_leftover_sessions` and `recover`.
+   the Claude Code agent, `cleanup=stop_leftover_sessions`, `recover`, your `--reply` if
+   you gave one, and `waiting_text` for the `waiting.md` a run that waits on you leaves.
 6. A short report, and the loop's exit code.
+7. Whatever that code, the `--notify-cmd` command, if given (`run_notify`): never saved,
+   so `--resume` and `--reply` take it again, and never run inside a run's session.
 
 Every number the owner approved is in `DEFAULT_LIMITS`; the tools and environment a
 session gets are in `ALLOWED_TOOLS`, `DENIED_TOOLS`, `BASE_ENV`, `GOALS_ENV` and
@@ -51,6 +54,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import goals
+from goals.brief import build_goal_brief
 from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
@@ -62,15 +66,18 @@ from goals.run_loop import (
     RUNS_FOLDER,
     Agent,
     RunResult,
+    check_reply,
     check_run_id,
     run_loop,
 )
-from goals.run_state import find_goal
+from goals.run_state import find_goal, reply_route
+from goals.runner.claude import stop_group
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
     EXIT_CAP,
     EXIT_DONE,
     EXIT_NEEDS_YOU,
+    EXIT_REFUSED,
     EXIT_STOPPED,
     EXIT_STUCK,
 )
@@ -180,19 +187,28 @@ NOT_SECRET_PATTERNS = (".env.example", ".env.sample", ".env.template", "*.pub", 
 #: How often, in seconds, a running session looks for a stop request. Not one of the
 #: approved limits: it only sets how soon `--stop` reaches a session that is running.
 POLL_SECONDS = 2.0
+#: How long, in seconds, the `--notify-cmd` command may take before it and everything it
+#: started are stopped, so a hung one cannot hold up the run's exit. An engineering value,
+#: not approved as a limit: the owner has not been asked about it.
+NOTIFY_SECONDS = 30.0
+
+#: What the `--notify-cmd` command finds in its environment: the run's status line, its
+#: exit code, and the path of `waiting.md` when the run wrote one.
+NOTIFY_MESSAGE, NOTIFY_EXIT, NOTIFY_FILE = "GOALS_RUN_MESSAGE", "GOALS_RUN_EXIT", "GOALS_RUN_FILE"
 
 #: What each exit code of a run means, for the report and the help text.
 EXIT_MEANINGS = {
     EXIT_DONE: "the goal is complete",
+    EXIT_REFUSED: "refused: no session was started",
     EXIT_NEEDS_YOU: "the goal needs you",
     EXIT_CAP: "a limit was reached",
     EXIT_STUCK: "the run is stuck",
     EXIT_AGENT_ERROR: "an agent or tool error",
     EXIT_STOPPED: "stopped by you",
 }
-#: The exit code of a run refused before any session started, or of a `--stop` or
-#: `--status` that failed. Not 2, which means the goal needs you.
-EXIT_REFUSED = 1
+#: `EXIT_REFUSED` (1, from the decision core): a run refused before any session started, a
+#: reply that was not sent, or a `--stop` or `--status` that failed. Not 2, which means the
+#: goal needs you.
 
 #: Which option sets which cap, and what to call it in a message.
 _CAP_OPTIONS = {
@@ -247,6 +263,8 @@ class RunOptions:
     allow: tuple[str, ...] = ()
     pass_env: tuple[str, ...] = ()
     claude_bin: str = "claude"
+    reply: str | None = None  # your answer: goes on with the run like --resume, sent first
+    notify_cmd: str | None = None  # run when the run ends; never saved anywhere
 
 
 Writer = Callable[[str], object]
@@ -822,12 +840,37 @@ def start_run(
     new_session_id: Callable[[], str] = _session_id,
     plugin_dir: Path | None = None,
 ) -> int:
-    """`goals run --unattended` and `--resume`: check, prepare, run the loop, report.
+    """`goals run --unattended`, `--resume` and `--reply`: check, prepare, run the loop, report.
 
     Returns the loop's exit code, or `EXIT_REFUSED` (1) when the run was refused before
     any session started, 130 when a signal arrived outside a step. Never raises for an
-    expected failure: every one is a plain message on `err`.
+    expected failure: every one is a plain message on `err`. Then, whatever the exit code,
+    runs the `--notify-cmd` command (`run_notify`), unless this is inside a run's session.
     """
+    ended = _Ended()
+    code = _start_run(options, cwd=cwd, environ=environ, out=out, err=err,
+                      make_agent=make_agent, loop=loop, now=now, token=token, clock=clock,
+                      new_session_id=new_session_id, plugin_dir=plugin_dir, ended=ended)
+    if options.notify_cmd is not None and options.notify_cmd.strip() and not _inside(environ):
+        run_notify(options.notify_cmd, code=code, message=ended.message or f"exit {code}",
+                   waiting=ended.waiting, environ=environ, err=err)
+    return code
+
+
+@dataclass
+class _Ended:
+    """How `_start_run` ended, for the notify command."""
+
+    message: str = ""  # the run's status line
+    waiting: Path | None = None  # the waiting.md it wrote
+
+
+def _start_run(options: RunOptions, *, cwd: Path, environ: Mapping[str, str], out: Writer,
+               err: Writer, make_agent: Callable[..., Agent] | None,
+               loop: Callable[..., RunResult], now: Callable[[], datetime],
+               token: Callable[[], str], clock: Callable[[], str],
+               new_session_id: Callable[[], str], plugin_dir: Path | None,
+               ended: _Ended) -> int:
     make_agent = make_agent or claude_agent
     created: list[tuple[str, Path]] = []  # the goal an objective created, once it exists
     try:
@@ -845,30 +888,43 @@ def start_run(
                            claude_bin=claude_bin, poll_seconds=POLL_SECONDS)
     except _EXPECTED as exc:
         err(f"Refused: {exc}{_created_note(created)}")
+        ended.message = f"goals run was refused before any session started: {exc}"
         return EXIT_REFUSED
     except KeyboardInterrupt:
         err(f"Stopped before the run started; no session was started.{_created_note(created)}")
+        ended.message = "goals run was stopped before the run started; no session was started"
         return EXIT_STOPPED
     except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
         err(f"Refused: an unexpected error before any session started ({type(exc).__name__}: "
             f"{exc}){_created_note(created)}")
+        ended.message = (f"goals run was refused before any session started: an unexpected "
+                         f"error ({type(exc).__name__})")
         return EXIT_REFUSED
     out(_header(plan, options, goals_bin))
     os.environ[UNATTENDED_ENV] = "1"  # the loop reads the goal as its sessions do
     seen = Signals()
+    run = f"Run {plan.run_id} on goal {plan.goal_dir.name}"
+
+    def waiting(goal_dir: Path, ledger: Ledger) -> str:
+        return waiting_text(goal_dir, ledger, plan.folder, plan.run_id, options)
+
     try:
         with signals_as_ctrl_c() as seen:
             result = loop(plan.folder, agent, run_id=plan.run_id, caps=plan.caps, clock=clock,
                           new_session_id=new_session_id, goal_id=plan.goal_dir.name,
                           allotment_usd=plan.shares[0], allotment_tokens=plan.shares[1],
-                          cleanup=stop_leftover_sessions, recover=recover_session)
+                          cleanup=stop_leftover_sessions, recover=recover_session,
+                          reply=options.reply, waiting=waiting)
     except KeyboardInterrupt:
         err(f"Stopped by {seen.first or 'a signal'} between steps. The lock was given back; "
             f"`goals run --status` from {plan.folder} shows where the run stands.")
+        ended.message = f"{run}: exit {EXIT_STOPPED}, stopped by {seen.first or 'a signal'}"
         return EXIT_STOPPED
     except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
         err(f"The run failed: an unexpected error ({type(exc).__name__}: {exc}). The lock was "
             f"given back; `goals run --status` from {plan.folder} shows where it stands.")
+        ended.message = (f"{run}: exit {EXIT_AGENT_ERROR}, the run failed: an unexpected "
+                         f"error ({type(exc).__name__})")
         return EXIT_AGENT_ERROR
     if seen.first is not None:
         result = replace(result, decision=replace(
@@ -877,12 +933,21 @@ def start_run(
             err(f"Signals received: {', '.join(seen.received)}. The first stopped the run; the "
                 "rest were ignored while it stopped its session.")
     out(end_report(result, plan.goal_dir, plan.folder, plan.run_id, options))
-    return result.exit_code
+    code = result.exit_code
+    ended.message = (f"{run}: exit {code}, {EXIT_MEANINGS.get(code, 'unknown')}: "
+                     f"{result.decision.reason}")
+    ended.waiting = result.waiting_path
+    return code
+
+
+def _inside(environ: Mapping[str, str]) -> list[str]:
+    """The variables that mark a run's session set in `environ`, if any."""
+    return [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
 
 
 def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
     """The checks that need no goal; the sessions' environment."""
-    inside = [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
+    inside = _inside(environ)
     if inside:
         raise GoalsError(
             f"{' and '.join(inside)} {'is' if len(inside) == 1 else 'are'} set, so this is "
@@ -891,6 +956,16 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
             "still work here.")
     if options.resume and options.objective:
         raise GoalsError("--resume continues a run of an existing goal; it takes no objective")
+    if options.reply is not None:
+        if options.objective is not None:
+            raise GoalsError("--reply answers a run of an existing goal; it takes no objective")
+        try:
+            check_reply(options.reply)
+        except ValueError as exc:
+            raise GoalsError(f"--reply: {exc}") from exc
+    if options.notify_cmd is not None and not options.notify_cmd.strip():
+        raise GoalsError("--notify-cmd is empty; leave it out, or give the command to run when "
+                         "the run ends")
     if options.objective is not None and options.goal_id is not None:
         raise GoalsError("give an objective (a new goal) or --goal (an existing one), not both")
     if options.objective is not None and not options.objective.strip():
@@ -903,7 +978,7 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
         if not rule.strip() or rule.startswith("-"):
             raise GoalsError(f"--allow {rule!r} is not a tool rule (an empty one, or one starting "
                              "with '-', which claude would read as a flag)")
-    if options.resume:
+    if options.resume or options.reply is not None:
         check_limits(options.limits)
     else:
         step_shares(new_caps(options.limits), options.limits.step_share)
@@ -923,7 +998,7 @@ def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], date
         goal_dir = find_goal(cwd, options.goal_id)
         folder = goal_folder(goal_dir)
         check_secrets(folder)
-    if options.resume:
+    if options.resume or options.reply is not None:
         run_id = pick_run(goal_dir, options.run_id, doing="resume")
         path = runs_folder(goal_dir) / run_id / LEDGER_NAME
         try:
@@ -1024,6 +1099,8 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
         lines += ledger_lines(result.ledger)
     if result.ledger_path is not None:
         lines.append(f"Ledger: {result.ledger_path}")
+    if result.waiting_path is not None:
+        lines.append(f"What is asked, and how to answer: {result.waiting_path}")
     if code == EXIT_DONE:
         lines += check_lines(goal_dir)
     can_go_on = result.ledger is not None and code in (EXIT_NEEDS_YOU, EXIT_AGENT_ERROR,
@@ -1036,13 +1113,17 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
     elif can_go_on:
         command = resume_command(folder, goal_dir.name, run_id, options or RunOptions())
         if code == EXIT_NEEDS_YOU:
-            lines.append("The goal waits on you. Answer it in an attended session in that "
-                         f"folder (`goals check` shows the question), then go on with: {command}")
+            lines.append("The goal waits on you. Answer with --reply as the file above says, or "
+                         "answer it in an attended session in that folder (`goals check` shows "
+                         f"the question), then go on with: {command}")
         else:
             lines.append(f"To go on: {command}")
         lines.append("--step-share, --model, --allow and --pass-env are not saved with the run, "
                      "so give them again (the command above repeats the ones this run had); "
                      "its limits are saved.")
+        if options is not None and options.notify_cmd is not None:
+            lines.append("--notify-cmd is never saved, and not repeated here: give it again if "
+                         "you want it.")
     elif code in (EXIT_CAP, EXIT_STUCK):
         lines.append("A run's limits are fixed when it starts: to go on, start a new run with "
                      "new limits.")
@@ -1056,8 +1137,19 @@ def _under_a_cent_left(ledger: Ledger) -> bool:
 
 
 def resume_command(folder: Path, goal_id: str, run_id: str, options: RunOptions) -> str:
-    """The command that goes on with a run, with the options that are not saved with it."""
-    parts = ["goals", "run", "--unattended", "--resume", "--run-id", run_id, "--goal", goal_id]
+    """The command that goes on with a run, with the options that are not saved with it
+    (never `--notify-cmd`: it is never saved or shown)."""
+    return _command(folder, ["--unattended", "--resume"], goal_id, run_id, options)
+
+
+def reply_command(folder: Path, goal_id: str, run_id: str, options: RunOptions) -> str:
+    """The command that answers a run waiting on you, with `<your answer>` for your words."""
+    return _command(folder, ["--reply", "<your answer>"], goal_id, run_id, options)
+
+
+def _command(folder: Path, how: list[str], goal_id: str, run_id: str,
+             options: RunOptions) -> str:
+    parts = ["goals", "run", *how, "--run-id", run_id, "--goal", goal_id]
     if options.limits.step_share is not None:
         parts += ["--step-share", f"{options.limits.step_share:g}"]
     if options.model is not None:
@@ -1069,6 +1161,106 @@ def resume_command(folder: Path, goal_id: str, run_id: str, options: RunOptions)
     if options.claude_bin != "claude":
         parts += ["--claude-bin", options.claude_bin]
     return f"cd {shlex.quote(str(folder))} && " + " ".join(shlex.quote(part) for part in parts)
+
+
+def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
+                 options: RunOptions) -> str:
+    """What `waiting.md` says when a run ends waiting on you: what is asked, in the engine's
+    own words (`build_goal_brief(...).user_actions`), how to answer it, and how to go on.
+
+    `--reply` is offered only where the run would take it (`run_state.reply_route`);
+    otherwise it says why not and to answer in an attended session. The text the goal
+    holds is flattened to one line each, with no backticks, so nothing in it can pose as a
+    command. The file sits in the run's folder, so nothing secret goes in it: never the
+    `--notify-cmd` command.
+    """
+    snapshot = EventStore(goal_dir).snapshot()
+    sessions = {record.session_id for record in ledger.records if record.session_id}
+    route = reply_route(goal_dir, sessions)
+    lines = [f"# Run {run_id} waits on you", "",
+             f"Goal {snapshot.goal_id}: {_flat(snapshot.objective)}", f"Folder: {folder}", "",
+             "## What is asked", ""]
+    for action in build_goal_brief(snapshot).user_actions:
+        lines.append(f"- {_flat(action.title)}: {_flat(action.plain_summary)}")
+        if action.why_it_matters:
+            lines.append(f"  Why it matters: {_flat(action.why_it_matters)}")
+        if action.suggested_reply:
+            lines.append(f"  Suggested reply or command: {_flat(action.suggested_reply)}")
+    lines += ["", "## How to answer", ""]
+    if route.kind == "attended":
+        where = (f"claude --resume {route.session_id} in {folder}" if route.session_id
+                 else f"a session in {folder}")
+        lines += [f"The run cannot take your answer: {route.why}. Answer in an attended "
+                  f"session ({where}, or in the project), then go on with the command below.",
+                  ""]
+    else:
+        goes = (f"goes to the session that asked ({route.session_id}), where Goals records it "
+                "as your answer" if route.kind == "resume" else
+                "goes to a new session, told to record it (no session asked this)")
+        lines += [f"Your answer {goes}, and the run goes on. Put your words in place of "
+                  "<your answer>:", "", "    " + reply_command(folder, goal_id=snapshot.goal_id,
+                                                               run_id=run_id, options=options),
+                  "", "Or answer in an attended session in that folder, then go on with the "
+                  "command below.", ""]
+    lines += ["## To go on once it is answered", "",
+              "    " + resume_command(folder, snapshot.goal_id, run_id, options), "",
+              "The commands repeat the options not saved with the run (--step-share, --model, "
+              "--allow, --pass-env). --notify-cmd is never saved anywhere: give it again if you "
+              "want it.", ""]
+    return "\n".join(lines)
+
+
+def _flat(text: object) -> str:
+    """One line of plain text: no backticks, no control characters, spaces collapsed."""
+    kept = "".join(ch for ch in str(text).replace("`", "") if ch.isprintable() or ch.isspace())
+    return " ".join(kept.split())
+
+
+def run_notify(command: str, *, code: int, message: str, waiting: Path | None,
+               environ: Mapping[str, str], err: Writer) -> None:
+    """Run the `--notify-cmd` command once a run has ended, as you typed it, through the shell.
+
+    Its environment holds only `BASE_ENV` and `GOALS_ENV` (from `environ`, when set) and
+    the run's end: `GOALS_RUN_MESSAGE` (its status line), `GOALS_RUN_EXIT` (its exit code)
+    and `GOALS_RUN_FILE` (the `waiting.md` it wrote, only then): not Claude Code's login
+    variables, not `--pass-env` ones, nothing else. Nothing goes on its command line, and
+    its stdin is closed. It gets its own process group; after `NOTIFY_SECONDS`, or on
+    Ctrl-C, that whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
+    start, fails or is stopped is said on `err`; the run's exit code never changes.
+    """
+    env = {name: environ[name] for name in (*BASE_ENV, *GOALS_ENV) if name in environ}
+    env.update({NOTIFY_MESSAGE: message, NOTIFY_EXIT: str(code)})
+    if waiting is not None:
+        env[NOTIFY_FILE] = str(waiting)
+    unchanged = "the run's exit code is unchanged"
+    try:
+        proc = subprocess.Popen(command, shell=True, env=env, stdin=subprocess.DEVNULL,
+                                start_new_session=True)
+    except (OSError, ValueError) as exc:
+        err(f"The notify command could not be started ({type(exc).__name__}); {unchanged}.")
+        return
+    try:
+        try:
+            done = proc.wait(timeout=NOTIFY_SECONDS)
+        except subprocess.TimeoutExpired:
+            _stop_notify(proc)
+            err(f"The notify command did not end within {NOTIFY_SECONDS:g} s, so it and "
+                f"everything it started were stopped; {unchanged}.")
+            return
+    except KeyboardInterrupt:
+        _stop_notify(proc)
+        err(f"Interrupted while the notify command ran; it was stopped, and {unchanged}.")
+        return
+    if done != 0:
+        err(f"The notify command failed (exit code {done}); {unchanged}.")
+
+
+def _stop_notify(proc: subprocess.Popen) -> None:
+    """Stop the notify command's group; a second interrupt meanwhile only waits for it."""
+    try:
+        stop_group(proc)
+    except KeyboardInterrupt:  # raised only once the group is gone
+        pass
 
 
 def check_lines(goal_dir: Path) -> list[str]:

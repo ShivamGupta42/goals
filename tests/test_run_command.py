@@ -12,6 +12,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ from typer.testing import CliRunner
 
 from goals import run_command
 from goals.agent_hooks import record_user_prompt
+from goals.brief import build_goal_brief
 from goals.checkpoint_workflows import record_checkpoint
 from goals.cli import app
 from goals.decision_workflows import record_decision
@@ -1437,3 +1439,378 @@ def test_a_run_started_in_a_subfolder_works_in_the_goals_own_folder(
     assert f"Bash(git -C {root} commit:*)" in allowed
     assert not [rule for rule in allowed if str(sub) in rule]
     assert f"in {root}" in result.output and f"in {sub}" not in result.output
+
+
+# --- Your reply, waiting.md and the notify command -------------------------------------------
+
+QUESTION = "Is a list of tags on each post what you want?"
+
+
+class Session(StandIn):
+    """A stand-in that plays a Claude Code session. A fresh one may put a question to the
+    person, stamped with its own id as the host exports it; a resumed one records the
+    reply as the hook would (only without GOALS_RUNNER_STEP), then closes the question."""
+
+    def __init__(self, monkeypatch, *, ask: bool = True, close: bool = True,
+                 stop: bool = False, cost: float = 0.25) -> None:
+        super().__init__(cost=cost)
+        self.monkeypatch, self.ask, self.close, self.stop = monkeypatch, ask, close, stop
+
+    def step(self, request) -> StepOutcome:
+        self.requests.append(request)
+        folder = request.folder
+        if request.resume_session_id is not None:
+            if "GOALS_RUNNER_STEP" not in request.env:
+                record_user_prompt(folder, request.prompt,
+                                   session_id=request.resume_session_id)
+            if self.close:
+                record_checkpoint(folder, "P1", "alignment", status=CheckpointStatus.PASSED)
+            if self.stop:  # the run ends right after this step, as on --stop
+                (runs(folder) / STOP_NAME).write_text("{}")
+        elif self.ask:
+            self.ask = False
+            self.monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", request.session_id)
+            record_checkpoint(folder, "P1", "alignment", kind=CheckpointKind.UNDERSTANDING,
+                              status=CheckpointStatus.NEEDS_USER, title=QUESTION,
+                              summary="The posts page will show them under each title.")
+            self.monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        return StepOutcome(state="ok", cost_usd=self.cost, tokens=100, seconds=60.0,
+                           session_id=request.session_id)
+
+
+def waits_on_you(folder: Path, monkeypatch, **options) -> Output:
+    out = Output()
+    options.setdefault("limits", Limits(max_usd=5.0, max_steps=4, max_stalled_steps=10))
+    assert start(folder, Session(monkeypatch), out=out, run_id="r1", **options) == NEEDS_YOU
+    return out
+
+
+def test_a_run_that_needs_you_writes_waiting_md_and_the_report_names_it(tmp_path,
+                                                                        monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    out = waits_on_you(folder, monkeypatch, model="m-small", allow=("Bash(npm test:*)",))
+
+    path = runs(folder) / "r1" / "waiting.md"
+    text = path.read_text()
+    assert f"What is asked, and how to answer: {path}" in "\n".join(out.out)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert QUESTION in text  # the engine's own brief says what is asked
+    snapshot = load_active_snapshot(folder)
+    for action in build_goal_brief(snapshot).user_actions:
+        for part in (action.title, action.plain_summary, action.why_it_matters,
+                     action.suggested_reply):
+            assert " ".join(part.replace("`", "").split()) in text
+    assert (f"cd {folder} && goals run --reply '<your answer>' --run-id r1 --goal ship-it "
+            "--model m-small --allow 'Bash(npm test:*)'") in text
+    assert (f"cd {folder} && goals run --unattended --resume --run-id r1 --goal ship-it "
+            "--model m-small --allow 'Bash(npm test:*)'") in text
+    assert "goes to the session that asked" in text
+
+
+def test_your_reply_goes_to_the_session_that_asked_and_the_run_goes_on(tmp_path,
+                                                                       monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    asked_in = load_ledger(runs(folder) / "r1" / LEDGER_NAME).records[0].session_id
+    agent, out = Session(monkeypatch, ask=False), Output()
+
+    code = start(folder, agent, out=out, reply="  yes, a tag list  ", run_id="r1")
+
+    assert code == CAP_HIT, out.text
+    reply = agent.requests[0]
+    assert (reply.prompt, reply.resume_session_id, reply.session_id) == (
+        "yes, a tag list", asked_in, asked_in)
+    assert reply.env == {"GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}
+    assert (reply.prior_usd, reply.prior_tokens) == (0.25, 100)
+    assert [r.prompt for r in agent.requests[1:]] == ["/goals:next"] * 2
+    assert not (runs(folder) / "r1" / "waiting.md").exists()
+    assert [m.text for m in load_active_snapshot(folder).user_messages] == ["yes, a tag list"]
+
+
+@pytest.mark.parametrize("options, says", [
+    ({"reply": ""}, "empty"),
+    ({"reply": "   "}, "empty"),
+    ({"reply": "/goals:next"}, "'/'"),
+    ({"reply": "-p"}, "'-'"),
+    ({"reply": "yes", "objective": "another goal"}, "no objective"),
+    ({"notify_cmd": "  "}, "--notify-cmd is empty"),
+], ids=["empty", "blank", "a command", "a dash", "with an objective", "an empty notify"])
+def test_a_reply_or_notify_command_that_cannot_be_used_is_refused_before_anything(
+        tmp_path, monkeypatch, options, says) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    before, agent, out = files(folder), StandIn(), Output()
+    assert start(folder, agent, out=out, run_id="r1", **options) == REFUSED
+    assert says in out.text and agent.requests == [] and files(folder) == before
+
+
+@pytest.mark.parametrize("name", INSIDE)
+def test_a_reply_from_inside_a_runs_step_is_refused(tmp_path, monkeypatch, name) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    before, agent, out = files(folder), StandIn(), Output()
+    code = start(folder, agent, out=out, reply="yes", run_id="r1",
+                 environ={"PATH": os.environ["PATH"], name: "1"})
+    assert code == REFUSED and "inside a run's session" in out.text
+    assert agent.requests == [] and files(folder) == before
+
+
+def test_a_reply_while_another_run_holds_the_lock_sends_nothing(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    agent, out = StandIn(), Output()
+    mine = acquire_lock(runs(folder), started_at="2026-12-07T11:00:00Z")
+    try:
+        code = start(folder, agent, out=out, reply="yes", run_id="r1")
+    finally:
+        release_lock(runs(folder), mine)
+    assert code == 5 and agent.requests == []
+    assert "did not start" in out.text and "lock" in out.text
+
+
+def test_a_reply_the_run_cannot_deliver_says_where_to_answer(tmp_path, monkeypatch) -> None:
+    # Asked in a session that is not one of this run's: it could be any conversation.
+    folder = goal_repo(tmp_path)
+    stopped = StandIn(lambda work: (runs(work) / STOP_NAME).write_text("{}"))
+    assert start(folder, stopped, run_id="r1", limits=Limits(max_usd=5.0)) == STOPPED
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "9f1e2d3c-0000-4000-8000-00000000abcd")
+    record_checkpoint(folder, "P1", "alignment", kind=CheckpointKind.UNDERSTANDING,
+                      status=CheckpointStatus.NEEDS_USER, title=QUESTION)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    agent, out = StandIn(), Output()
+
+    code = start(folder, agent, out=out, reply="yes", run_id="r1")
+
+    assert code == REFUSED and agent.requests == []
+    assert "your reply was not sent" in out.text
+    assert "claude --resume 9f1e2d3c-0000-4000-8000-00000000abcd" in out.text
+    assert "Exit 1: refused" in out.text
+    text = (runs(folder) / "r1" / "waiting.md").read_text()  # the goal still waits on you
+    assert "goals run --reply" not in text
+    assert "claude --resume 9f1e2d3c-0000-4000-8000-00000000abcd" in text
+
+
+def test_a_second_reply_while_the_first_is_recorded_is_refused(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    # The reply was recorded, then the session ended before it closed the question.
+    asked = Session(monkeypatch, ask=False, close=False, stop=True)
+    assert start(folder, asked, reply="yes, a tag list", run_id="r1") == STOPPED
+    asked.requests.clear()
+    out = Output()
+
+    assert start(folder, asked, out=out, reply="yes, a tag list", run_id="r1") == REFUSED
+    assert "already recorded" in out.text and asked.requests == []
+    assert len(load_active_snapshot(folder).user_messages) == 1
+
+
+# The whole path through the Claude Code agent: a stand-in `claude` that asks in its first
+# session and, resumed, does what the reply hook and the agent would.
+FAKE_SESSION = '''#!{python}
+import json, os, sys
+from pathlib import Path
+
+sys.path.insert(0, {src!r})
+from goals.agent_hooks import record_user_prompt
+from goals.checkpoint_workflows import record_checkpoint
+from goals.models import CheckpointKind, CheckpointStatus
+
+argv = sys.argv[1:]
+calls = Path({calls!r})
+seen = json.loads(calls.read_text()) if calls.exists() else []
+seen.append({{"argv": argv, "env": dict(os.environ)}})
+calls.write_text(json.dumps(seen))
+plugin = argv[argv.index("--plugin-dir") + 1]
+resumed = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+session = resumed or argv[argv.index("--session-id") + 1]
+cost = 0.03
+if resumed:
+    if "GOALS_RUNNER_STEP" not in os.environ:  # the reply hook records the person's words
+        record_user_prompt(Path.cwd(), argv[argv.index("-p") + 1], session_id=session)
+    record_checkpoint(Path.cwd(), "P1", "alignment", status=CheckpointStatus.PASSED)
+    cost = 0.05  # the whole conversation: 0.03 before, 0.02 now
+elif len(seen) == 1:
+    os.environ["CLAUDE_CODE_SESSION_ID"] = session  # as the host exports it
+    record_checkpoint(Path.cwd(), "P1", "alignment", kind=CheckpointKind.UNDERSTANDING,
+                      status=CheckpointStatus.NEEDS_USER, title="Is this it?")
+for record in (
+    {{"type": "system", "subtype": "hook_response", "hook_event": "SessionStart",
+      "outcome": "success", "session_id": session}},
+    {{"type": "system", "subtype": "init", "session_id": session, "model": "m",
+      "plugins": [{{"name": "goals", "path": plugin}}]}},
+    {{"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": cost,
+      "session_id": session, "usage": {{"input_tokens": 5}},
+      "modelUsage": {{"m": {{"inputTokens": 700 if resumed else 300}}}}}},
+):
+    print(json.dumps(record), flush=True)
+'''
+
+
+def test_a_reply_through_the_claude_code_agent_resumes_and_is_charged_the_growth(
+        tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(FAKE_SESSION.format(python=sys.executable, src=str(SRC),
+                                          calls=str(tmp_path / "calls.json")))
+    claude.chmod(0o755)
+    monkeypatch.chdir(folder)
+
+    first = cli.invoke(app, ["run", "--unattended", "--max-usd", "2", "--max-steps", "3",
+                             "--run-id", "r1", "--claude-bin", str(claude)])
+    assert first.exit_code == NEEDS_YOU, first.output
+    answered = cli.invoke(app, ["run", "--reply", "yes, that is it", "--claude-bin",
+                                str(claude)])
+
+    assert answered.exit_code == CAP_HIT, answered.output
+    calls = json.loads((tmp_path / "calls.json").read_text())
+    asked_in = calls[0]["argv"][calls[0]["argv"].index("--session-id") + 1]
+    reply = calls[1]["argv"]
+    assert reply[:2] == ["-p", "yes, that is it"]
+    assert reply[reply.index("--resume") + 1] == asked_in and "--session-id" not in reply
+    assert "GOALS_RUNNER_STEP" not in calls[1]["env"]
+    assert calls[1]["env"]["GOALS_IN_RUN"] == calls[1]["env"]["GOALS_UNATTENDED"] == "1"
+    assert calls[2]["env"]["GOALS_RUNNER_STEP"] == "1" and "--resume" not in calls[2]["argv"]
+    ledger = load_ledger(runs(folder) / "r1" / LEDGER_NAME)
+    assert [r.session_id for r in ledger.records][:2] == [asked_in, asked_in]
+    assert [round(r.cost_usd, 9) for r in ledger.records] == [0.03, 0.02, 0.03]
+    assert [r.tokens for r in ledger.records] == [300, 400, 300]
+    assert [m.text for m in load_active_snapshot(folder).user_messages] == ["yes, that is it"]
+
+
+# --- The notify command ----------------------------------------------------------------------
+
+NOTE_ENV = '''import json, os, sys
+from pathlib import Path
+Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ),
+                                         "stdin": sys.stdin.read()}))
+'''
+
+
+def notify_cmd(tmp_path: Path, then: str = "") -> tuple[str, Path]:
+    script = tmp_path / "note_env.py"
+    script.write_text(NOTE_ENV)
+    seen = tmp_path / "notified.json"
+    return f"{sys.executable} {script} {seen}{then}", seen
+
+
+def test_the_notify_command_gets_the_runs_end_in_its_environment_only(tmp_path,
+                                                                      monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    command, seen = notify_cmd(tmp_path)
+    environ = {"PATH": os.environ["PATH"], "HOME": "/home/me", "GOALS_HOME": "/goals-home",
+               "ANTHROPIC_API_KEY": "sk-secret", "EXTRA": "for-sessions", "OTHER": "x"}
+
+    code = start(folder, Session(monkeypatch), run_id="r1", notify_cmd=command,
+                 environ=environ, pass_env=("EXTRA",), limits=Limits(max_usd=5.0))
+
+    assert code == NEEDS_YOU
+    noted = json.loads(seen.read_text())
+    env = noted["env"]
+    assert env["GOALS_RUN_EXIT"] == "2"
+    assert "r1" in env["GOALS_RUN_MESSAGE"] and "the goal needs you" in env["GOALS_RUN_MESSAGE"]
+    assert env["GOALS_RUN_FILE"] == str(runs(folder) / "r1" / "waiting.md")
+    assert (env["PATH"], env["HOME"], env["GOALS_HOME"]) == (os.environ["PATH"], "/home/me",
+                                                             "/goals-home")
+    for secret in ("ANTHROPIC_API_KEY", "EXTRA", "OTHER", "GOALS_IN_RUN", "GOALS_RUNNER_STEP"):
+        assert secret not in env
+    assert noted["argv"] == [str(seen)] and noted["stdin"] == ""
+
+
+@pytest.mark.parametrize("agent, options, exit_code, has_file", [
+    (lambda mp: StandIn(accept_current_phase), {"limits": Limits(max_usd=5.0)}, DONE, False),
+    (lambda mp: StandIn(), {"limits": Limits(max_usd=5.0, max_steps=1)}, CAP_HIT, False),
+    (lambda mp: StandIn(), {"limits": Limits(max_usd=5.0), "model": " "}, REFUSED, False),
+    (lambda mp: Session(mp), {"limits": Limits(max_usd=5.0)}, NEEDS_YOU, True),
+], ids=["done", "a cap", "refused", "needs you"])
+def test_the_notify_command_runs_whatever_the_end(tmp_path, monkeypatch, agent, options,
+                                                  exit_code, has_file) -> None:
+    folder = goal_repo(tmp_path)
+    command, seen = notify_cmd(tmp_path)
+    assert start(folder, agent(monkeypatch), notify_cmd=command, **options) == exit_code
+    env = json.loads(seen.read_text())["env"]
+    assert env["GOALS_RUN_EXIT"] == str(exit_code)
+    assert ("GOALS_RUN_FILE" in env) == has_file
+
+
+@pytest.mark.parametrize("name", INSIDE)
+def test_no_notify_command_runs_inside_a_runs_step(tmp_path, name) -> None:
+    folder = goal_repo(tmp_path)
+    command, seen = notify_cmd(tmp_path)
+    assert start(folder, notify_cmd=command,
+                 environ={"PATH": os.environ["PATH"], name: "1"}) == REFUSED
+    assert not seen.exists()
+
+
+@pytest.mark.parametrize("command, says", [
+    ("exit 3", "failed (exit code 3)"),
+    ("/no/such/notify/program", "failed (exit code 127)"),
+], ids=["fails", "missing"])
+def test_a_failing_notify_command_does_not_change_the_exit_code(tmp_path, command,
+                                                                says) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+    code = start(folder, out=out, notify_cmd=command, limits=Limits(max_usd=5.0, max_steps=1))
+    assert code == CAP_HIT
+    assert says in "\n".join(out.err) and "exit code is unchanged" in "\n".join(out.err)
+
+
+def test_a_slow_notify_command_and_its_children_are_stopped(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    monkeypatch.setattr(run_command, "NOTIFY_SECONDS", 1.0)
+    child = tmp_path / "child.pid"
+    out, started = Output(), time.monotonic()
+
+    code = start(folder, out=out, notify_cmd=f"sleep 60 & echo $! > {child}; wait",
+                 limits=Limits(max_usd=5.0, max_steps=1))
+
+    assert code == CAP_HIT and time.monotonic() - started < 30
+    assert "did not end within 1 s" in "\n".join(out.err)
+    assert "exit code is unchanged" in "\n".join(out.err)
+    pid = int(child.read_text())  # the shell wrote it at once, long before the clock ran out
+    deadline = time.monotonic() + 10
+    while not gone(pid):  # killed with its group; it may take a moment to be reaped
+        assert time.monotonic() < deadline, "the notify command's child was left running"
+        time.sleep(0.05)
+
+
+def test_the_notify_command_is_never_saved_or_shown(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    marker = "https://hooks.example.invalid/T0SECRET"
+    out = Output()
+    start(folder, Session(monkeypatch), out=out, run_id="r1",
+          notify_cmd=f"true {marker}", limits=Limits(max_usd=5.0))
+    for path in goal_dir(folder).rglob("*"):
+        if path.is_file():
+            assert marker not in path.read_text(errors="replace"), path
+    assert marker not in out.text
+    assert "--notify-cmd is never saved" in "\n".join(out.out)
+
+
+def test_reply_and_notify_from_the_command_line(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    monkeypatch.chdir(folder)
+    command, seen = notify_cmd(tmp_path)
+    agent = Session(monkeypatch, ask=False)
+    monkeypatch.setattr(run_command, "claude_agent", agent)
+
+    result = cli.invoke(app, ["run", "--reply", "yes, a tag list", "--notify-cmd", command,
+                              "--claude-bin", sys.executable])
+
+    assert result.exit_code == CAP_HIT, result.output
+    assert agent.requests[0].prompt == "yes, a tag list"
+    assert json.loads(seen.read_text())["env"]["GOALS_RUN_EXIT"] == str(CAP_HIT)
+    for args, says in ((["run", "--notify-cmd", "true"], "only work with --unattended"),
+                       (["run", "--status", "--reply", "yes"], "take only --goal"),
+                       (["run", "--reply", "yes", "--resume", "--unattended", "--stop"],
+                        "take only --goal")):
+        refused = cli.invoke(app, args)
+        assert refused.exit_code == REFUSED and says in refused.output, refused.output
+
+
+def test_the_help_says_how_to_answer_and_be_told() -> None:
+    options = {param.name: param for param in get_command(app).commands["run"].params}
+    assert "waiting.md" in options["reply"].help and "--resume" in options["reply"].help
+    help_ = " ".join(options["notify_cmd"].help.split())
+    assert "GOALS_RUN_MESSAGE" in help_ and "never saved" in help_.lower()
