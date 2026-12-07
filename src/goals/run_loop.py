@@ -5,10 +5,10 @@
     raise SystemExit(result.exit_code)
 
 Nothing in `goals` calls it yet, and no command-line option starts it. The agent is
-any callable that takes a `StepRequest` and returns a `decide.StepOutcome`; the real
-Claude Code and Codex adapters come in a later slice. Every time and session id comes
-from the `clock` and `new_session_id` passed in, never from this module, so the same
-agent, caps, clock and ids give the same ledger file, byte for byte.
+any callable that takes a `StepRequest` and returns a `decide.StepOutcome`: for Claude
+Code, `goals.run_claude.claude_agent`; no Codex agent is built. Every time and session
+id comes from the `clock` and `new_session_id` passed in, never from this module, so
+the same agent, caps, clock and ids give the same ledger file, byte for byte.
 
 Where a run keeps its files, in the goal's own folder (`.agent-workflow/goals/<goal id>/`,
 which git already ignores):

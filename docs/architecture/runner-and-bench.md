@@ -15,7 +15,7 @@ what is only planned.
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. The bench uses it, and so does the Claude Code agent below. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
 | `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, only the loop calls them** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
-| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
+| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them; the Claude Code agent also calls `step_state`** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
 | `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
 | `src/goals/run_claude.py` | **BUILT, nothing calls it yet** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
@@ -130,7 +130,8 @@ before it reads the goal.
 ## Goal reader, lock and stop file
 
 The second piece gives the decision core real inputs and keeps a run safe. Only the
-loop calls it, and no command-line option starts the loop.
+loop calls it (the Claude Code agent also calls `step_state`), and no command-line
+option starts either.
 
 - **Goal reader** (`src/goals/run_state.py`). `find_goal` picks the goal to run
   with the engine's own lookup (`active_goal_dir`), so the run and its agent
@@ -155,9 +156,9 @@ loop calls it, and no command-line option starts the loop.
   the session starter's end states into the decision core's. Reading writes
   nothing to the goal, its files or `GOALS_HOME`; like `goals check`, the brief
   runs `git status` in the repo's other worktrees, which can refresh git's own
-  index there. The reader is the one module that joins the runner to the engine: it
-  sits with the views, and the modules in `src/goals/runner/` still import nothing
-  from the rest of Goals.
+  index there. The reader was the first module to join the runner to the engine: it
+  sits with the views, as the loop and the Claude Code agent do, and the modules in
+  `src/goals/runner/` still import nothing from the rest of Goals.
 - **Lock** (`src/goals/runner/lock.py`). One lock per goal, a file holding the
   owner's pid, host and start time, so two runs never work one goal at once. It is
   taken with an exclusive create. A live owner is refused by name; a dead owner's

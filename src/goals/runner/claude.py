@@ -42,8 +42,10 @@ State = Literal["finished", "budget_hit", "timed_out", "stopped", "error", "didn
 
 #: The signals that end a session whose clock ran out, and the gentler order a stop
 #: request uses. Each is sent to the whole process group, with a short wait after it.
-CLOCK_SIGNALS = (signal.SIGTERM, signal.SIGKILL)
-STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGKILL)
+#: Names, looked up only when sent: Windows has no SIGKILL, and importing this module
+#: there must still work.
+CLOCK_SIGNALS = ("SIGTERM", "SIGKILL")
+STOP_SIGNALS = ("SIGINT", "SIGTERM", "SIGKILL")
 
 #: The token counters a result record carries: the top-level ones of `usage`, and the
 #: same four for each model in `modelUsage`. Other fields repeat or describe them (the
@@ -125,11 +127,11 @@ def build_command(req: SessionRequest) -> list[str]:
     return cmd
 
 
-def stop_group(proc: subprocess.Popen, signals: Sequence[int] = CLOCK_SIGNALS) -> None:
+def stop_group(proc: subprocess.Popen, signals: Sequence[str] = CLOCK_SIGNALS) -> None:
     """Stop a session and every process it started: they all share its process group."""
-    for sig in signals:
+    for name in signals:
         try:
-            os.killpg(proc.pid, sig)
+            os.killpg(proc.pid, getattr(signal, name))
         except (ProcessLookupError, PermissionError):  # nothing left that can be signalled
             break
         try:
@@ -407,9 +409,9 @@ def _pid_record(text: str, path: Path) -> tuple[int, int, str | None]:
 def _stop_group_id(pgid: int) -> None:
     """SIGTERM, then SIGKILL, to a process group this process did not start, waiting until
     it is gone. RuntimeError when it cannot be signalled or does not go."""
-    for sig in CLOCK_SIGNALS:
+    for name in CLOCK_SIGNALS:
         try:
-            os.killpg(pgid, sig)
+            os.killpg(pgid, getattr(signal, name))
         except ProcessLookupError:
             return
         except PermissionError as exc:

@@ -259,6 +259,21 @@ def test_session_ending_of_an_empty_record() -> None:
 # ---------------------------------------------------------------- the adapter's fields
 
 
+def test_the_module_loads_where_there_is_no_sigkill() -> None:
+    # Windows has none; the command that will import this must still start there.
+    code = (
+        "import importlib.util, signal, sys\n"
+        "del signal.SIGKILL\n"
+        f"spec = importlib.util.spec_from_file_location('starter', {starter.__file__!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['starter'] = module\n"
+        "spec.loader.exec_module(module)\n"
+    )
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          timeout=60)
+    assert done.returncode == 0, done.stderr
+
+
 def test_the_new_fields_left_at_their_defaults_give_the_bench_command() -> None:
     explicit = SessionRequest(**_BENCH_STYLE, session_id=None, disallowed_tools=(),
                               should_stop=None, poll_seconds=None, pid_path=None)
