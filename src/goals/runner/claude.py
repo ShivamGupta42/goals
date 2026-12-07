@@ -350,13 +350,24 @@ def stop_leftover(pid_path: Path) -> str | None:
 
     For a runner that was killed hard: its session runs on in its own process group.
     None when there is no pid file. Otherwise a sentence saying what was found and
-    done, and the file is removed. A process counts as that session only when its pid
-    is alive, it still leads the process group named, and `ps` gives the start time
-    recorded (when one was). Then its whole group gets SIGTERM, then SIGKILL.
+    done, and the file is removed.
 
-    Raises ValueError for a file that is not a pid record, and RuntimeError when the
-    session may still be running but cannot be checked or stopped; the file is then
-    left in place for the person to look at.
+    The file is refused, nothing is signalled and it is kept for the person to look at
+    (ValueError), unless it is a pid record whose pid and group are the same number
+    above 1 (a session leads a group of its own), whose group is not this process's
+    own, and which holds the start time `ps` gave when it was written. Then:
+
+    - The pid is alive (and not a zombie) in that same group, and `ps` gives it the
+      recorded start time: it is the session, and its whole group gets SIGTERM, then
+      SIGKILL. In another group, or with another start time, it is a later process
+      given the same pid, and it is left alone.
+    - The pid has ended but its group still has processes: they are what the session
+      started, and they are stopped the same way. A live group cannot belong to
+      anything else: no new process gets a pid that is still a group's id.
+    - Otherwise the session had ended.
+
+    A zombie (ended, not yet reaped) counts as ended. RuntimeError when the session may
+    still run but cannot be checked or stopped; the file is then kept too.
     """
     try:
         text = pid_path.read_text(encoding="utf-8")
@@ -371,57 +382,121 @@ def stop_leftover(pid_path: Path) -> str | None:
         raise RuntimeError(f"pid {pid} from {pid_path} cannot be looked at, so this run cannot "
                            "tell whether it is the session left running; check it by hand, "
                            "then remove the file") from exc
-    if group is None:
-        said = f"the session it names (pid {pid}) had already ended"
-    elif group != pgid:
-        said = f"pid {pid} is now another process (in group {group}, not {pgid}); it was left alone"
-    else:
-        now = process_start(pid) if started is not None else None
-        if started is not None and now is None:
-            raise RuntimeError(f"pid {pid} from {pid_path} still leads group {pgid}, but its start "
-                               "time cannot be read to tell whether it is the session left "
-                               "running; stop it by hand if it is, then remove the file")
-        if started is not None and now != started:
-            said = (f"pid {pid} is now another process (it started {now}, the session "
-                    f"{started}); it was left alone")
+    if group is not None and not _zombie(pid):
+        if group != pgid:
+            said = (f"pid {pid} is now another process (in group {group}, not {pgid}); it was "
+                    "left alone")
         else:
-            _stop_group_id(pgid)
-            said = f"stopped the session left running (pid {pid}, process group {pgid})"
+            now = process_start(pid)
+            if now is None:
+                raise RuntimeError(f"pid {pid} from {pid_path} leads group {pgid} as the session "
+                                   "did, but its start time cannot be read to tell whether it is "
+                                   "the session left running; stop it by hand if it is, then "
+                                   "remove the file")
+            if now != started:
+                said = (f"pid {pid} is now another process (it started {now}, the session "
+                        f"{started}); it was left alone")
+            else:
+                _stop_group_id(pgid)
+                said = f"stopped the session left running (pid {pid}, process group {pgid})"
+    elif _group_gone(pgid):
+        said = f"the session it names (pid {pid}) had already ended"
+    else:
+        _stop_group_id(pgid)
+        said = (f"the session (pid {pid}) had ended, but processes it started still ran in its "
+                f"process group {pgid}; they were stopped")
     pid_path.unlink(missing_ok=True)
     return said
 
 
-def _pid_record(text: str, path: Path) -> tuple[int, int, str | None]:
+def _pid_record(text: str, path: Path) -> tuple[int, int, str]:
+    """The pid, group and start time of a pid file, or ValueError saying why it is refused."""
     try:
         data = json.loads(text)
     except ValueError:
         data = None
-    if isinstance(data, dict) and set(data) == {"pid", "pgid", "started"}:
-        pid, pgid, started = data["pid"], data["pgid"], data["started"]
-        if (all(not isinstance(n, bool) and isinstance(n, int) and 0 < n <= _MAX_PID
-                for n in (pid, pgid))
-                and (started is None or isinstance(started, str))):
-            return pid, pgid, started
-    raise ValueError(f"{path} is not a session pid record; check by hand whether a session from "
-                     "the step it belongs to still runs, then remove it")
+    if not (isinstance(data, dict) and set(data) == {"pid", "pgid", "started"}
+            and all(not isinstance(n, bool) and isinstance(n, int) and 0 < n <= _MAX_PID
+                    for n in (data["pid"], data["pgid"]))
+            and (data["started"] is None or isinstance(data["started"], str))):
+        raise ValueError(f"{path} is not a session pid record; nothing was signalled. Check by "
+                         "hand whether a session from the step it belongs to still runs, then "
+                         "remove it")
+    pid, pgid, started = data["pid"], data["pgid"], data["started"]
+    why = None
+    if pid != pgid:
+        why = f"it names pid {pid} in group {pgid}, but a session leads a group of its own"
+    elif pid <= 1:
+        why = f"it names pid {pid}, which is never a session"
+    elif pgid == os.getpgrp():
+        why = f"it names group {pgid}, this runner's own"
+    elif not started:
+        why = ("it records no start time, so the session cannot be told apart from a later "
+               "process given its pid")
+    if why:
+        raise ValueError(f"{path} is refused and nothing was signalled: {why}. Check by hand "
+                         f"whether pid {pid} is a session left running, then remove the file")
+    return pid, pgid, started
+
+
+def _zombie(pid: int) -> bool:
+    """Whether `ps` says the process has ended and waits to be reaped (state Z)."""
+    try:
+        done = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True,
+                              text=True, env=_PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout.strip().startswith("Z")
+
+
+def _live_members(pgid: int) -> bool:
+    """Whether the group has a process that is not a zombie. True when `ps` cannot say, so a
+    group that cannot be checked is never taken for gone."""
+    try:
+        done = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True,
+                              text=True, env=_PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if done.returncode != 0:
+        return True
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+            return True
+    return False
+
+
+def _group_gone(pgid: int) -> bool:
+    """No process of the group is left, or only zombies. macOS refuses even signal 0 to a
+    group of zombies (PermissionError), so `ps` settles it then."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return not _live_members(pgid)
 
 
 def _stop_group_id(pgid: int) -> None:
     """SIGTERM, then SIGKILL, to a process group this process did not start, waiting until
-    it is gone. RuntimeError when it cannot be signalled or does not go."""
+    it is gone (zombies count as gone). RuntimeError when it cannot be signalled or does
+    not go."""
     for name in CLOCK_SIGNALS:
         try:
             os.killpg(pgid, getattr(signal, name))
         except ProcessLookupError:
             return
         except PermissionError as exc:
+            if _group_gone(pgid):
+                return
             raise RuntimeError(f"process group {pgid} may not be signalled by this user; "
                                "stop it by hand") from exc
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
+        while True:
+            if _group_gone(pgid):
                 return
+            if time.monotonic() >= deadline:
+                break
             time.sleep(0.05)
     raise RuntimeError(f"process group {pgid} is still there after SIGKILL; stop it by hand")
