@@ -67,10 +67,12 @@ flowchart TB
   `checkpoint_workflows.py`.
 - **The runner's own modules stand alone.** Every module in `runner/` (the
   session starter, ledger, decision core, lock and stop file) imports nothing from
-  the rest of Goals; `decide.py` imports only the ledger beside it. The goal reader,
-  `run_state.py`, is the one bridge: it sits with the views, reads the goal through
-  the engine, and imports the decision core's types, which is the `views --> runner`
-  arrow. Nothing in `src/goals/` calls the reader yet, and nothing else in
+  the rest of Goals; `decide.py` imports only the ledger beside it. Two modules in
+  the views layer join them to the engine, and they are the `views --> runner`
+  arrow. The goal reader, `run_state.py`, reads the goal through the engine and
+  imports the decision core's types. The loop, `run_loop.py`, uses the reader, the
+  workspace check in `runtime.py`, and the ledger, decision core, lock and stop
+  file. Nothing in `src/goals/` calls the loop yet, and nothing else in
   `src/goals/` imports `runner/`. See [runner and bench](runner-and-bench.md).
 
 ## Layers in one line each
@@ -120,6 +122,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `audit.py` | views | audit | `goals validate` and `goals lineage`: replays the log and walks the cause links between events. |
 | `journey.py` | views | journey | The building journey: assumptions and breakdowns as plain text. |
 | `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log (failed reviews by the engine's own rule), and maps the session starter's end states to the decision core's. Writes nothing to the goal or `GOALS_HOME`. |
+| `run_loop.py` | views | runner | The unattended run's loop: holds the goal's lock, keeps the run's ledger in the goal's `runs/` folder, and starts agent steps one after another (the agent is passed in) until the decision core says stop; every expected failure ends it with exit 5 and a reason. Nothing calls it yet. |
 | `metrics.py` | views | metrics | `goals metrics`: read-only counts across this repo's past goals. |
 | `decisions.py` | features | decisions | The rule for when a decision must go to the user (`should_surface_decision`), plus the decision brief and explanations. |
 | `permission_policy.py` | features | permissions | Matches a tool or action against `registries/permissions.yml` and answers allow, agent_decide, ask_user or deny. |

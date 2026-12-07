@@ -19,6 +19,8 @@ from goals.runner.decide import (
     RunState,
     StepOutcome,
     after_step,
+    close_with_outcome,
+    count_progress,
     decide,
 )
 from goals.runner.ledger import (
@@ -524,6 +526,31 @@ def test_after_step_keeps_the_highest_failed_review_count_per_phase() -> None:
     assert ledger.failed_reviews == {"P1": 2, "P2": 2, "P3": 1}
 
 
+def test_closing_with_an_outcome_adds_its_figures_and_leaves_the_counts_alone() -> None:
+    # The first half of after_step: what the step used, known before the goal is read.
+    ledger = replace(started(Ledger(caps=Caps(money_usd=5.0, tokens=50_000))),
+                     stalled_steps=2, failed_reviews={"P2": 1})
+    closed = close_with_outcome(ledger, outcome(cost_usd=1.5, tokens=700, seconds=42.0,
+                                                session_id="S-real", detail="note"))
+    assert (closed.spent_usd, closed.tokens_used, closed.active_seconds) == (1.5, 700, 42.0)
+    assert (closed.open_step(), closed.records[-1].result) == (None, "ok")
+    assert (closed.records[-1].session_id, closed.records[-1].detail) == ("S-real", "note")
+    assert (closed.stalled_steps, closed.failed_reviews) == (2, {"P2": 1})
+
+
+@pytest.mark.parametrize("name, accepted, events, stalled, step_state, expected", STALL,
+                         ids=[row[0] for row in STALL])
+def test_after_step_is_the_close_then_the_count(name, accepted, events, stalled, step_state,
+                                                expected) -> None:
+    ledger = started(replace(Ledger(caps=FAR), stalled_steps=stalled, failed_reviews={"P1": 3}))
+    before = state(accepted=accepted[0], event_count=events[0])
+    after = state(accepted=accepted[1], event_count=events[1], failed_reviews={"P2": 2})
+    ended = outcome(state=step_state)
+    halves = count_progress(close_with_outcome(ledger, ended), before, after, ended)
+    assert halves == after_step(ledger, before, after, ended)
+    assert (halves.stalled_steps, halves.failed_reviews) == (expected, {"P1": 3, "P2": 2})
+
+
 # --- Saving and loading -------------------------------------------------------------------
 
 
@@ -535,7 +562,7 @@ def a_run() -> Ledger:
                       outcome(cost_usd=0.11, tokens=900, seconds=31.5))
     ledger = one_step(ledger, state(accepted=1, event_count=9), state(accepted=1, event_count=9),
                       outcome(cost_usd=0.07, tokens=400, seconds=12.0), n=2)
-    return replace(ledger, asking_session_id="S-1")
+    return replace(ledger, asking_session_id="S-1", log_start=7, stop_reason="stopped by you")
 
 
 def test_save_and_load_round_trip(tmp_path: Path) -> None:
@@ -543,6 +570,18 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     save_ledger(a_run(), path)
     assert load_ledger(path) == a_run()
     assert from_json(to_json(a_run())) == a_run()
+    assert (load_ledger(path).log_start, load_ledger(path).stop_reason) == (7, "stopped by you")
+
+
+def test_a_new_ledger_begins_at_the_start_of_the_log() -> None:
+    assert Ledger(caps=Caps(money_usd=5.0)).log_start == 0
+
+
+@pytest.mark.parametrize("bad", [-1, True, 1.5, "7", None],
+                         ids=["negative", "bool", "fraction", "text", "none"])
+def test_a_ledger_in_memory_refuses_a_log_start_that_is_not_a_place_in_a_log(bad) -> None:
+    with pytest.raises(ValueError, match="log_start"):
+        Ledger(caps=Caps(money_usd=5.0), log_start=bad)
 
 
 def test_the_json_form_is_deterministic(tmp_path: Path) -> None:
@@ -607,6 +646,12 @@ DAMAGE = [
     ("failed reviews a list", lambda d: d.update(failed_reviews=[["P1", 1]])),
     ("failed reviews negative", lambda d: d.update(failed_reviews={"P1": -1})),
     ("failed reviews a bool", lambda d: d.update(failed_reviews={"P1": True})),
+    ("log start missing", lambda d: d.pop("log_start")),
+    ("log start negative", lambda d: d.update(log_start=-1)),
+    ("log start a bool", lambda d: d.update(log_start=True)),
+    ("log start a fraction", lambda d: d.update(log_start=7.5)),
+    ("log start a string", lambda d: d.update(log_start="7")),
+    ("log start null", lambda d: d.update(log_start=None)),
     ("records out of order", lambda d: d["records"].reverse()),
     ("records numbered from 0", lambda d: [r.update(number=r["number"] - 1)
                                            for r in d["records"]]),

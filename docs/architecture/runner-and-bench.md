@@ -14,10 +14,11 @@ what is only planned.
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. Nothing in `src/goals/` calls it; only the bench does. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
-| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, nothing calls it yet** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
-| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, nothing calls it yet** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
+| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, only the loop calls them** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
+| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
+| `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in; only the tests' scripted fake exists. See [The loop](#the-loop). |
 | `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
-| Unattended autopilot under the `goals run` name | **PLANNED, not built** | A runner that would drive agent sessions through a goal on its own. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
+| Unattended autopilot under the `goals run` name | **PLANNED, not built** | The command line and the real agent adapters that would drive sessions through a goal with the loop. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
 | Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |
 
 ## How to read this
@@ -111,18 +112,23 @@ tokens, active hours, minutes per step, steps, failed reviews per phase, a stall
 count; no defaults, at least a money or a token cap is required, and an
 active-hours cap needs minutes per step too) and its
 ledger: spend, active time, step and stall counts, failed reviews per phase,
-session ids, and one record per step. A step is recorded as started before its
+session ids, where the run began in the goal's log, why it last ended, and one
+record per step. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
 allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one
 decision with an exit code: `0` done, `2` needs you, `3` a cap hit, `4` stuck,
 `5` an agent or tool error, `130` stopped by you, or continue. Its docstring
-gives the order the rules are checked in.
+gives the order the rules are checked in. `after_step` updates the ledger after a
+step in two halves: `close_with_outcome` adds what the step reported, and
+`count_progress` updates the stall count and failed reviews from the goal read
+before and after it. The loop calls them one by one, so it saves what a step spent
+before it reads the goal.
 
 ## Goal reader, lock and stop file
 
-The second piece gives the decision core real inputs and keeps a run safe. Nothing
-in `src/goals/` calls any of it yet, and no command-line option starts it.
+The second piece gives the decision core real inputs and keeps a run safe. Only the
+loop calls it, and no command-line option starts the loop.
 
 - **Goal reader** (`src/goals/run_state.py`). `find_goal` picks the goal to run
   with the engine's own lookup (`active_goal_dir`), so the run and its agent
@@ -159,24 +165,169 @@ in `src/goals/` calls any of it yet, and no command-line option starts it.
 - **Stop file** (`src/goals/runner/stop.py`). You leave a file named `STOP` in the
   run's folder to ask it to stop; the run only checks whether it exists.
 
-The runner will keep the lock and the stop file in the goal's own folder, under
+The loop keeps the lock and the stop file in the goal's own folder, under
 `.agent-workflow/goals/<goal id>/runs/`, which git already ignores.
 
-Not built yet: the loop that starts sessions and calls `decide()`, any
-command-line option, `waiting.md`, and delivering your reply to the session that
-asked. When the loop is built, it must:
+## The loop
 
-- find the goal again and check its workspace before each step. The reader does
-  not check that the folder and branch are still the goal's own, which `goals check`
-  does, and the engine's pick of goal in a folder can change between steps;
-- save where the run began in the goal's log (the `since_event` from
-  `event_offset`) in the run's ledger, so a resumed run counts failed reviews from
-  the same place. The ledger has no field for it yet;
-- decide who clears a `STOP` file left from an earlier run when a new run starts,
-  so an old request neither stops a new run at once nor is lost;
-- never fork or turn itself into a background process after taking the lock: the
-  lock holds the pid of the process that took it, and a child with another pid
-  would make it look dead and open to takeover.
+The third piece, `src/goals/run_loop.py`, runs the steps. `run_loop` takes the
+folder, an agent, a run id, the caps, a clock and a source of session ids, and
+returns a `RunResult`: the final decision, the final ledger and the exit code. The
+agent is any function that takes a `StepRequest` and returns a `StepOutcome`. The
+real Claude Code and Codex adapters are not built, so today only the tests' scripted
+fake drives it. Nothing in `src/goals/` calls the loop, and no command-line option
+starts it. Every time and session id comes from what is passed in, so the same
+script, caps, clock and ids give the same ledger file, byte for byte.
+
+Files, all in the goal's `runs/` folder:
+
+| File | What it is |
+|---|---|
+| `runner.lock` | The lock: one run at a time per goal. |
+| `STOP` | A stop request, per goal. |
+| `<run id>/ledger.json` | The run's ledger. Starting again with the same run id resumes the run. |
+| `<run id>/step-0001/` | An empty folder the loop makes for step 1's own records; one per step. |
+
+The order of work:
+
+1. Check that `GOALS_UNATTENDED` is set in the loop's own process, the run id and
+   any allotment given; find the goal and check its workspace. A run refused here
+   writes nothing.
+2. Take the lock. Load the run's ledger, or create it when there is none. A new run
+   needs caps, and it saves where it began in the goal's log (`log_start`, the log's
+   length then), so a resumed run counts failed reviews from the same place. Caps
+   are fixed when a run is created: a start with other caps is refused, and a start
+   with none uses the saved ones. A `log_start` past the end of the log is refused.
+   A start refused here writes no file, but it may leave an empty `runs/` folder:
+   taking the lock makes that folder.
+3. Charge a step that a crash left open its whole allotment, and save.
+4. Before each step: check the lock is still this run's; the stop file; find the
+   goal again and check its workspace; read the goal; decide. Then record the step
+   as started and save, before the agent runs; run the agent; close the step with
+   the figures it reported and save, before the goal is read, so a read that fails
+   cannot lose what the step spent; read the goal; update the stall count and failed
+   reviews and save; decide with the step's outcome.
+5. At the end: save the ledger with why the run ended (`stop_reason`); if the run
+   ended on the stop file and that save worked, remove the file; give the lock back.
+
+**The lock** is read again before each step and before every save. If it no longer
+holds this run's record, because someone removed it by hand or another run took it,
+the run ends with exit 5 and writes nothing more, not even its final ledger or the
+stop file: another run may own the ledger now. Checking before every save, not only
+before a step, matters when the lock is taken while a step runs: the step's closing
+save would otherwise write over the other run's ledger.
+
+**The workspace check.** Before each step the loop runs the check `goals check`
+starts with, `claim_worktree` in `src/goals/runtime.py`: the goal's folder must
+still exist, and a goal on a git branch must still have that branch checked out.
+That check writes nothing. It reads the goal's log and asks git for the repository
+root and the current branch. `goals check` as a whole also writes the goal's
+dashboard, so the loop calls only `claim_worktree`. A folder moved or a branch
+switched ends the run before the next step, so the agent is not sent into commands
+that would fail. If the goal's folder is gone, the loop does not make it again to
+save the ledger; the reason says the ledger was not saved.
+
+**Unattended.** Each step gets a new session id, and two environment additions in
+its request: `GOALS_RUNNER_STEP=1`, so the reply hook records nothing the runner
+types, and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
+check that was never run (a manual one) or that always passes does not count, and
+the first phase cannot be accepted without your yes on record. The loop reads the
+goal between steps, so it must read it the way its agents do: it does not start
+unless `GOALS_UNATTENDED` is set in its own process. It never sets it, and never
+changes its own environment; the command that starts the loop will set it. Today
+the setting does not change who the goal waits on, only what the engine accepts. A
+test reads a goal whose first phase has no yes from you both ways, at five points,
+and gets the same state each time; only accepting that phase differs. Requiring the
+setting keeps the two reads from drifting apart if that changes.
+
+**Allotments.** The prompt is `/goals:next` for every step. The caller may give the
+first step of a start another prompt; whether that helps is not known yet. A step
+may spend all the run has left under its money cap and its token cap (none for a
+kind with no cap), unless the caller gives a share, which is cut to what is left.
+There is no default share and no new limit number. A step's clock is
+`step_minutes`, cut to the active time left. Because a step cut off by a crash is
+charged its whole allotment, a crash charges everything the run had left, and the
+run ends at its cap the next time it starts. A per-step share would avoid that,
+but it is a number the owner must choose; a later slice may add one.
+
+**The stop file** is checked before each step and right after one. The run that
+honours it ends with exit 130. It removes the file only after its final ledger is
+saved, so the next start is not stopped at once; if that save fails, the file stays
+and the reason says so. A run that ends for any other reason, Ctrl-C included,
+leaves the file in place, and the next start honours it. A stop file left from
+before is honoured the same way when a run starts.
+
+**Ctrl-C** while the agent runs ends the run as stopped, exit 130. The ledger is
+saved with a reason saying which step was left open, and the next start charges
+that step its whole allotment. Nothing else that ends the process is caught.
+
+**Failures.** Every expected failure ends the run with exit 5 and a plain reason,
+never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found or its
+workspace is wrong, a git command fails, the goal's log cannot be read (any error
+while reading it, such as a log the engine cannot replay), the ledger is damaged or
+does not fit the goal's log, the caps are bad or differ from the saved ones,
+another run holds the lock or it was lost, a save fails, the clock or the session id
+source gives anything but a non-empty text (the clock is checked before the lock is
+taken), or the agent raises or returns something that is not a good step outcome:
+text for its state, text or nothing for its session id and detail, a whole number or
+nothing for its tokens, and no figure too big to use. An agent that fails like that
+leaves its step open, and the next start charges it its whole allotment, never also
+what a bad outcome said. If the lock cannot be given back, the run ends with exit 5
+too; the reason gives the run's own reason and the error, and the saved ledger keeps
+the run's own reason.
+
+**Starting again** on the same run id, after each kind of end:
+
+| The run ended with | The next start |
+|---|---|
+| 0, done | Reports done at once. No step runs. |
+| 2, needs you | Still needs you, at once, unless the goal changed: once the question is answered and closed, it goes on. |
+| 3, a cap | Stops at the cap again at once. A saved run's caps cannot be raised: start a new run id with new caps. |
+| 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
+| 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first, which with the default allotment reaches the cap. |
+| 130, stopped by the stop file | Goes on: the run that stopped saved its ledger with nothing left open and removed the stop file. |
+| 130, stopped by Ctrl-C | Ends at the cap (exit 3). Ctrl-C left a step open, and the next start charges it its whole allotment, which with no per-step share is everything that was left. |
+| 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
+
+**Not tested, because this slice cannot do it:** stopping a step while it runs; the
+live reply flow, where your answer reaches the session that asked; and the check
+that the plugin and its hooks are installed, since the session starter has no state
+for a missing plugin yet. They belong to the slice that adds the command line and
+the real adapter.
+
+Not built yet: the command line, the real Claude Code and Codex adapters,
+`waiting.md`, telling you when a run needs you, delivering your reply to the
+session that asked, the default limit numbers, and stopping a step while it runs.
+When the command line is built, it must never fork or turn itself into a background
+process after the loop takes the lock: the lock holds the pid of the process that
+took it, and a child with another pid would make it look dead and open to takeover.
+
+**The real adapter must** (for the slice that adds it):
+
+- Report cost 0.0 for a session that never started (no init record) when it knows
+  that. A missing cost is charged the step's whole allotment, so otherwise a start
+  failure burns the cap: exit 5, then exit 3 at the next start.
+- Supply token figures before a token-only cap is useful. The session starter
+  reports none, and a missing figure is charged the whole allotment, so a token-only
+  cap ends a run after one step.
+- Derive or require a money allotment under a token-only cap, and a clock when the
+  caps set no `step_minutes`. The loop gives no money allotment without a money cap,
+  and a clock only when `step_minutes` is set; the session starter needs both.
+- Merge `StepRequest.env` over the process environment, never pass it alone.
+- Not count on `GOALS_ENFORCE`, `GOALS_MAX_TOKENS` or `GOALS_MAX_PHASE_ATTEMPTS`
+  being set on a step: the loop sets none of them. Whether steps get them is decided
+  later, with the limit numbers.
+- Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
+  session that asked. Every loop step carries that variable, so the reply hook
+  records nothing in it. Until that step exists, a goal waiting on your yes ends the
+  run with exit 2.
+- Expect a run whose agent never asks you and never gets the first phase accepted
+  to step until its money cap, unless a stall limit is set. The stall limit is a
+  number for the owner to choose.
+- Expect the tool to overshoot the budget it is given by up to one turn. A crash
+  then loses that excess, since an interrupted step is charged its allotment.
+- Expect a session to outlive a loop that is killed hard: it runs in its own process
+  group. The next start takes the dead lock over but does not stop that session.
 
 ## Today's `goals run` and the planned autopilot
 
@@ -185,21 +336,24 @@ flowchart LR
     today["goals run<br/>cli.py run"]
     plan["mode_a.build_mode_a_plan"]
     text["Prints the next instruction<br/>for you or the agent to paste"]
-    auto["PLANNED: unattended autopilot"]
+    auto["PLANNED: unattended autopilot<br/>command line and agent adapters"]
+    loop["run_loop.py<br/>BUILT, nothing calls it yet"]
     starter["runner/claude.py<br/>BUILT, bench only"]
     env["PLANNED: sets GOALS_RUNNER_STEP<br/>on the sessions it starts"]
     hook["Reply hook records nothing<br/>while it is set, BUILT"]
     gate["GOALS_UNATTENDED proof rules<br/>BUILT"]
     stop["GOALS_ENFORCE Stop gate and caps<br/>BUILT"]
     today --> plan --> text
+    auto -.-> loop
     auto -.-> starter
     auto -.-> env -.-> hook
     auto -.-> gate
     auto -.-> stop
 ```
 
-The dashed arrows are planned connections. Today nothing sets
-`GOALS_RUNNER_STEP`, and nothing in `src/goals/` imports `runner/claude.py`.
+The dashed arrows are planned connections. The loop puts `GOALS_RUNNER_STEP=1` and
+`GOALS_UNATTENDED=1` in each step's request, but no adapter passes them to a session
+yet, and nothing in `src/goals/` imports `runner/claude.py`.
 
 ## Tests
 
@@ -212,6 +366,13 @@ The dashed arrows are planned connections. Today nothing sets
   file. `tests/test_run_lock.py` and `tests/test_run_stop.py` test the lock and
   the stop file; a few lock tests start small Python processes that take the lock,
   never an agent.
+- `tests/test_run_loop.py` tests the loop on real goals in temp folders, driven by
+  a scripted fake agent that may call the engine (record a decision, ask you, fail
+  a review, accept a phase). It covers each cap, each kind of end and starting
+  again after it, the failures that end a run with exit 5, a goal log damaged five
+  ways, a lock removed or taken mid-step, Ctrl-C, crashes at three points in a step,
+  and one run in a child process that is killed mid-step and then resumed. No model
+  and no agent process.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -228,10 +389,11 @@ The dashed arrows are planned connections. Today nothing sets
 | Report | `bench/report.py` | `main`, `render` |
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending` |
 | Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
-| Decision core | `src/goals/runner/decide.py` | `decide`, `after_step`, `Decision` |
+| Decision core | `src/goals/runner/decide.py` | `decide`, `after_step` (`close_with_outcome`, `count_progress`), `Decision` |
 | Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |
 | Run lock | `src/goals/runner/lock.py` | `acquire_lock`, `hold_lock`, `release_lock` |
 | Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |
+| Run loop | `src/goals/run_loop.py` | `run_loop`, `StepRequest`, `RunResult` |
 | `goals run` today | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |

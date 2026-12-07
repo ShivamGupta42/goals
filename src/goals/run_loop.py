@@ -1,0 +1,589 @@
+"""The loop of an unattended run: start agent steps one after another until a rule says stop.
+
+    result = run_loop(folder, agent, run_id="r1", caps=Caps(money_usd=5.0),
+                      clock=..., new_session_id=...)
+    raise SystemExit(result.exit_code)
+
+Nothing in `goals` calls it yet, and no command-line option starts it. The agent is
+any callable that takes a `StepRequest` and returns a `decide.StepOutcome`; the real
+Claude Code and Codex adapters come in a later slice. Every time and session id comes
+from the `clock` and `new_session_id` passed in, never from this module, so the same
+agent, caps, clock and ids give the same ledger file, byte for byte.
+
+Where a run keeps its files, in the goal's own folder (`.agent-workflow/goals/<goal id>/`,
+which git already ignores):
+
+    runs/runner.lock               the lock: one run at a time per goal
+    runs/STOP                      a stop request, per goal
+    runs/<run id>/ledger.json      the run's ledger
+    runs/<run id>/step-0001/       an empty folder for step 1's own records, and so on
+
+Starting a run again with the same run id resumes it. A new run id starts a new run,
+with new caps, counting from where the goal's log is then.
+
+The order of work:
+
+1. Check that `GOALS_UNATTENDED` is set here (see below), the run id and any
+   allotment given; find the goal (`find_goal`) and check its workspace. A run
+   refused here writes nothing.
+2. Take the goal's lock (`hold_lock`). Then load the run's ledger, or create it when
+   there is none: a new run needs caps, and its `log_start` is the goal log's length
+   now. Caps are fixed when the run is created: a start with other caps is refused, a
+   start with none uses the saved ones. A `log_start` past the end of the log is
+   refused. None of these refusals writes a file, but one may leave an empty `runs/`
+   folder behind: taking the lock makes it.
+3. Charge a step that a crash left open its whole allotment (`charge_interrupted`),
+   forget why the run last ended, and save.
+4. Before each step: the stop file, then find the goal again and check its workspace,
+   read it, and `decide`. A step: `start_step` and save, before the agent runs; run
+   the agent; close the step with the figures it reported and save, before the goal
+   is read, so a read that fails cannot lose what it spent; read the goal; update the
+   stall count and failed reviews and save; `decide` with the step's outcome. Any
+   error while reading the goal (a log the engine cannot replay raises `KeyError`,
+   say) ends the run with exit 5 and a reason.
+5. At the end: save the ledger with `stop_reason`; when the run stopped on a stop
+   file and that save worked, remove it, so the next start is not stopped at once;
+   give the lock back.
+
+The lock is read again before each step and before every save. When it no longer
+holds this run's record (removed by hand, or taken by another run), the run ends at
+once with exit 5 and writes nothing more, not even its final ledger or the stop file:
+another run may own the ledger now. It does not give back a lock that is not its own.
+
+The workspace check is the first thing `goals check` does: `runtime.claim_worktree`.
+The goal's folder must still exist, and a goal on a git branch must still have that
+branch checked out. It writes nothing: it reads the goal's log and asks git two
+questions (`rev-parse --show-toplevel`, `branch --show-current`). `goals check` goes on
+to write the goal's dashboard, so the loop calls only `claim_worktree`. A folder moved
+or a branch switched ends the run before the next step, instead of sending the agent
+into commands that fail.
+
+Unattended. Every step's request carries `GOALS_RUNNER_STEP=1` (the reply hook then
+records nothing the runner types) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`):
+with nobody watching, the engine is stricter. A check that was never run (a manual
+one) or that always passes does not count, and the first phase cannot be accepted
+without the person's yes on record. The loop reads the goal between steps, so it must
+read it the way its agents do: it does not start unless `GOALS_UNATTENDED` is set in
+its own process. It never sets it, nor changes its environment in any way; the
+command that starts it will. Today the setting does not change who the goal waits
+on, only what the engine accepts; requiring it keeps the two reads from drifting
+apart if that changes.
+
+Allotments. A step may spend all the run has left under its money cap and its token
+cap (None for a kind with no cap), unless the caller passes its own allotment, which
+is cut to what is left. A step's clock is `step_minutes`, cut to the active time
+left; None when the caps set no `step_minutes`. A step cut off by a crash is charged
+its whole allotment, so a crash charges everything the run had left, and the run ends
+at its cap the next time it starts. A per-step share would avoid that, but it is a
+number the owner must choose; a later slice may add one.
+
+A stop file is checked before each step and right after one. The run that honours it
+ends with exit 130 and removes it only after its final ledger is saved; if that save
+fails, the file stays and the reason says so. A run that ends for any other reason
+(Ctrl-C included) leaves a stop file in place, and the next start honours it. A stop
+file left from before is honoured the same way when a run starts.
+
+Every expected failure ends the run with exit 5 (kind `agent_error`) and a plain
+reason, never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found
+or its workspace is wrong, a git command fails, the ledger is damaged or does not fit
+the goal's log, the caps are bad or differ from the saved ones, another run holds the
+lock, a save fails, the clock or the session id source gives anything but a non-empty
+text (the clock is checked before the lock is taken, since the lock keeps the time),
+or the agent raises or returns something other than a good `StepOutcome`: its state
+must be text, its session id and detail text or None, its tokens a whole number or
+None, and no figure a whole number too big for a float. An agent that fails like that
+leaves its step open, so the next start charges it its whole allotment and never also
+what a bad outcome said. When saving a step as started
+fails, the step was never recorded, so its agent does not run. If the lock cannot be
+given back, the run ends with exit 5 too, and the reason gives both the run's own
+reason and the error; the saved ledger keeps the run's own reason.
+
+Ctrl-C while the agent runs (`KeyboardInterrupt` from the agent call) ends the run as
+stopped, exit 130: the ledger is saved with a reason saying the step was left open,
+and the next start charges that step its whole allotment. Nothing else that ends the
+process, such as `SystemExit`, is caught; the lock is still given back on the way out.
+
+The folder is made absolute first, so the agent and its log folder get absolute paths.
+A step's log folder is made without its parents, so a goal folder that is gone is not
+made again.
+
+Not tested here, because nothing can do it yet: stopping a step while it runs, a
+reply from the person delivered to the session that asked, and the check that the
+plugin and its hooks are installed (the session starter has no state for that yet).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+
+from goals.gates import UNATTENDED_ENV, unattended_run
+from goals.run_state import event_offset, find_goal, read_run_state
+from goals.runner.decide import (
+    EXIT_AGENT_ERROR,
+    EXIT_STOPPED,
+    Decision,
+    RunState,
+    StepOutcome,
+    close_with_outcome,
+    count_progress,
+    decide,
+)
+from goals.runner.ledger import (
+    Caps,
+    Ledger,
+    charge_interrupted,
+    load_ledger,
+    save_ledger,
+    start_step,
+)
+from goals.runner.lock import (
+    LOCK_NAME,
+    TAKEOVER_NAME,
+    LockError,
+    LockOwner,
+    hold_lock,
+    read_lock,
+)
+from goals.runner.stop import STOP_NAME, clear_stop, stop_requested
+from goals.runtime import claim_worktree
+from goals.storage import GoalsError
+
+#: The prompt of every step, unless the caller gives the first step of a start another.
+NEXT_PROMPT = "/goals:next"
+#: Set in every step's environment, so the reply hook records nothing the runner types.
+#: The same name as `agent_hooks.RUNNER_STEP_ENV`, written out: views do not import hooks.
+RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
+RUNS_FOLDER = "runs"
+LEDGER_NAME = "ledger.json"
+
+_RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+#: Names a run's folder may not take, in any case: on a file system that ignores case,
+#: a run named "stop" would be the stop file.
+_TAKEN = {name.lower() for name in (STOP_NAME, LOCK_NAME, TAKEOVER_NAME)}
+#: What an expected failure raises: the engine's errors, a bad or damaged value, the
+#: file system, a git command that fails (the workspace check asks git with check=True).
+#: Anything else is a bug and is raised.
+_FAILURES = (GoalsError, ValueError, OSError, subprocess.SubprocessError)
+_STOPPED = Decision("stopped", "stopped by you", EXIT_STOPPED)
+
+
+class _LockLost(Exception):
+    """The goal's lock no longer holds this run's record. Another run may own the ledger
+    now, so the run writes nothing more: not the ledger, not the stop file."""
+
+
+@dataclass(frozen=True)
+class StepRequest:
+    """What the loop hands the agent for one step."""
+
+    number: int  # the step's number in the run, from 1
+    prompt: str
+    folder: Path  # where the agent works: the folder the run was started in
+    session_id: str  # a new id for every step, from the loop's id source
+    allotment_usd: float | None  # the most the step may spend; None: money has no cap
+    allotment_tokens: int | None  # likewise for tokens
+    seconds: float | None  # the step's clock; None when the caps set no step_minutes
+    log_folder: Path  # an empty folder the loop made for this step's own records
+    env: dict[str, str] = field(default_factory=dict)  # added to the agent's environment
+
+
+#: The agent: runs one step and says how it ended. Anything it raises ends the run.
+Agent = Callable[[StepRequest], StepOutcome]
+
+
+@dataclass(frozen=True)
+class RunResult:
+    decision: Decision  # why the run ended; never "continue"
+    ledger: Ledger | None  # None when the run did not start
+    ledger_path: Path | None  # None when no goal was found
+
+    @property
+    def exit_code(self) -> int:
+        code = self.decision.exit_code
+        return EXIT_AGENT_ERROR if code is None else code
+
+
+def run_loop(
+    folder: Path,
+    agent: Agent,
+    *,
+    run_id: str,
+    caps: Caps | None,
+    clock: Callable[[], str],
+    new_session_id: Callable[[], str],
+    goal_id: str | None = None,
+    first_prompt: str = NEXT_PROMPT,
+    allotment_usd: float | None = None,
+    allotment_tokens: int | None = None,
+) -> RunResult:
+    """Run the goal in `folder` step by step until a rule says stop, and say why it stopped.
+
+    `caps` are required for a new run; None resumes a saved run with its own caps.
+    `first_prompt` is the prompt of the first step this call runs, resumed or not;
+    whether anything but `/goals:next` serves better there is not known yet. The
+    allotments, when given, are each step's share, cut to what the caps leave; by
+    default a step may spend all that is left. See the module notes for the order of
+    work, the files, and what each failure does.
+    """
+    folder = Path(os.path.abspath(folder))  # the agent and its log folder get absolute paths
+    try:
+        if not unattended_run():
+            raise ValueError(
+                f"set {UNATTENDED_ENV}=1 in this process's environment first. Its agents run "
+                "unattended, and the loop must read the goal between steps the same way they "
+                "do; the loop does not set it itself")
+        _check_run_id(run_id)
+        _check_allotment("money", allotment_usd, whole=False)
+        _check_allotment("token", allotment_tokens, whole=True)
+        if caps is not None:
+            caps.validate()
+        with _reading_the_goal():
+            goal_dir = find_goal(folder, goal_id)
+            claim_worktree(folder)
+        started_at = _check_time(clock())  # before the lock, which keeps it
+    except _FAILURES as exc:
+        return RunResult(_not_started(exc), None, None)
+    run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
+               new_session_id=new_session_id, first_prompt=first_prompt,
+               allotment_usd=allotment_usd, allotment_tokens=allotment_tokens)
+    result: RunResult | None = None
+    try:
+        with hold_lock(run.runs, started_at=started_at) as mine:
+            result = run.go(caps, mine)
+    except LockError as exc:
+        return RunResult(_not_started(exc), None, run.path)
+    except OSError as exc:  # giving the lock back failed; the run itself caught its own
+        if result is None:
+            raise
+        reason = f"{result.decision.reason}; giving the lock back failed: {exc}"
+        return replace(result, decision=_error(reason))
+    return result
+
+
+@dataclass
+class _Run:
+    folder: Path
+    goal_dir: Path
+    run_id: str
+    agent: Agent
+    clock: Callable[[], str]
+    new_session_id: Callable[[], str]
+    first_prompt: str
+    allotment_usd: float | None
+    allotment_tokens: int | None
+    ledger: Ledger | None = None  # what the run knows; saved after each change
+    where: str = "starting"  # what the run was doing, for the reason of a failure
+    mine: LockOwner | None = None  # the lock record this run wrote
+    ended_on_stop_file: bool = False
+
+    @property
+    def runs(self) -> Path:
+        return self.goal_dir / RUNS_FOLDER
+
+    @property
+    def path(self) -> Path:
+        return self.runs / self.run_id / LEDGER_NAME
+
+    def go(self, caps: Caps | None, mine: LockOwner) -> RunResult:
+        """The run, once it holds the lock."""
+        self.mine = mine
+        try:
+            ledger = replace(charge_interrupted(self._open(caps)), stop_reason=None)
+            self._save(ledger)
+        except (*_FAILURES, _LockLost) as exc:
+            return RunResult(_not_started(exc), None, self.path)
+        self.ledger = ledger
+        try:
+            decision = self._steps()
+        except _LockLost as exc:
+            return RunResult(_error(f"{self.where}: {exc}"), self.ledger, self.path)
+        except _FAILURES as exc:
+            decision = _error(f"{self.where}: {exc}")
+        return self._end(decision)
+
+    def _open(self, caps: Caps | None) -> Ledger:
+        """The run's ledger: the saved one, or a new one. Raises ValueError to refuse."""
+        if not os.path.lexists(self.path):  # a broken link is refused below, not replaced
+            if caps is None:
+                raise ValueError("a new run needs caps: at least a money or a token cap")
+            with _reading_the_goal():
+                return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
+        try:
+            ledger = load_ledger(self.path)
+        except (ValueError, OSError, RecursionError) as exc:
+            raise ValueError(f"the run's ledger {self.path} cannot be used: "
+                             f"{_ledger_problem(exc)}") from exc
+        if caps is not None and caps != ledger.caps:
+            changed = ", ".join(f"{f.name}: {getattr(ledger.caps, f.name)!r} saved, "
+                                f"{getattr(caps, f.name)!r} given" for f in fields(Caps)
+                                if getattr(ledger.caps, f.name) != getattr(caps, f.name))
+            raise ValueError(f"a run's caps are fixed when it is created, and these differ "
+                             f"({changed}). Start it again with no caps to use its own, or "
+                             "start a new run under another run id.")
+        with _reading_the_goal():
+            size = event_offset(self.goal_dir)
+        if ledger.log_start > size:
+            raise ValueError(f"the run began at event {ledger.log_start} of the goal's log, but "
+                             f"the log holds {size} events now: the ledger {self.path} does not "
+                             "belong to this goal's log")
+        return ledger
+
+    def _steps(self) -> Decision:
+        """Step after step until a decision other than continue. Raises on a failure."""
+        prompt = self.first_prompt
+        while True:
+            number = self.ledger.steps + 1
+            self.where = f"checking the lock before step {number}"
+            self._check_lock()
+            if stop_requested(self.runs):
+                self.ended_on_stop_file = True
+                return _STOPPED
+            self.where = f"checking the goal before step {number}"
+            self._check_goal()
+            before = self._read()
+            decision = decide(self.ledger, before, False)
+            if decision.exit_code is not None:
+                return decision
+            self.where = f"starting step {number}"
+            request = self._start(number, before, prompt)
+            prompt = NEXT_PROMPT
+            try:
+                outcome = self.agent(request)
+                problem = _outcome_problem(outcome)
+                if problem:
+                    raise TypeError(problem)
+            except KeyboardInterrupt:
+                return Decision("stopped", f"interrupted by you (Ctrl-C) during step {number}; "
+                                f"step {number} is left open and is charged its whole "
+                                "allotment when the run starts again", EXIT_STOPPED)
+            except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
+                return _error(f"the agent failed in step {number} ({type(exc).__name__}: "
+                              f"{exc}); the step stays open and is charged its whole "
+                              "allotment when the run starts again")
+            # What the step spent is known now: save it before the goal is read, so a
+            # read that fails cannot lose it. Kept even if the save fails, for the end.
+            self.where = f"saving step {number}"
+            self.ledger = close_with_outcome(self.ledger, outcome)
+            self._save(self.ledger)
+            self.where = f"reading the goal after step {number}"
+            after = self._read()
+            self.where = f"saving step {number}"
+            self.ledger = count_progress(self.ledger, before, after, outcome)
+            self._save(self.ledger)
+            stop = stop_requested(self.runs)
+            decision = decide(self.ledger, after, stop, outcome)
+            self.ended_on_stop_file = stop  # a stop request wins over every other rule
+            if decision.exit_code is not None:
+                return decision
+
+    def _check_goal(self) -> None:
+        """Find the goal again and check its workspace, as before the first step."""
+        with _reading_the_goal():
+            found = find_goal(self.folder, self.goal_dir.name)
+            if found != self.goal_dir:
+                raise GoalsError(f"{self.folder} now leads to the goal folder {found}, not to "
+                                 f"{self.goal_dir}")
+            claim_worktree(self.folder)
+
+    def _read(self) -> RunState:
+        if not self.goal_dir.is_dir():
+            raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
+                             "removed")
+        with _reading_the_goal():
+            return read_run_state(self.goal_dir, since_event=self.ledger.log_start)
+
+    def _start(self, number: int, before: RunState, prompt: str) -> StepRequest:
+        """Record the step as started and save it; only then is it handed to the agent."""
+        ledger, caps = self.ledger, self.ledger.caps
+        usd = _allotment(self.allotment_usd, caps.money_usd, ledger.spent_usd)
+        tokens = _allotment(self.allotment_tokens, caps.tokens, ledger.tokens_used)
+        session_id = self.new_session_id()
+        if not isinstance(session_id, str) or not session_id:
+            raise ValueError(f"the session id source gave {_short(session_id)}; a step needs a "
+                             "non-empty text id")
+        started_at = _check_time(self.clock())
+        log_folder = self.runs / self.run_id / f"step-{number:04d}"
+        log_folder.mkdir(exist_ok=True)  # no parents: a goal folder that is gone stays gone
+        started = start_step(ledger, session_id=session_id, phase_id=before.phase_id,
+                             started_at=started_at, allotment_usd=usd,
+                             allotment_tokens=tokens)
+        self._save(started)  # if this fails, the step was never recorded and does not run
+        self.ledger = started
+        return StepRequest(number=number, prompt=prompt, folder=self.folder,
+                           session_id=session_id, allotment_usd=usd, allotment_tokens=tokens,
+                           seconds=_step_clock(caps, ledger.active_seconds),
+                           log_folder=log_folder,
+                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"})
+
+    def _check_lock(self) -> None:
+        """Raise _LockLost unless the goal's lock still holds this run's record."""
+        try:
+            held = read_lock(self.runs)
+        except LockError as exc:
+            raise _LockLost(f"the goal's lock was taken or damaged ({exc}); another run may "
+                            "own the ledger now, so this run wrote nothing more") from exc
+        if held != self.mine:
+            what = "removed" if held is None else f"taken by pid {held.pid} on {held.host}"
+            raise _LockLost(f"the goal's lock was {what} while this run held it; another run "
+                            "may own the ledger now, so this run wrote nothing more")
+
+    def _save(self, ledger: Ledger) -> None:
+        # save_ledger makes missing folders; a goal folder that was moved must not be made again.
+        if not self.goal_dir.is_dir():
+            raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
+                             "removed")
+        self._check_lock()  # never write a ledger another run may own
+        save_ledger(ledger, self.path)
+
+    def _end(self, decision: Decision) -> RunResult:
+        """Save why the run ended; then, only if that worked, remove a stop file it ended on."""
+        reason = decision.reason
+        self.ledger = replace(self.ledger, stop_reason=decision.reason)
+        try:
+            self._save(self.ledger)
+            saved = True
+        except (*_FAILURES, _LockLost) as exc:
+            saved = False
+            reason += f"; the ledger was not saved: {exc}"
+        if self.ended_on_stop_file and not saved:
+            reason += ("; the stop file was left in place, since the ledger saying why the run "
+                       "stopped was not saved")
+        elif self.ended_on_stop_file:
+            try:
+                clear_stop(self.runs)
+            except OSError as exc:
+                reason += (f"; the stop file could not be removed, so the next start would "
+                           f"stop at once: remove it by hand ({exc})")
+        return RunResult(replace(decision, reason=reason), self.ledger, self.path)
+
+
+@contextmanager
+def _reading_the_goal() -> Iterator[None]:
+    """Around every read of the goal: an error of a kind the run does not expect becomes a
+    GoalsError, so a log of a shape the engine cannot replay (it raises KeyError, say) ends
+    the run with a reason, not a traceback. The only broad catch in the loop."""
+    try:
+        yield
+    except subprocess.CalledProcessError as exc:  # its own text differs between Pythons
+        command = (" ".join(str(part) for part in exc.cmd)
+                   if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd))
+        said = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+        raise GoalsError(f"a command it ran failed with exit code {exc.returncode}: {command}"
+                         + (f" ({said})" if said else "")) from exc
+    except UnicodeDecodeError as exc:
+        raise GoalsError("the goal's log could not be read: a file it reads is not UTF-8 "
+                         "text") from exc
+    except _FAILURES:
+        raise
+    except RecursionError as exc:  # Python's own words for it differ between versions
+        raise GoalsError("the goal's log could not be read: it is nested too deeply to "
+                         "read") from exc
+    except Exception as exc:  # noqa: BLE001 - see above
+        raise GoalsError(f"the goal's log could not be read: {type(exc).__name__}: {exc}") from exc
+
+
+def _ledger_problem(exc: BaseException) -> str:
+    """Why a saved ledger cannot be used, in the loop's own words where Python's own differ
+    between versions; the ledger module's own reasons and the system's are kept."""
+    if isinstance(exc, RecursionError):
+        return "it is nested too deeply to read"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"it is not valid JSON (line {exc.lineno}, column {exc.colno})"
+    if isinstance(exc, UnicodeDecodeError):
+        return "it is not UTF-8 text"
+    return str(exc)
+
+
+def _outcome_problem(outcome: object) -> str | None:
+    """What is wrong with what the agent returned, or None. Checked before anything uses it:
+    a value that is not text or a usable number could not be saved, or could not even be
+    compared with a cap (a whole number too big for a float raises OverflowError)."""
+    if not isinstance(outcome, StepOutcome):
+        return f"it returned {_short(outcome)}, not a StepOutcome"
+    if not isinstance(outcome.state, str):
+        return f"its outcome's state {_short(outcome.state)} is not text"
+    for name in ("session_id", "detail"):
+        value = getattr(outcome, name)
+        if value is not None and not isinstance(value, str):
+            return f"its outcome's {name} {_short(value)} is not text"
+    tokens = outcome.tokens
+    if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)
+                               or not _fits_a_float(tokens)):
+        return f"its outcome's tokens {_short(tokens)} is not a whole number of a usable size"
+    for name in ("cost_usd", "seconds"):
+        value = getattr(outcome, name)
+        if isinstance(value, int) and not _fits_a_float(value):
+            return f"its outcome's {name} {_short(value)} is too big for any number"
+    return None
+
+
+def _fits_a_float(value: int) -> bool:
+    try:
+        float(value)
+    except OverflowError:
+        return False
+    return True
+
+
+def _short(value: object) -> str:
+    text = repr(value)
+    return text if len(text) <= 40 else text[:37] + "..."
+
+
+def _check_time(value: object) -> str:
+    """A time from the clock: the lock and the ledger keep it as text."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"the clock gave {_short(value)}; a run needs the time as text")
+    return value
+
+
+def _allotment(given: float | None, cap: float | None, used: float) -> float | None:
+    """A step's allotment of one kind: what the cap leaves, or the share given, cut to it."""
+    if cap is None:
+        return given
+    left = max(cap - used, 0)
+    return left if given is None else min(given, left)
+
+
+def _step_clock(caps: Caps, active_seconds: float) -> float | None:
+    if caps.step_minutes is None:
+        return None
+    seconds = caps.step_minutes * 60.0
+    if caps.active_hours is not None:
+        seconds = min(seconds, max(caps.active_hours * 3600.0 - active_seconds, 0.0))
+    return seconds
+
+
+def _check_run_id(run_id: object) -> None:
+    if (not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
+            or run_id.lower() in _TAKEN):
+        raise ValueError(f"a run id is 1 to 64 letters, digits, dots, dashes or underscores, "
+                         f"starts with a letter or digit, and is not {STOP_NAME} or "
+                         f"{LOCK_NAME}; got {run_id!r}")
+
+
+def _check_allotment(kind: str, value: object, *, whole: bool) -> None:
+    if value is None:
+        return
+    number = (not isinstance(value, bool)
+              and isinstance(value, int if whole else (int, float))
+              and math.isfinite(value) and value > 0)
+    if not number:
+        raise ValueError(f"a step's {kind} allotment, when given, must be a "
+                         f"{'whole ' if whole else ''}number above zero; got {value!r}")
+
+
+def _error(reason: str) -> Decision:
+    return Decision("agent_error", reason, EXIT_AGENT_ERROR)
+
+
+def _not_started(exc: Exception) -> Decision:
+    return _error(f"the run did not start: {exc}")
