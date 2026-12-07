@@ -958,9 +958,9 @@ _UNATTENDED_PANEL = "Unattended run (--unattended)"
     "disposable copy. A new goal's first "
     "phase needs your yes, so a first run stops there (exit 2): answer in an attended "
     "session, then --resume.\n\n"
-    "Exit codes: 0 done, 1 refused before any session, 2 needs you, 3 a limit was reached, "
-    "4 stuck, 5 an agent or tool error, 130 stopped. A command line Typer cannot parse also "
-    "exits 2.",
+    "Exit codes: 0 the goal is done; 1 refused before any session started; 2 the goal "
+    "waits for you; 3 a limit was reached; 4 the run is stuck; 5 the agent or the tool failed; "
+    "130 you stopped it. A command line Typer cannot parse also exits 2.",
 )
 def run(
     adapter: ModeAAdapter = typer.Option(
@@ -1012,7 +1012,7 @@ def run(
     ),
     max_stalled_steps: Optional[int] = typer.Option(
         None, "--max-stalled-steps", rich_help_panel=_UNATTENDED_PANEL,
-        help=f"Give up after this many steps in a row with no phase accepted (a step that "
+        help=f"Give up when this many consecutive steps get no phase accepted (a step that "
         f"records nothing counts twice). Default {_DEFAULT['max_stalled_steps']:g}.",
     ),
     step_share: Optional[float] = typer.Option(
