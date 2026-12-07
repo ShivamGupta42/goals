@@ -672,9 +672,10 @@ goals run --status [--run-id ID]                             # read-only
   `ANTHROPIC_MODEL`.
 
 **During the run.** The command prints a warning to stderr that this is not a sandbox
-(allowing `python` already allows any code; use a throwaway copy of a repository you
-would not hand to a stranger; the work stays on the goal's branch, the run itself
-pushes nothing, and you merge it), and how to reach the run from a second terminal. It sets `GOALS_UNATTENDED=1` in its own
+(allowing `python` already allows any code; for any project whose files you would not
+give to someone you do not know, use a disposable copy; its changes land on the goal's
+own branch for you to review and merge, and the run itself pushes nothing), and how to
+reach the run from a second terminal. It sets `GOALS_UNATTENDED=1` in its own
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
 `recover` to the loop. Only the first signal acts; later ones are remembered and

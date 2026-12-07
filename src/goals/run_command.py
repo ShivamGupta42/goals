@@ -789,10 +789,10 @@ Warning: an unattended run is not a sandbox.
 - Each session runs on this computer as you. Allowing python already allows any code: it
   can read what you can read and reach the network. The denied commands are stopped
   only when typed plainly.
-- For a repository you would not hand to a stranger, run this in a throwaway copy (a
-  fresh clone, or a machine you can wipe).
-- The work stays on the goal's branch. The run itself pushes nothing: you review the
-  work and merge it."""
+- For any project whose files you would not give to someone you do not know, run it
+  in a disposable copy (a fresh clone, or a machine you can wipe).
+- Its changes land on the goal's own branch for you to review and merge. The run itself
+  pushes nothing."""
 
 
 @dataclass

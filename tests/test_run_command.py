@@ -681,8 +681,13 @@ def test_the_header_counts_in_plain_words_and_the_warning_says_what_is_pushed(tm
                                          max_stalled_steps=1))
     header = "\n".join(out.out)
     assert "1 session, 1 failed review on a phase, 1 stalled step" in header
-    assert "The run itself pushes nothing" in run_command.NOT_A_SANDBOX
-    assert "Nothing is pushed" not in run_command.NOT_A_SANDBOX
+    warning = " ".join(run_command.NOT_A_SANDBOX.split())
+    assert "The run itself pushes nothing" in warning
+    assert "Nothing is pushed" not in warning
+    assert "changes land on the goal's own branch for you to review and merge" in warning
+    assert "files you would not give to someone you do not know" in warning
+    assert "files you would not give to someone you do not know" in " ".join(
+        get_command(app).commands["run"].help.split())
     out = Output()
     start(folder, out=out, run_id="r2", limits=Limits(max_usd=5.0, max_steps=2))
     assert "2 sessions, 3 failed reviews on a phase, 3 stalled steps" in "\n".join(out.out)
