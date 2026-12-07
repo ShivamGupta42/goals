@@ -468,21 +468,21 @@ def _is_ancestor(worktree: Path, head: str) -> bool:
     raise GoalsError(f"git merge-base failed: {proc.stderr.strip()[:200]}")
 
 
-def last_record(events: list[Event]) -> Event | None:
-    """The last event that records the agent's work, which commits are counted from.
+def is_work_record(event: Event) -> bool:
+    """Whether an event records the agent's work.
 
-    A reply the hook wrote does not count (the user talking), and neither does a
-    session note: the prompt says to commit and then write a note, and the note
-    must not hide that commit from the next session.
+    A reply the hook wrote does not (the user talking), and neither does a session
+    note: the prompt says to commit and then write a note, and the note must not
+    hide that commit from the next session. An unattended run counts only these
+    events too, so a session that wrote nothing but its note did no work.
     """
-    return next(
-        (
-            e
-            for e in reversed(events)
-            if e.actor != REPLY_HOOK_ACTOR and e.event_type != EventType.SESSION_NOTE_RECORDED
-        ),
-        None,
-    )
+    return event.actor != REPLY_HOOK_ACTOR and event.event_type != EventType.SESSION_NOTE_RECORDED
+
+
+def last_record(events: list[Event]) -> Event | None:
+    """The last event that records the agent's work (`is_work_record`), which commits are
+    counted from."""
+    return next((e for e in reversed(events) if is_work_record(e)), None)
 
 
 def record_head_quietly(goal_dir: Path) -> None:

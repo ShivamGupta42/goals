@@ -31,7 +31,7 @@ flowchart TB
     views["Views and reports<br/>dashboard, HANDOFF.md, .goals export, brief, issues"]
     features["Feature modules<br/>loops, skills, memory, policy, sources"]
     core["Core<br/>data models, event store, gates, git"]
-    runner["Session runner<br/>session starter (bench only), run ledger, decision core"]
+    runner["Session runner<br/>session starter (bench only), run ledger, decision core, lock, stop file"]
     entry --> workflows
     entry --> views
     entry --> features
@@ -42,6 +42,7 @@ flowchart TB
     views --> workflows
     views --> features
     views --> core
+    views --> runner
     features --> views
     features --> core
     core -.-> views
@@ -64,10 +65,13 @@ flowchart TB
 - **Views read helpers from one workflow module.** `dashboard.py`,
   `discovery_notes.py` and `issues.py` import read-only helpers from
   `checkpoint_workflows.py`.
-- **The runner stands alone.** `runner/claude.py`, `runner/ledger.py` and
-  `runner/decide.py` import nothing from the rest of Goals (`decide.py` imports
-  only the ledger beside it), and nothing else in `src/goals/` imports them. See
-  [runner and bench](runner-and-bench.md).
+- **The runner's own modules stand alone.** Every module in `runner/` (the
+  session starter, ledger, decision core, lock and stop file) imports nothing from
+  the rest of Goals; `decide.py` imports only the ledger beside it. The goal reader,
+  `run_state.py`, is the one bridge: it sits with the views, reads the goal through
+  the engine, and imports the decision core's types, which is the `views --> runner`
+  arrow. Nothing in `src/goals/` calls the reader yet, and nothing else in
+  `src/goals/` imports `runner/`. See [runner and bench](runner-and-bench.md).
 
 ## Layers in one line each
 
@@ -78,7 +82,7 @@ flowchart TB
 | Views and reports | Read the goal's state and write or print something for a person or an agent | `projections.py`, `mode_a.py`, `brief.py` |
 | Feature modules | Self-contained topics: loop designs, skills and capabilities, memory, permissions, sources, merge risk | the module named after the topic |
 | Core | The data shapes, the append-only event log, the review gate, phase transitions, git | `models.py`, `storage.py`, `runtime.py`, `gates.py` |
-| Session runner | Start one headless agent session and report how it ended; keep an unattended run's ledger and decide its next move | `runner/claude.py`, `runner/decide.py` |
+| Session runner | Start one headless agent session and report how it ended; keep an unattended run's ledger, decide its next move, and hold its lock and stop file | `runner/claude.py`, `runner/decide.py` |
 
 ## Every module
 
@@ -115,6 +119,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `rubric.py` | views | gate words | Maps the gate's typed facts to the words people see (gap, bug, verification miss). |
 | `audit.py` | views | audit | `goals validate` and `goals lineage`: replays the log and walks the cause links between events. |
 | `journey.py` | views | journey | The building journey: assumptions and breakdowns as plain text. |
+| `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log (failed reviews by the engine's own rule), and maps the session starter's end states to the decision core's. Writes nothing to the goal or `GOALS_HOME`. |
 | `metrics.py` | views | metrics | `goals metrics`: read-only counts across this repo's past goals. |
 | `decisions.py` | features | decisions | The rule for when a decision must go to the user (`should_surface_decision`), plus the decision brief and explanations. |
 | `permission_policy.py` | features | permissions | Matches a tool or action against `registries/permissions.yml` and answers allow, agent_decide, ask_user or deny. |
@@ -137,7 +142,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `tools.py` | features | tool health | The tool-health report; can record it as an event. |
 | `models.py` | core | data shapes | Every data shape (Pydantic): events, the goal snapshot, phases, evidence, gate results, decisions, memory records. Unknown keys are rejected. |
 | `storage.py` | core | event log | `EventStore`: the append-only `events.jsonl` under a file lock, replay into a snapshot (`derive_snapshot`), atomic file writes. |
-| `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `verify_phase` (runs the checks) and `run_gate`. |
+| `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `verify_phase` (runs the checks) and `run_gate`, with `failed_review_count`, the one rule for counting a phase's failed reviews. |
 | `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the `GOALS_UNATTENDED` rules. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
 | `empty_checks.py` | core | empty checks | Says whether a check command always succeeds (`true`, `echo ok`, `cmd \|\| true`), so a pass proves nothing. Pure text rule: no model, no file, nothing stored. |
@@ -157,6 +162,8 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `runner/claude.py` | runner | session runner | Starts one headless Claude Code session (`claude -p`) with a clock and a budget, and reports how it ended. |
 | `runner/ledger.py` | runner | runner | An unattended run's caps and saved ledger (spend, time, steps, stalls, one record per step), written atomically; charges a step cut off by a crash its whole allotment. |
 | `runner/decide.py` | runner | runner | The pure rule for an unattended run's next move (continue, done, needs you, cap hit, stuck, tool error, stopped), with exit codes, and the ledger update after each step. |
+| `runner/lock.py` | runner | runner | One lock per goal (`runner.lock`: pid, host, start time), taken with an exclusive create, so two unattended runs never work one goal at once; a dead owner's lock is taken over under a guard file. |
+| `runner/stop.py` | runner | runner | The stop file: a person leaves `STOP` in the run's folder to ask an unattended run to stop; only whether it exists counts. |
 
 The `schemas/` modules are narrower import paths onto `models.py`. Today only
 the tests import them; the code imports `goals.models` directly.
