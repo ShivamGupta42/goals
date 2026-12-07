@@ -191,6 +191,11 @@ def answered_questions(snapshot: GoalSnapshot) -> list[AnsweredQuestion]:
     return found
 
 
+def answered_in(goal_dir: Path) -> list[AnsweredQuestion]:
+    """`answered_questions` of the goal in `goal_dir`, from one read of its log."""
+    return answered_questions(EventStore(goal_dir).snapshot())
+
+
 def _as_if_closed(snapshot: GoalSnapshot, answered: list[AnsweredQuestion]) -> GoalSnapshot:
     """A copy of the goal with the answered questions no longer put to the person: still
     open and required as they were, so their phase still waits on the agent to close them."""
