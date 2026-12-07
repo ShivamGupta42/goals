@@ -988,7 +988,7 @@ LOG_DAMAGE = [
     ("the first event has no snapshot", "the goal's log could not be read: KeyError"),
     ("a phase event names no phase", "the goal's log could not be read: KeyError"),
     ("a line that is not JSON", "Invalid event at"),
-    ("bytes that are not text", "can't decode"),
+    ("bytes that are not text", "the goal's log could not be read: a file it reads is not UTF-8"),
     ("emptied", "No events found|Cannot derive a snapshot"),
 ]
 
@@ -1074,7 +1074,8 @@ FAILURES = [
     ("no goal in the folder", lambda f: shutil.rmtree(f / ".agent-workflow"), {},
      "No active goal"),
     ("two goals in progress", lambda f: add_goal(f, "other-goal"), {}, "2 goals are in progress"),
-    ("a damaged ledger", damaged_ledger, {}, "Expecting property name"),
+    ("a damaged ledger", damaged_ledger, {},
+     r"ledger.json cannot be used: it is not valid JSON \(line 1, column 2\)$"),
     ("a ledger with a bad field", lambda f: (saved_ledger(f), ledger_file(f).write_text(
         ledger_file(f).read_text().replace('"steps": 0', '"steps": -1'))), {"caps": None},
      "not a run ledger"),
@@ -1088,10 +1089,13 @@ FAILURES = [
      {"caps": None}, "began at event 99 of the goal's log, but the log holds 1"),
     ("a ledger nested too deep to read", lambda f: (
         ledger_file(f).parent.mkdir(parents=True), ledger_file(f).write_text("[" * 200_000)),
-     {}, "cannot be used: .*recursion"),
+     {}, "ledger.json cannot be used: it is nested too deeply to read$"),
+    ("a ledger that is not text", lambda f: (
+        ledger_file(f).parent.mkdir(parents=True), ledger_file(f).write_bytes(b"\xff\xfe{")),
+     {}, "ledger.json cannot be used: it is not UTF-8 text$"),
     ("a broken link where the ledger goes", lambda f: (
         ledger_file(f).parent.mkdir(parents=True), ledger_file(f).symlink_to(f / "gone.json")),
-     {}, "cannot be used: .*No such file"),
+     {}, "ledger.json cannot be used: "),  # then the system's own words, which vary
     ("another run holds the lock", lock_held_by_a_live_run, {}, "another run holds the lock"),
     ("a run id that is a path", None, {"run_id": "../r1"}, "run id"),
     ("a run id named like the stop file", None, {"run_id": "stop"}, "run id"),
@@ -1263,20 +1267,45 @@ def test_a_failing_git_command_is_exit_5_not_a_traceback(tmp_path: Path, monkeyp
         def check(path: Path):
             calls.append(path)
             if len(calls) >= first_failing_call:
-                raise subprocess.CalledProcessError(128, ["git", "branch", "--show-current"])
+                raise subprocess.CalledProcessError(128, ["git", "branch", "--show-current"],
+                                                    stderr="fatal: not a git repository\n")
         return check
 
+    # Said in the loop's own words: the exception's own text differs between Pythons.
+    failed = ("a command it ran failed with exit code 128: git branch --show-current "
+              "(fatal: not a git repository)")
     monkeypatch.setattr(loop_module, "claim_worktree", git_fails_from(1))
     refused = run(folder, Script(step()))
     assert (refused.exit_code, refused.ledger) == (ERROR, None)
-    assert "the run did not start: Command" in refused.decision.reason
+    assert refused.decision.reason == "the run did not start: " + failed
 
     calls.clear()
     monkeypatch.setattr(loop_module, "claim_worktree", git_fails_from(3))  # before step 2
     agent = Script(step())
     ended = run(folder, agent)
     assert (ended.exit_code, len(agent.requests), ended.ledger.steps) == (ERROR, 1, 1)
-    assert "checking the goal before step 2: Command" in ended.decision.reason
+    assert ended.decision.reason == "checking the goal before step 2: " + failed
+
+
+def test_python_running_out_of_stack_while_reading_the_goal_is_said_in_own_words(
+        tmp_path: Path, monkeypatch) -> None:
+    # Python's words for it differ by version ("maximum recursion depth exceeded" before
+    # 3.14, "Stack overflow" from 3.14 on), so the reason uses the loop's own.
+    folder = project(tmp_path)
+    real = loop_module.read_run_state
+    reads = []
+
+    def read(*args, **kwargs):
+        reads.append(1)
+        if len(reads) == 2:
+            raise RecursionError("Stack overflow (used 16344 kB) while decoding")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(loop_module, "read_run_state", read)
+    result = run(folder, Script(step()))
+    assert result.exit_code == ERROR
+    assert result.decision.reason == ("reading the goal after step 1: the goal's log could not "
+                                      "be read: it is nested too deeply to read")
 
 
 def disk_full_when_a_step_starts(patch: pytest.MonkeyPatch) -> None:

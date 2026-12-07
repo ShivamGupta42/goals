@@ -114,6 +114,7 @@ plugin and its hooks are installed (the session starter has no state for that ye
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -317,8 +318,9 @@ class _Run:
                 return Ledger(caps=caps, log_start=event_offset(self.goal_dir))
         try:
             ledger = load_ledger(self.path)
-        except (ValueError, OSError, RecursionError) as exc:  # RecursionError: JSON nested deep
-            raise ValueError(f"the run's ledger {self.path} cannot be used: {exc}") from exc
+        except (ValueError, OSError, RecursionError) as exc:
+            raise ValueError(f"the run's ledger {self.path} cannot be used: "
+                             f"{_ledger_problem(exc)}") from exc
         if caps is not None and caps != ledger.caps:
             changed = ", ".join(f"{f.name}: {getattr(ledger.caps, f.name)!r} saved, "
                                 f"{getattr(caps, f.name)!r} given" for f in fields(Caps)
@@ -470,10 +472,34 @@ def _reading_the_goal() -> Iterator[None]:
     the run with a reason, not a traceback. The only broad catch in the loop."""
     try:
         yield
+    except subprocess.CalledProcessError as exc:  # its own text differs between Pythons
+        command = (" ".join(str(part) for part in exc.cmd)
+                   if isinstance(exc.cmd, (list, tuple)) else str(exc.cmd))
+        said = exc.stderr.strip() if isinstance(exc.stderr, str) else ""
+        raise GoalsError(f"a command it ran failed with exit code {exc.returncode}: {command}"
+                         + (f" ({said})" if said else "")) from exc
+    except UnicodeDecodeError as exc:
+        raise GoalsError("the goal's log could not be read: a file it reads is not UTF-8 "
+                         "text") from exc
     except _FAILURES:
         raise
+    except RecursionError as exc:  # Python's own words for it differ between versions
+        raise GoalsError("the goal's log could not be read: it is nested too deeply to "
+                         "read") from exc
     except Exception as exc:  # noqa: BLE001 - see above
         raise GoalsError(f"the goal's log could not be read: {type(exc).__name__}: {exc}") from exc
+
+
+def _ledger_problem(exc: BaseException) -> str:
+    """Why a saved ledger cannot be used, in the loop's own words where Python's own differ
+    between versions; the ledger module's own reasons and the system's are kept."""
+    if isinstance(exc, RecursionError):
+        return "it is nested too deeply to read"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"it is not valid JSON (line {exc.lineno}, column {exc.colno})"
+    if isinstance(exc, UnicodeDecodeError):
+        return "it is not UTF-8 text"
+    return str(exc)
 
 
 def _outcome_problem(outcome: object) -> str | None:
