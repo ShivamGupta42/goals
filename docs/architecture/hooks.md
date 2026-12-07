@@ -115,7 +115,8 @@ tool sends on its own, such as a background task reporting back
 **`GOALS_RUNNER_STEP`.** A program that drives agent sessions for you would set
 this (any non-empty value) for those sessions. While it is set, the hook records
 nothing, because what such a runner types is never your answer and must not
-close your question. Today nothing in this repository sets it. The test bench
+close your question. The unattended run sets it on every step but the one that
+delivers your reply to the session that asked (`goals run --reply`). The test bench
 removes it from each run's environment (`DROP_ENV` in `bench/run.py`), because
 the bench's scripted "yes" must be recorded like a real reply. See
 [runner and bench](runner-and-bench.md).
