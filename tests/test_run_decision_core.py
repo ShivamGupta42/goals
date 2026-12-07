@@ -31,6 +31,7 @@ from goals.runner.ledger import (
     from_json,
     load_ledger,
     save_ledger,
+    session_spend,
     start_step,
     to_json,
 )
@@ -570,6 +571,62 @@ def test_after_step_is_the_close_then_the_count(name, accepted, events, stalled,
     halves = count_progress(close_with_outcome(ledger, ended), before, after, ended)
     assert halves == after_step(ledger, before, after, ended)
     assert (halves.stalled_steps, halves.failed_reviews) == (expected, {"P1": 3, "P2": 2})
+
+
+# --- What a session has been charged, for a step that resumes it ----------------------------
+
+
+def steps_of(*closes: dict, caps: Caps = Caps(money_usd=5.0, tokens=50_000)) -> Ledger:
+    """A ledger whose steps each start under the session named and close as given."""
+    ledger = Ledger(caps=caps)
+    for n, close in enumerate(closes, start=1):
+        close = dict(close)
+        ledger = started(ledger, n, session_id=close.pop("session", "S-ask"))
+        if close.pop("interrupted", False):
+            ledger = charge_interrupted(ledger)
+        else:
+            ledger = close_step(ledger, result="ok", seconds=10.0, **close)
+    return ledger
+
+
+SPEND = [
+    # name, the steps, money caps, expected (money, tokens)
+    ("one step that reported its figures", [dict(cost_usd=0.11, tokens=900)], (0.11, 900)),
+    ("its steps added up, other sessions left out",
+     [dict(cost_usd=0.11, tokens=900), dict(session="S-other", cost_usd=0.3, tokens=5),
+      dict(cost_usd=0.07, tokens=400)], (0.18, 1300)),
+    ("one step cut off by a crash: neither known", [dict(cost_usd=0.11, tokens=900),
+                                                    dict(interrupted=True)], (None, None)),
+    ("money not reported: charged its allotment", [dict(cost_usd=None, tokens=900)],
+     (None, 900)),
+    ("tokens not reported: charged their allotment", [dict(cost_usd=0.11, tokens=None)],
+     (0.11, None)),
+    ("a figure equal to its allotment counts as unknown (it can only charge more)",
+     [dict(cost_usd=0.5, tokens=2000)], (None, None)),
+    ("a step that never began cost nothing, and that is known",
+     [dict(cost_usd=0.11, tokens=900), dict(cost_usd=0.0, tokens=0)], (0.11, 900)),
+    ("no step under that session", [dict(session="S-other", cost_usd=0.3, tokens=5)],
+     (None, None)),
+]
+
+
+@pytest.mark.parametrize("name, closes, expected", SPEND, ids=[row[0] for row in SPEND])
+def test_what_a_session_was_charged(name: str, closes: list[dict], expected: tuple) -> None:
+    usd, tokens = session_spend(steps_of(*closes), "S-ask")
+    assert (usd if usd is None else round(usd, 9), tokens) == expected
+
+
+def test_tokens_with_no_token_cap_are_known_when_reported() -> None:
+    ledger = steps_of(dict(cost_usd=0.11, tokens=900), dict(cost_usd=0.07, tokens=None),
+                      caps=Caps(money_usd=5.0))
+    assert session_spend(ledger, "S-ask") == (0.18, None)
+    assert session_spend(steps_of(dict(cost_usd=0.11, tokens=900), caps=Caps(money_usd=5.0)),
+                         "S-ask") == (0.11, 900)
+
+
+def test_an_open_step_is_not_counted() -> None:
+    ledger = started(steps_of(dict(cost_usd=0.11, tokens=900)), 2, session_id="S-ask")
+    assert session_spend(ledger, "S-ask") == (0.11, 900)
 
 
 # --- Saving and loading -------------------------------------------------------------------

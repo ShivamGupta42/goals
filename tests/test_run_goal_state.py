@@ -29,15 +29,20 @@ from goals.models import (
     GoalBrief,
     GoalSnapshot,
     GoalStatus,
+    PhaseCheckpoint,
     UserMessage,
     WorktreeLease,
     utc_now,
 )
+from goals.brief import build_goal_brief
 from goals.run_state import (
+    AnsweredQuestion,
+    answered_questions,
     count_failed_reviews,
     event_offset,
     find_goal,
     read_run_state,
+    reply_route,
     step_state,
 )
 from goals.runner import claude
@@ -361,6 +366,159 @@ def test_a_blocked_goal_with_a_question_for_the_person_still_needs_you(tmp_path:
     assert EventStore(goal_dir(folder)).snapshot().status == GoalStatus.BLOCKED
     assert (state.waiting_on, decide(Ledger(caps=Caps(money_usd=5.0)), state, False).kind) == (
         "you", "needs_you")
+
+
+# --- A question answered but not yet closed, and where a reply goes ---------------------------
+
+ASKER = "5d0c7e1a-1111-4222-8333-444455556666"
+OTHER = "5d0c7e1a-9999-4222-8333-444455556666"
+
+
+def ask_in(folder: Path, monkeypatch, session: str | None = ASKER, *,
+           checkpoint: str = "alignment") -> None:
+    """Put a question to the person from a session, as an agent's `goals checkpoint record`
+    does: the engine stamps it with the session id the host exports."""
+    if session:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", session)
+    record_checkpoint(folder, "P1", checkpoint, kind=CheckpointKind.UNDERSTANDING,
+                      status=CheckpointStatus.NEEDS_USER)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+
+
+def blocking_decision(folder: Path) -> None:
+    question = Decision(title="Which store?", plain_summary="Pick where data lives.",
+                        why_it_matters="It is hard to change later.", recommendation="sqlite",
+                        options=[DecisionOption(label="sqlite", explanation="one file")],
+                        priority="blocking")
+    append(folder, EventType.DECISION_REQUESTED, {"decision": question.model_dump()})
+
+
+def notice(folder: Path) -> None:
+    """A host notice an older Goals stored as if the person had typed it."""
+    append(folder, EventType.USER_MESSAGE_RECORDED, {"message": UserMessage(
+        text="<task-notification>done</task-notification>", session_id=ASKER).model_dump()},
+        actor=REPLY_HOOK_ACTOR)
+
+
+STEPS = {
+    "ask": lambda folder, mp: ask_in(folder, mp),
+    "ask unknown": lambda folder, mp: ask_in(folder, mp, None),
+    "ask second": lambda folder, mp: ask_in(folder, mp, checkpoint="scope"),
+    "ask other": lambda folder, mp: ask_in(folder, mp, OTHER, checkpoint="scope"),
+    "reply": lambda folder, mp: record_user_prompt(folder, "yes, that is it", session_id=ASKER),
+    "reply other": lambda folder, mp: record_user_prompt(folder, "yes", session_id=OTHER),
+    "close": lambda folder, mp: record_checkpoint(folder, "P1", "alignment",
+                                                  status=CheckpointStatus.PASSED),
+    "decision": lambda folder, mp: blocking_decision(folder),
+    "notice": lambda folder, mp: notice(folder),
+}
+
+ANSWERED = [
+    # name, what happens in order, who the reader says the goal waits on
+    ("asked, no reply", ["ask"], "you"),
+    ("asked and answered in the asking session", ["ask", "reply"], "agent"),
+    ("answered from another session: no answer to it", ["ask", "reply other"], "you"),
+    ("asked with no session known, answered from any", ["ask unknown", "reply other"], "agent"),
+    ("answered, then asked again", ["ask", "reply", "ask"], "you"),
+    ("answered, with a decision open too", ["ask", "reply", "decision"], "you"),
+    ("answered, then closed", ["ask", "reply", "close"], "agent"),
+    ("two asked in one session, one reply answers both", ["ask", "ask second", "reply"],
+     "agent"),
+    ("one answer closes one question", ["ask", "ask second", "reply", "close"], "you"),
+    ("two asked in two sessions, one answered", ["ask", "ask other", "reply"], "you"),
+    ("only a host notice since it was asked", ["ask", "notice"], "you"),
+]
+
+
+@pytest.mark.parametrize("name, steps, waits_on", ANSWERED, ids=[row[0] for row in ANSWERED])
+def test_a_question_answered_but_not_closed_waits_on_the_agent(
+        tmp_path: Path, monkeypatch, name: str, steps: list[str], waits_on: str) -> None:
+    # The engine records the reply; until the agent closes the question citing it, the brief
+    # still says the goal waits on you. The run must not ask again: the agent's turn.
+    folder = project(tmp_path)
+    for step in steps:
+        STEPS[step](folder, monkeypatch)
+    assert read_run_state(goal_dir(folder)).waiting_on == waits_on
+
+
+def test_only_the_reader_changes_not_the_engines_own_brief(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    ask_in(folder, monkeypatch)
+    record_user_prompt(folder, "yes, that is it", session_id=ASKER)
+    snapshot = EventStore(goal_dir(folder)).snapshot()
+    assert build_goal_brief(snapshot).waiting_on == "you"
+    state = read_run_state(goal_dir(folder))
+    assert (state.waiting_on, decide(Ledger(caps=Caps(money_usd=5.0)), state, False).kind) == (
+        "agent", "continue")
+
+
+def test_an_answered_question_names_its_checkpoint_and_the_reply(tmp_path: Path,
+                                                                monkeypatch) -> None:
+    folder = project(tmp_path)
+    ask_in(folder, monkeypatch)
+    assert answered_questions(EventStore(goal_dir(folder)).snapshot()) == []
+    record_user_prompt(folder, "yes, that is it", session_id=ASKER)
+    snapshot = EventStore(goal_dir(folder)).snapshot()
+    reply = snapshot.user_messages[-1].message_id
+    assert answered_questions(snapshot) == [AnsweredQuestion("P1", "alignment", reply)]
+
+
+def test_a_fresh_session_may_close_an_answered_question_unattended(tmp_path: Path,
+                                                                   monkeypatch) -> None:
+    # What a normal step does in that state: another session, nobody watching, closes the
+    # question on the reply recorded in the asking session, and the person is not asked again.
+    folder = project(tmp_path)
+    ask_in(folder, monkeypatch)
+    record_user_prompt(folder, "yes, that is it", session_id=ASKER)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", OTHER)
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    closed = record_checkpoint(folder, "P1", "alignment", status=CheckpointStatus.PASSED)
+    snapshot = EventStore(goal_dir(folder)).snapshot()
+    assert closed.user_message_id == snapshot.user_messages[-1].message_id
+    assert read_run_state(goal_dir(folder)).waiting_on == "agent"
+    assert answered_questions(snapshot) == []
+
+
+ROUTES = [
+    # name, what happens, this run's sessions, expected (kind, session)
+    ("asked in one of this run's sessions: resume it", ["ask"], {ASKER}, ("resume", ASKER)),
+    ("two questions from that one session", ["ask", "ask second"], {ASKER},
+     ("resume", ASKER)),
+    ("asked in a session not this run's: attended", ["ask"], {OTHER}, ("attended", ASKER)),
+    ("asked with no session known: attended", ["ask unknown"], {ASKER}, ("attended", None)),
+    ("open questions from two sessions: attended", ["ask", "ask other"], {ASKER, OTHER},
+     ("attended", None)),
+    ("a decision, no question asked: a fresh session", ["decision"], {ASKER}, ("fresh", None)),
+    ("the question answered, a decision open: a fresh session", ["ask", "reply", "decision"],
+     {ASKER}, ("fresh", None)),
+]
+
+
+@pytest.mark.parametrize("name, steps, sessions, expected", ROUTES, ids=[row[0] for row in ROUTES])
+def test_where_a_reply_goes(tmp_path: Path, monkeypatch, name: str, steps: list[str],
+                            sessions: set[str], expected: tuple) -> None:
+    folder = project(tmp_path)
+    for step in steps:
+        STEPS[step](folder, monkeypatch)
+    route = reply_route(goal_dir(folder), sessions)
+    assert (route.kind, route.session_id) == expected
+    assert bool(route.why) == (route.kind == "attended")
+
+
+def test_a_reply_to_a_goal_the_hook_does_not_record_for_goes_to_an_attended_session(
+        tmp_path: Path) -> None:
+    # A paused goal: the reply hook records nothing there, so a delivered reply would be lost.
+    folder = tmp_path / "project"
+    folder.mkdir()
+    path = add_goal(folder, "g", status=GoalStatus.PAUSED)
+    asked = PhaseCheckpoint(checkpoint_id="alignment", title="Is this it?", user_owned=True,
+                            status=CheckpointStatus.NEEDS_USER, needs_user=True,
+                            asked_at=utc_now(), asked_session=ASKER)
+    EventStore(path).append(Event(goal_id="g", event_type=EventType.PHASE_CHECKPOINT_RECORDED,
+                                  payload={"phase_id": "P1", "checkpoint": asked.model_dump()}))
+    route = reply_route(path, {ASKER})
+    assert (route.kind, route.session_id) == ("attended", ASKER)
+    assert "paused" in route.why
 
 
 def test_the_session_hooks_add_nothing_the_agent_did(tmp_path: Path, monkeypatch) -> None:

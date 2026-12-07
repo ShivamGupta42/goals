@@ -21,12 +21,23 @@ git index (git's own cache of file times); nothing of the goal's changes.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from goals.brief import build_goal_brief
+from goals.checkpoints import checkpoint_is_asked, replies_since_asked
 from goals.handoff import is_work_record
-from goals.models import Event, EventType, GoalStatus, PhaseStatus
+from goals.models import (
+    CheckpointStatus,
+    Event,
+    EventType,
+    GoalSnapshot,
+    GoalStatus,
+    PhaseCheckpoint,
+    PhaseStatus,
+)
 from goals.runner.decide import RunState, StepState
 from goals.runtime import _existing_goal_ids, active_goal_dir, failed_review_count
 from goals.storage import EventStore, GoalsError, derive_snapshot
@@ -37,6 +48,9 @@ _FINISHED = (GoalStatus.COMPLETE, GoalStatus.FAILED)
 #: the brief says waits on the agent (paused, blocked) is not driven on: its status
 #: becomes `waiting_on`, and the decision core stops the run as stuck.
 _WORK_GOES_ON = (GoalStatus.ACTIVE,)
+#: The statuses in which the reply hook records a reply (`agent_hooks._RECORDING_STATUSES`,
+#: written out: views do not import hooks).
+_HOOK_RECORDS = (GoalStatus.ACTIVE, GoalStatus.BLOCKED)
 
 #: How the session starter (`goals.runner.claude.State`) names the end of a session, and
 #: what the decision core calls it. Anything else is an error.
@@ -100,8 +114,12 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
     """The goal as the decision core reads it, from one read of its log.
 
     - `waiting_on` is the brief's own answer (`build_goal_brief`, as `goals check`
-      and the Stop hook use it), with "no one" written "none". When the brief says
-      the agent but the goal's status is not active (paused, blocked), it is the
+      and the Stop hook use it), with "no one" written "none", but for one state the
+      engine has no name for: a question put to you that a recorded reply already
+      answers (`answered_questions`) is the agent's to close, so when nothing else
+      waits on you the goal waits on the agent, and the run does not ask you again.
+      The brief itself is not changed: `goals check` still says it waits on you.
+      When the brief says the agent but the goal's status is not active (paused, blocked), it is the
       status instead, such as "paused". Any value but "you", "agent" and "none"
       makes the decision core stop the run as stuck, so the run never drives on a
       goal that is not open for work, and a failed goal ("none", not complete)
@@ -124,6 +142,10 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
     events = EventStore(goal_dir).read_events()
     snapshot = derive_snapshot(events)
     waiting: str = build_goal_brief(snapshot).waiting_on
+    if waiting == "you":
+        answered = answered_questions(snapshot)
+        if answered:  # the agent's turn if nothing else waits on you: it closes them
+            waiting = build_goal_brief(_as_if_closed(snapshot, answered)).waiting_on
     if waiting == "no one":
         waiting = "none"
     elif waiting == "agent" and snapshot.status not in _WORK_GOES_ON:
@@ -136,6 +158,105 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
         event_count=sum(1 for event in events if is_work_record(event)),
         failed_reviews=count_failed_reviews(events, since_event=since_event),
     )
+
+
+@dataclass(frozen=True)
+class AnsweredQuestion:
+    """A question put to the person that their reply answers, not yet closed by the agent."""
+
+    phase_id: str
+    checkpoint_id: str
+    reply_id: str  # the latest reply that may close it (`replies_since_asked`)
+
+
+def answered_questions(snapshot: GoalSnapshot) -> list[AnsweredQuestion]:
+    """Each checkpoint put to the person (`checkpoint_is_asked`) with a reply recorded since
+    that the engine would let close it (`replies_since_asked`: after it was asked, from the
+    asking session when one is known, not already cited, not a host notice).
+
+    The engine has no state of its own for "asked, answered, not closed": the checkpoint
+    stays asked, so the brief still says the goal waits on you, until the agent closes it
+    citing the reply. Any session may then close it (the reply is found whichever session
+    closes it), so this is the agent's turn, not the person's.
+    """
+    found = []
+    for phase in snapshot.phases:
+        for checkpoint in phase.checkpoints:
+            if not checkpoint_is_asked(checkpoint):
+                continue
+            replies = replies_since_asked(snapshot, checkpoint)
+            if replies:
+                found.append(AnsweredQuestion(phase.phase_id, checkpoint.checkpoint_id,
+                                              replies[-1].message_id))
+    return found
+
+
+def _as_if_closed(snapshot: GoalSnapshot, answered: list[AnsweredQuestion]) -> GoalSnapshot:
+    """A copy of the goal with the answered questions no longer put to the person: still
+    open and required as they were, so their phase still waits on the agent to close them."""
+    copy = snapshot.model_copy(deep=True)
+    wanted = {(item.phase_id, item.checkpoint_id) for item in answered}
+    for phase in copy.phases:
+        for checkpoint in phase.checkpoints:
+            if (phase.phase_id, checkpoint.checkpoint_id) in wanted:
+                _no_longer_asked(checkpoint)
+    return copy
+
+
+def _no_longer_asked(checkpoint: PhaseCheckpoint) -> None:
+    checkpoint.needs_user = False
+    if checkpoint.status == CheckpointStatus.NEEDS_USER:
+        checkpoint.status = CheckpointStatus.PENDING
+
+
+@dataclass(frozen=True)
+class ReplyRoute:
+    """Where the person's reply to a goal waiting on them goes (`reply_route`)."""
+
+    #: "resume": the session that asked, one of this run's; "fresh": a new session, since
+    #: no question is open (the wait comes from a decision or another item); "attended":
+    #: not deliverable by the run, so the person answers in an attended session.
+    kind: Literal["resume", "fresh", "attended"]
+    session_id: str | None  # resume: the session; attended: the one that asked, when known
+    why: str = ""  # attended: why the run cannot deliver it
+
+
+def reply_route(goal_dir: Path, sessions: Collection[str]) -> ReplyRoute:
+    """Where a reply to the goal goes, given this run's own session ids (its ledger's).
+
+    The open questions are the checkpoints put to the person that no recorded reply
+    answers yet, in any phase, as the reply hook sees them (`agent_hooks.record_user_prompt`).
+
+    - None open: the wait comes from something else (a decision, another item the brief
+      names), and no session asked: "fresh".
+    - All asked from one session, which is one of `sessions`, in a goal the reply hook
+      records for (active or blocked): "resume" that session, so the hook records the
+      reply in it, tied to the question.
+    - Otherwise "attended", saying why: no asking session was recorded, the questions came
+      from several sessions, the session is not one of this run's (an id that is not ours
+      could be any conversation on this machine), or the hook would record nothing.
+    """
+    snapshot = EventStore(goal_dir).snapshot()
+    open_ = [checkpoint for phase in snapshot.phases for checkpoint in phase.checkpoints
+             if checkpoint_is_asked(checkpoint) and not replies_since_asked(snapshot, checkpoint)]
+    if not open_:
+        return ReplyRoute("fresh", None)
+    asked = sorted({checkpoint.asked_session for checkpoint in open_})
+    if len(asked) > 1:
+        return ReplyRoute("attended", None, "the open questions were asked in more than one "
+                          f"session ({', '.join(name or 'unknown' for name in asked)})")
+    (session,) = asked
+    if not session:
+        return ReplyRoute("attended", None, "no session was recorded when the question was "
+                          "asked, so the run cannot tell which conversation to answer in")
+    if session not in sessions:
+        return ReplyRoute("attended", session, f"the question was asked in session {session}, "
+                          "which is not one of this run's sessions: it could be any "
+                          "conversation on this machine")
+    if snapshot.status not in _HOOK_RECORDS:
+        return ReplyRoute("attended", session, f"the goal is {snapshot.status}, and the reply "
+                          "hook records no reply for it")
+    return ReplyRoute("resume", session)
 
 
 def event_offset(goal_dir: Path) -> int:
