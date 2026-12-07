@@ -252,7 +252,7 @@ def test_session_ending_of_an_empty_record() -> None:
         "started": False, "session_id": None, "model": None, "claude_code_version": None,
         "ended": None, "error": None, "budget_hit": False, "cost_usd": None, "models_used": [],
         "usage_tokens": None, "model_usage_tokens": None, "plugins": [], "hooks": {},
-        "result_last": False,
+        "result_last": False, "session_records": 0,
     }
 
 
@@ -360,9 +360,14 @@ def hook(event: str, outcome: str = "success") -> list[dict]:
     ([INIT, result_record()], "result_last", True),
     ([INIT, result_record(), INIT], "result_last", False),
     ([INIT], "result_last", False),
+    # Records that show a session began: system, assistant, user and result records.
+    ([*hook("SessionStart"), INIT, {"type": "assistant"}, {"type": "user"}, result_record(),
+      {"type": "note"}, {"type": "rate_limit_event"}], "session_records", 6),
+    ([{"type": "note"}], "session_records", 0),
 ], ids=["usage", "usage-bool-skipped", "usage-no-counters", "usage-absent", "model-usage",
         "model-usage-empty", "last-result", "plugins", "plugins-per-init", "hooks",
-        "hook-started-only", "result-last", "turn-after-result", "no-result"])
+        "hook-started-only", "result-last", "turn-after-result", "no-result", "session-records",
+        "no-session-records"])
 def test_session_ending_reads_the_adapters_facts(records, key, expected) -> None:
     assert session_ending(records)[key] == expected
 

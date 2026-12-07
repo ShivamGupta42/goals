@@ -129,8 +129,7 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
 
     1. Stopped at your request: `stopped`.
     2. Never started (no `system/init` record, the clock ran out first included):
-       `did_not_start`. Nothing ran past start-up, so cost 0.0 and tokens 0, unless a
-       result record says otherwise.
+       `did_not_start`.
     3. A start record does not list the goals plugin from `plugin_dir` (or lists no
        plugins): `plugin_missing`. Every start record is checked: a later turn starts
        with one of its own.
@@ -139,31 +138,40 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
        start hook must have succeeded.
     5. Otherwise the session starter's state, by `run_state.step_state`.
 
-    Cost and tokens, for a session that started, come from the last result record only
-    when that record ends the stream; otherwise they are None (unknown), and the loop
-    charges the step's whole allotment. A session cut off by its clock or by a stop
-    before writing a result, one that ended without one, and one cut off in a later turn
-    all end that way. Tokens are the larger of two sums in that record: the counters of
-    `usage`, and the same counters of every model in `modelUsage` (see
-    `runner.claude.USAGE_COUNTERS`). The second also counts helper agents and matches the
-    cost; the first can be lower, never higher, so the larger never undercounts.
+    Cost and tokens are None (unknown, so the loop charges the step's whole allotment)
+    unless the record settles them:
+
+    - A session cut off by its clock or by a stop: always unknown. A result record may
+      be its last line, but the process ran on after it until it was stopped.
+    - A session that never started: 0.0 and 0 when the log holds no record of a session
+      at all (no `system`, `assistant`, `user` or `result` record: the program failed
+      before it began); the last result record's figures when that record ends the log;
+      otherwise unknown.
+    - Any other: the last result record's figures when that record ends the log;
+      otherwise unknown (it ended without one, or a later turn began after it).
+
+    Tokens are the larger of two sums in that record: the counters of `usage`, and the
+    same counters of every model in `modelUsage` (see `runner.claude.USAGE_COUNTERS`).
+    The second also counts helper agents and matches the cost; the first can be lower,
+    never higher, so the larger never undercounts.
     """
     end = ended.ending
     session_id = ended.session_id if isinstance(ended.session_id, str) and ended.session_id \
         else None
-    tokens = _tokens(end)
-    if not end.get("started"):
-        cost = 0.0 if ended.cost_usd is None else ended.cost_usd
-        state = "stopped" if ended.state == "stopped" else "did_not_start"
-        detail = ended.detail if ended.state in ("stopped", "didnt_start") \
-            else f"no init record ({ended.detail})"
-        return StepOutcome(state=state, cost_usd=cost, tokens=0 if tokens is None else tokens,
-                           seconds=ended.seconds, session_id=session_id,
-                           detail=detail or "the session did not start")
-    known = bool(end.get("result_last"))
-    cost, tokens = (ended.cost_usd, tokens) if known else (None, None)
+    if ended.state in ("timed_out", "stopped"):
+        cost, tokens = None, None
+    elif not end.get("started") and not end.get("session_records"):
+        cost, tokens = 0.0, 0
+    elif end.get("result_last"):
+        cost, tokens = ended.cost_usd, _tokens(end)
+    else:
+        cost, tokens = None, None
     if ended.state == "stopped":
         state, detail = "stopped", ended.detail
+    elif not end.get("started"):
+        state = "did_not_start"
+        detail = ended.detail if ended.state == "didnt_start" \
+            else f"no init record ({ended.detail})"
     elif problem := _plugin_problem(end, plugin_dir):
         state, detail = "plugin_missing", problem
     elif problem := _hooks_problem(end):

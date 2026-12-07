@@ -57,6 +57,8 @@ USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens"
 MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
                         "cacheReadInputTokens")
 
+#: The kinds of record that show a session began, so it may have cost something.
+SESSION_RECORDS = ("system", "assistant", "user", "result")
 #: `ps` runs with this environment, so it prints a start time the same way in every process.
 _PS_ENV = {"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"}
 #: The largest process id there is (a signed 32-bit number).
@@ -176,13 +178,17 @@ def session_ending(records: list[dict]) -> dict:
     - result_last: whether the stream's last record is a result record. Only then do
       its cost and tokens cover the whole session: a later turn (a background task
       reporting back starts one) adds to them.
+    - session_records: how many records show a session began: `system` (hooks and the
+      start record), `assistant`, `user` and `result` records.
     """
     end = {"started": False, "session_id": None, "model": None, "claude_code_version": None,
            "ended": None, "error": None, "budget_hit": False, "cost_usd": None,
            "models_used": [], "usage_tokens": None, "model_usage_tokens": None,
-           "plugins": [], "hooks": {}, "result_last": False}
+           "plugins": [], "hooks": {}, "result_last": False, "session_records": 0}
     for record in records:
         kind, subtype = record.get("type"), record.get("subtype")
+        if kind in SESSION_RECORDS:
+            end["session_records"] += 1
         if kind == "system" and subtype == "init":
             end.update(started=True, session_id=record.get("session_id"),
                        model=record.get("model"),

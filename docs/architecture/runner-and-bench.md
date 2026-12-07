@@ -316,7 +316,9 @@ took it, and a child with another pid would make it look dead and open to takeov
 
 - Report cost 0.0 for a session that never started (no init record) when it knows
   that. A missing cost is charged the step's whole allotment, so otherwise a start
-  failure burns the cap: exit 5, then exit 3 at the next start. *Done.*
+  failure burns the cap: exit 5, then exit 3 at the next start. *Done, when the log
+  holds no record of a session at all; a session that left any record, but no start
+  record, may have cost something and is charged its allotment.*
 - Supply token figures before a token-only cap is useful. A missing figure is
   charged the whole allotment, so a token-only cap would end a run after one step.
   *Done: the larger of the two sums a result record gives.*
@@ -375,19 +377,25 @@ prompts.
    the session's group, then SIGTERM, then SIGKILL.
 3. The outcome (`step_outcome`), first rule that matches:
 
-| The session | The step | Cost and tokens |
-|---|---|---|
-| was stopped at your request | `stopped` | as below; 0 if it never started |
-| has no start record (`system/init`), its clock ran out first included | `did_not_start` | 0.0 and 0, unless a result record gives them |
-| has a start record that does not list the goals plugin from the plugin folder | `plugin_missing` | as below |
-| has no `SessionStart` hook response, or one that did not succeed | `hooks_missing` | as below |
-| otherwise | its state by `step_state` | as below |
+| The session | The step |
+|---|---|
+| was stopped at your request | `stopped` |
+| has no start record (`system/init`), its clock ran out first included | `did_not_start` |
+| has a start record that does not list the goals plugin from the plugin folder | `plugin_missing` |
+| has no `SessionStart` hook response, or one that did not succeed | `hooks_missing` |
+| otherwise | its state by `step_state` |
 
-For a session that started, cost and tokens come from the last result record only
-when that record is the stream's last line; otherwise they are unknown (None), and
-the loop charges the step's whole allotment. A clock or a stop that cut it off before
-its result, an end with no result, and a later turn cut off after an earlier result
-all end that way. Tokens are the larger of two sums in that record: the four counters
+Cost and tokens are unknown (None), so the loop charges the step's whole allotment,
+unless the record settles them:
+
+| The session | Cost and tokens |
+|---|---|
+| was cut off by its clock or by a stop | unknown, always: a result record may be its last line, but the process ran on after it until it was stopped |
+| never started, and its log holds no `system`, `assistant`, `user` or `result` record | 0.0 and 0: the program failed before a session began |
+| ended with a result record as its log's last line | that record's figures |
+| anything else (no result record, or a later turn began after it) | unknown |
+
+Tokens are the larger of two sums in that record: the four counters
 of `usage`, and the same four of every model in `modelUsage` (input, output, cache
 writes, cache reads; not the cache splits, thinking tokens, limits or request
 counts).

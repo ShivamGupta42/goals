@@ -264,21 +264,28 @@ OUTCOMES = [
                                                         is_error=True)],
      "error", ("error", 0.04, 100)),
     ("an error without a result record: cost unknown", STARTED, "error", ("error", None, None)),
-    ("never started: costs nothing", [{"type": "note"}], "didnt_start",
+    ("never started, an empty log: costs nothing", [], "didnt_start",
      ("did_not_start", 0.0, 0)),
-    ("never started, but a result shows a cost", [result(total_cost_usd=0.02)], "didnt_start",
-     ("did_not_start", 0.02, 100)),
-    ("the clock ran out before it started", [], "timed_out", ("did_not_start", 0.0, 0)),
+    ("never started, no session record in the log: costs nothing", [{"type": "note"}],
+     "didnt_start", ("did_not_start", 0.0, 0)),
+    ("never started, but a hook record shows it began: cost unknown", hook("SessionStart"),
+     "didnt_start", ("did_not_start", None, None)),
+    ("never started, but it answered: cost unknown", [{"type": "assistant"}], "didnt_start",
+     ("did_not_start", None, None)),
+    ("never started, but a result ends the log: its cost", [result(total_cost_usd=0.02)],
+     "didnt_start", ("did_not_start", 0.02, 100)),
+    ("the clock ran out before it started: cost unknown", [], "timed_out",
+     ("did_not_start", None, None)),
     ("timed out with no result: cost unknown", STARTED, "timed_out", ("timed_out", None, None)),
-    ("timed out after its result: that result is the whole cost", [*STARTED, result()],
-     "timed_out", ("timed_out", 0.04, 100)),
+    ("timed out with a result last: cost unknown, the process outlived it",
+     [*STARTED, result()], "timed_out", ("timed_out", None, None)),
     ("timed out in a later turn: cost unknown",
      [*STARTED, result(), init(PLUGIN), {"type": "assistant"}], "timed_out",
      ("timed_out", None, None)),
     ("stopped before a result: cost unknown", STARTED, "stopped", ("stopped", None, None)),
-    ("stopped after writing its result", [*STARTED, result(total_cost_usd=0.03)], "stopped",
-     ("stopped", 0.03, 100)),
-    ("stopped before it started: costs nothing", [], "stopped", ("stopped", 0.0, 0)),
+    ("stopped after writing its result: cost unknown", [*STARTED, result(total_cost_usd=0.03)],
+     "stopped", ("stopped", None, None)),
+    ("stopped before it started: cost unknown", [], "stopped", ("stopped", None, None)),
     ("stopped beats a missing plugin", [*hook("SessionStart"), init(None)], "stopped",
      ("stopped", None, None)),
     ("tokens: the larger of usage and modelUsage",
@@ -408,8 +415,8 @@ def kill_group(pid: int) -> None:
         pass
 
 
-@pytest.mark.parametrize("on_stop, charged", [([], 1.0), ([result(total_cost_usd=0.03)], 0.03)],
-                         ids=["no-result-charged-the-allotment", "result-on-stop-charged-it"])
+@pytest.mark.parametrize("on_stop, charged", [([], 1.0), ([result(total_cost_usd=0.03)], 1.0)],
+                         ids=["no-result", "even-a-result-on-stop"])
 def test_a_stop_asked_for_during_a_step_stops_its_session_and_the_run(
         tmp_path: Path, on_stop: list[dict], charged: float) -> None:
     folder = project(tmp_path)
