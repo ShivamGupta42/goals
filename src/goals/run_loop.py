@@ -32,8 +32,11 @@ The order of work:
    start with none uses the saved ones. A `log_start` past the end of the log is
    refused. None of these refusals writes a file, but one may leave an empty `runs/`
    folder behind: taking the lock makes it.
-3. Charge a step that a crash left open its whole allotment (`charge_interrupted`),
-   forget why the run last ended, and save.
+3. When a crash left a step open: hand it to `recover` first, when one is given (for
+   Claude Code, `run_claude.stop_leftover_session` stops a session the dead run left
+   running), then charge it its whole allotment (`charge_interrupted`). Forget why the
+   run last ended, and save. A `recover` that raises keeps the run from starting, with
+   nothing charged.
 4. Before each step: the stop file, then find the goal again and check its workspace,
    read it, and `decide`. A step: `start_step` and save, before the agent runs; run
    the agent; close the step with the figures it reported and save, before the goal
@@ -77,9 +80,12 @@ its whole allotment, so a crash charges everything the run had left, and the run
 at its cap the next time it starts. A per-step share would avoid that, but it is a
 number the owner must choose; a later slice may add one.
 
-A stop file is checked before each step and right after one. The run that honours it
-ends with exit 130 and removes it only after its final ledger is saved; if that save
-fails, the file stays and the reason says so. A run that ends for any other reason
+A stop file is checked before each step and right after one. Each step's request also
+carries `should_stop`, which looks for it, so an agent can stop its session while it
+runs and report the step as `stopped`; the decision core treats that as a stop too,
+even when the file is gone by then. The run that honours a stop ends with exit 130 and
+removes the file only after its final ledger is saved; if that save fails, the file
+stays and the reason says so. A run that ends for any other reason
 (Ctrl-C included) leaves a stop file in place, and the next start honours it. A stop
 file left from before is honoured the same way when a run starts.
 
@@ -107,9 +113,10 @@ The folder is made absolute first, so the agent and its log folder get absolute 
 A step's log folder is made without its parents, so a goal folder that is gone is not
 made again.
 
-Not tested here, because nothing can do it yet: stopping a step while it runs, a
-reply from the person delivered to the session that asked, and the check that the
-plugin and its hooks are installed (the session starter has no state for that yet).
+Not tested here, because nothing can do it yet: a reply from the person delivered to
+the session that asked. Stopping a real session while it runs, stopping one a dead run
+left running, and the plugin and hook checks are tested with the Claude Code adapter
+(`goals.run_claude`, in tests/test_run_claude.py).
 """
 
 from __future__ import annotations
@@ -139,6 +146,7 @@ from goals.runner.decide import (
 from goals.runner.ledger import (
     Caps,
     Ledger,
+    StepRecord,
     charge_interrupted,
     load_ledger,
     save_ledger,
@@ -180,6 +188,10 @@ class _LockLost(Exception):
     now, so the run writes nothing more: not the ledger, not the stop file."""
 
 
+def _never_stop() -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class StepRequest:
     """What the loop hands the agent for one step."""
@@ -193,10 +205,17 @@ class StepRequest:
     seconds: float | None  # the step's clock; None when the caps set no step_minutes
     log_folder: Path  # an empty folder the loop made for this step's own records
     env: dict[str, str] = field(default_factory=dict)  # added to the agent's environment
+    # True once you have asked the run to stop (the stop file is there). An agent may ask
+    # it while its session runs, stop the session, and report the step as "stopped".
+    should_stop: Callable[[], bool] = field(default=_never_stop, compare=False, repr=False)
 
 
 #: The agent: runs one step and says how it ended. Anything it raises ends the run.
 Agent = Callable[[StepRequest], StepOutcome]
+#: Called with a step a crash left open and that step's log folder, before the step is
+#: charged: for an adapter to stop a session the dead run left running. What it returns
+#: is not used; anything it raises keeps the run from starting.
+Recover = Callable[[StepRecord, Path], object]
 
 
 @dataclass(frozen=True)
@@ -223,6 +242,7 @@ def run_loop(
     first_prompt: str = NEXT_PROMPT,
     allotment_usd: float | None = None,
     allotment_tokens: int | None = None,
+    recover: Recover | None = None,
 ) -> RunResult:
     """Run the goal in `folder` step by step until a rule says stop, and say why it stopped.
 
@@ -230,8 +250,9 @@ def run_loop(
     `first_prompt` is the prompt of the first step this call runs, resumed or not;
     whether anything but `/goals:next` serves better there is not known yet. The
     allotments, when given, are each step's share, cut to what the caps leave; by
-    default a step may spend all that is left. See the module notes for the order of
-    work, the files, and what each failure does.
+    default a step may spend all that is left. `recover`, when given, sees a step a
+    crash left open before it is charged. See the module notes for the order of work,
+    the files, and what each failure does.
     """
     folder = Path(os.path.abspath(folder))  # the agent and its log folder get absolute paths
     try:
@@ -253,7 +274,8 @@ def run_loop(
         return RunResult(_not_started(exc), None, None)
     run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
                new_session_id=new_session_id, first_prompt=first_prompt,
-               allotment_usd=allotment_usd, allotment_tokens=allotment_tokens)
+               allotment_usd=allotment_usd, allotment_tokens=allotment_tokens,
+               recover=recover)
     result: RunResult | None = None
     try:
         with hold_lock(run.runs, started_at=started_at) as mine:
@@ -279,6 +301,7 @@ class _Run:
     first_prompt: str
     allotment_usd: float | None
     allotment_tokens: int | None
+    recover: Recover | None
     ledger: Ledger | None = None  # what the run knows; saved after each change
     where: str = "starting"  # what the run was doing, for the reason of a failure
     mine: LockOwner | None = None  # the lock record this run wrote
@@ -296,7 +319,9 @@ class _Run:
         """The run, once it holds the lock."""
         self.mine = mine
         try:
-            ledger = replace(charge_interrupted(self._open(caps)), stop_reason=None)
+            opened = self._open(caps)
+            self._recover(opened)
+            ledger = replace(charge_interrupted(opened), stop_reason=None)
             self._save(ledger)
         except (*_FAILURES, _LockLost) as exc:
             return RunResult(_not_started(exc), None, self.path)
@@ -335,6 +360,23 @@ class _Run:
                              f"the log holds {size} events now: the ledger {self.path} does not "
                              "belong to this goal's log")
         return ledger
+
+    def _recover(self, ledger: Ledger) -> None:
+        """Hand a step a crash left open to `recover`, before it is charged. GoalsError when
+        recover fails: the run must not start a session while the old one may still run."""
+        step = ledger.open_step()
+        if step is None or self.recover is None:
+            return
+        try:
+            self.recover(step, self._step_folder(step.number))
+        except Exception as exc:  # noqa: BLE001 - any failure of recover keeps the run from starting
+            raise GoalsError(
+                f"step {step.number} was left open by a run that ended early, and looking for "
+                f"a session it left running failed ({type(exc).__name__}: {exc}). Nothing was "
+                "charged. Stop that session by hand if it still runs, then start again") from exc
+
+    def _step_folder(self, number: int) -> Path:
+        return self.runs / self.run_id / f"step-{number:04d}"
 
     def _steps(self) -> Decision:
         """Step after step until a decision other than continue. Raises on a failure."""
@@ -410,7 +452,7 @@ class _Run:
             raise ValueError(f"the session id source gave {_short(session_id)}; a step needs a "
                              "non-empty text id")
         started_at = _check_time(self.clock())
-        log_folder = self.runs / self.run_id / f"step-{number:04d}"
+        log_folder = self._step_folder(number)
         log_folder.mkdir(exist_ok=True)  # no parents: a goal folder that is gone stays gone
         started = start_step(ledger, session_id=session_id, phase_id=before.phase_id,
                              started_at=started_at, allotment_usd=usd,
@@ -421,7 +463,8 @@ class _Run:
                            session_id=session_id, allotment_usd=usd, allotment_tokens=tokens,
                            seconds=_step_clock(caps, ledger.active_seconds),
                            log_folder=log_folder,
-                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"})
+                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"},
+                           should_stop=lambda: stop_requested(self.runs))
 
     def _check_lock(self) -> None:
         """Raise _LockLost unless the goal's lock still holds this run's record."""

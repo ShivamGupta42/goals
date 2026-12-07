@@ -546,6 +546,7 @@ def test_when_every_goal_is_finished_the_engines_pick_is_returned(tmp_path: Path
 # --- Step states ----------------------------------------------------------------------------
 
 STEP_STATES = [("finished", "ok"), ("budget_hit", "budget_hit"), ("timed_out", "timed_out"),
+               ("stopped", "stopped"),
                ("error", "error"), ("didnt_start", "did_not_start"), ("crashed", "error"),
                ("", "error"), ("ok", "error"), (None, "error"), (["finished"], "error")]
 

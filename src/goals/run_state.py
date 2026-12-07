@@ -43,6 +43,7 @@ _STEP_STATES: dict[str, StepState] = {
     "finished": "ok",
     "budget_hit": "budget_hit",
     "timed_out": "timed_out",
+    "stopped": "stopped",
     "error": "error",
     "didnt_start": "did_not_start",
 }

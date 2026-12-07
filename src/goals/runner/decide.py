@@ -27,10 +27,11 @@ EXIT_STOPPED = 130
 
 #: How a step's session ended. `budget_hit` and `timed_out` mean the step reached
 #: its own allotment or clock; the run's caps then decide what happens next.
-StepState = Literal["ok", "budget_hit", "timed_out",
+#: `stopped` means its session was stopped because you asked the run to stop.
+StepState = Literal["ok", "budget_hit", "timed_out", "stopped",
                     "did_not_start", "plugin_missing", "hooks_missing", "error"]
-#: The only step states after which the run may go on. Any other state, named in
-#: AGENT_ERRORS or not, is treated as an agent or tool error.
+#: The only step states after which the run may go on. Any other state but `stopped`,
+#: named in AGENT_ERRORS or not, is treated as an agent or tool error.
 FINE_STATES = frozenset({"ok", "budget_hit", "timed_out"})
 #: Step states that mean the agent tool itself failed, so the run must not go on.
 AGENT_ERRORS = frozenset({"did_not_start", "plugin_missing", "hooks_missing", "error"})
@@ -74,7 +75,8 @@ def decide(
 ) -> Decision:
     """What the run does next. The first rule that matches wins:
 
-    1. A stop request from the person: stopped (130).
+    1. A stop request from the person, or a step whose session was stopped at their
+       request (`outcome` in state `stopped`): stopped (130).
     2. The goal is complete: done (0).
     3. The step just run (`outcome`) ended in an agent or tool error, or in any
        state not known to be fine: agent_error (5).
@@ -104,7 +106,7 @@ def decide(
     if open_step is not None:
         raise ValueError(f"step {open_step.number} has no result yet: "
                          "close it, or charge it with charge_interrupted, before deciding")
-    if stop_requested:
+    if stop_requested or (outcome is not None and outcome.state == "stopped"):
         return Decision("stopped", "stopped by you", EXIT_STOPPED)
     if state.complete:
         reached = _caps_reached(ledger)
@@ -178,8 +180,8 @@ def count_progress(ledger: Ledger, before: RunState, after: RunState,
     The stall count goes back to 0 when the step got a phase accepted, and up by 1
     when it did not, so a silent step (the goal's log did not grow at all) counts
     double. A step whose state is not in FINE_STATES leaves the count alone: the
-    run stops on the error, not on a stall. Failed reviews keep the highest count
-    seen per phase.
+    run stops on the error, or on your stop, not on a stall. Failed reviews keep the
+    highest count seen per phase.
     """
     reviews = dict(ledger.failed_reviews)
     for phase, count in after.failed_reviews.items():
