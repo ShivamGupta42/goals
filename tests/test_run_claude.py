@@ -2,7 +2,7 @@
 
 `claude` is a small script in a temp folder that notes how it was started and prints
 stream-json records shaped like a real session's (made up here, not copied from one).
-Three tests drive the real loop with it: a stop asked for while a step runs, a session
+Four tests drive the real loop with it: a stop asked for while a step runs, a session
 left running by a loop that was killed hard, and a step whose plugin is missing.
 """
 
@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -351,6 +352,9 @@ OUTCOMES = [
     ("timed out with no result: cost unknown", STARTED, "timed_out", ("timed_out", None, None)),
     ("timed out with a result last: cost unknown, the process outlived it",
      [*STARTED, result()], "timed_out", ("timed_out", None, None)),
+    ("a result, then a later turn that ended without one: cost unknown",
+     [*STARTED, result(), init(PLUGIN), {"type": "assistant"}], "finished",
+     ("ok", None, None)),
     ("timed out in a later turn: cost unknown",
      [*STARTED, result(), init(PLUGIN), {"type": "assistant"}], "timed_out",
      ("timed_out", None, None)),
@@ -414,6 +418,69 @@ def test_how_a_session_ended_becomes_the_steps_outcome(name: str, records: list[
     assert (outcome.state, outcome.cost_usd, outcome.tokens) == expected
     assert outcome.seconds == 12.5
     assert isinstance(outcome.detail, str) and outcome.detail
+
+
+@pytest.mark.parametrize("exit_code", [-signal.SIGKILL, -signal.SIGTERM])
+def test_a_session_killed_from_outside_has_an_unknown_cost(exit_code: int) -> None:
+    # Its result record is the last line, but something else ended it while it ran on.
+    ended = session_result([*STARTED, result()], "finished", exit_code=exit_code)
+    outcome = step_outcome(ended, PLUGIN)
+    assert (outcome.state, outcome.cost_usd, outcome.tokens) == ("ok", None, None)
+    assert step_outcome(session_result([*STARTED, result()], "finished", exit_code=0),
+                        PLUGIN).cost_usd == 0.04
+
+
+def test_a_session_killed_from_outside_while_running_is_charged_in_full(tmp_path: Path) -> None:
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"), hang=True)
+    pid_file = tmp_path / "step-0001" / "session.pid"
+
+    def kill_it() -> None:
+        deadline = time.monotonic() + 30
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if pid_file.exists():
+            os.kill(json.loads(pid_file.read_text())["pid"], signal.SIGKILL)
+
+    killer = threading.Thread(target=kill_it, daemon=True)
+    killer.start()
+    outcome = agent_for(tmp_path, claude_bin, plugin_dir=tmp_path / "plugin")(
+        step_request(tmp_path, seconds=60.0))
+    killer.join(timeout=30)
+    assert (outcome.cost_usd, outcome.tokens) == (None, None)
+
+
+@pytest.mark.parametrize("log, cost", [
+    ([*hook("SessionStart"), init(PLUGIN), result()], None),  # it ran: what it spent is unknown
+    ([], 0.0),  # nothing began
+], ids=["a-session-ran", "nothing-began"])
+def test_a_session_run_session_could_not_finish_has_an_unknown_cost(
+        tmp_path: Path, monkeypatch, log: list[dict], cost) -> None:
+    # Here: its record ends with a result, then removing its pid file failed.
+    def run_session(session: claude.SessionRequest) -> claude.SessionResult:
+        session.log_path.write_text("".join(json.dumps(line) + "\n" for line in log))
+        raise PermissionError(13, "not allowed")
+
+    monkeypatch.setattr(claude, "run_session", run_session)
+    outcome = agent_for(tmp_path, tmp_path / "bin" / "claude", plugin_dir=PLUGIN)(
+        step_request(tmp_path))
+    assert outcome.cost_usd == cost
+    assert outcome.detail.startswith("the session could not be run")
+
+
+def test_a_step_is_refused_before_it_starts_when_start_times_cannot_be_read(
+        tmp_path: Path, monkeypatch) -> None:
+    # No usable `ps`: a session left running could not be told apart later.
+    empty = tmp_path / "no-ps-here"
+    empty.mkdir()
+    monkeypatch.setitem(claude._PS_ENV, "PATH", str(empty))
+    started, real = [], claude.run_session
+    monkeypatch.setattr(claude, "run_session",
+                        lambda session: started.append(session) or real(session))
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    outcome = agent_for(tmp_path, claude_bin)(step_request(tmp_path))
+    assert started == [] and called(tmp_path) is None  # no session was even begun
+    assert (outcome.state, outcome.cost_usd, outcome.tokens) == ("did_not_start", 0.0, 0)
+    assert outcome.detail.startswith("not started:") and "start time" in outcome.detail
 
 
 def test_the_plugin_folder_is_compared_as_the_same_folder(tmp_path: Path) -> None:
@@ -700,6 +767,7 @@ IGNORED = [
     ("a run whose ledger cannot be loaded", "damaged ledger"),
     ("a step other than the open one", "other step"),
     ("a run folder that is a symlink", "linked run"),
+    ("a ledger that is a symlink", "linked ledger"),
 ]
 
 
@@ -723,6 +791,11 @@ def test_a_pid_file_no_open_step_vouches_for_is_ignored_and_named(
             (runs_folder / "r1" / LEDGER_NAME).unlink()
         if how == "damaged ledger":
             (runs_folder / "r1" / LEDGER_NAME).write_text("not a ledger")
+        if how == "linked ledger":  # a real ledger with that step open, reached by a link
+            ledger = runs_folder / "r1" / LEDGER_NAME
+            real = tmp_path / "real-ledger.json"
+            ledger.rename(real)
+            ledger.symlink_to(real)
 
     said = stop_leftover_sessions(runs_folder)
 
@@ -730,6 +803,18 @@ def test_a_pid_file_no_open_step_vouches_for_is_ignored_and_named(
     assert real_signals(signals_sent) == []
     assert live_session.poll() is None
     assert pid_file.exists()  # not touched
+
+
+def test_a_runs_folder_that_is_a_symlink_stops_the_start_and_nothing_is_signalled(
+        tmp_path: Path, live_session, signals_sent) -> None:
+    real = tmp_path / "real-runs"
+    real.mkdir()
+    name_it(a_run(real, "r1", open_step=True), live_session)
+    (tmp_path / "runs").symlink_to(real)
+    with pytest.raises(RuntimeError):
+        stop_leftover_sessions(tmp_path / "runs")
+    assert real_signals(signals_sent) == []
+    assert live_session.poll() is None
 
 
 def test_pid_files_left_in_closed_steps_are_named_but_do_not_stop_a_start(tmp_path: Path,

@@ -13,9 +13,10 @@ Two things only an unattended run asks for (the bench asks for neither):
   yes, the session's group gets SIGINT first, then SIGTERM, then SIGKILL, and the
   session ends as `stopped`. The clock's path keeps its own two signals.
 - `pid_path`, a small file naming the session: its pid, its process group, its start
-  time as `ps` prints it, and the session id it was started with. It is written (through a temp file and a rename)
-  before the wait, and removed once the session has ended. A runner that is killed
-  hard leaves it behind, and `stop_leftover` stops that session from it later.
+  time as `ps` prints it, and the session id it was started with. It is written
+  (through a temp file and a rename) before the wait, and removed once the session has
+  ended. A runner that is killed hard leaves it behind, and `stop_leftover` stops that
+  session from it later. With no start time to record, the session is stopped at once.
 
 Standard library only, and no import from the rest of `goals`: the test bench
 loads this file by its path, so that it always runs the copy in its own checkout.
@@ -321,8 +322,13 @@ def write_pid_file(path: Path, pid: int, session_id: str | None) -> None:
     The session was started with `start_new_session`, so it leads a process group of
     its own whose id is its pid. The text goes to a temp file beside `path` (private to
     its owner), then a rename puts it in place, so a reader never sees half of one.
+    OSError, with nothing written, when `ps` cannot give the start time.
     """
-    text = json.dumps({"pid": pid, "pgid": pid, "started": process_start(pid),
+    started = process_start(pid)
+    if started is None:  # a record with no start time could never be trusted later
+        raise OSError(f"the start time of pid {pid} cannot be read with ps, so no pid file "
+                      "that could later tell this session apart was written")
+    text = json.dumps({"pid": pid, "pgid": pid, "started": started,
                        "session_id": session_id}, sort_keys=True) + "\n"
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(name)
@@ -484,7 +490,7 @@ def _live_members(pgid: int) -> bool:
     """Whether the group has a process that is not a zombie. True when `ps` cannot say, so a
     group that cannot be checked is never taken for gone."""
     try:
-        done = subprocess.run(["ps", "-A", "-o", "pgid=,stat="], capture_output=True,
+        done = subprocess.run(["ps", "-A", "-o", "pgid=", "-o", "stat="], capture_output=True,
                               text=True, env=_PS_ENV, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return True

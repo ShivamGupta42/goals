@@ -568,6 +568,39 @@ def test_the_pid_file_is_whole_before_it_takes_its_name(tmp_path: Path, monkeypa
     assert [p.name for p in tmp_path.iterdir()] == ["session.pid"]  # no temp file left
 
 
+def test_a_session_whose_start_time_cannot_be_read_is_stopped_and_not_named(
+        tmp_path: Path, monkeypatch) -> None:
+    # A pid file with no start time could never be trusted later, so none is written.
+    claude = stoppable_claude(tmp_path)
+    asked = []
+    monkeypatch.setattr(starter, "process_start", lambda pid: asked.append(pid))
+    try:
+        with pytest.raises(OSError):
+            run_session(request(tmp_path, claude, pid_path=tmp_path / "session.pid",
+                                session_id=LEFT))
+        (session,) = asked
+        assert gone(session)
+        assert not (tmp_path / "session.pid").exists()
+    finally:
+        for session in asked:
+            kill_group(session)
+
+
+def test_the_group_scan_asks_ps_for_two_columns_and_reads_them(monkeypatch) -> None:
+    asked = []
+    recorded = "    1 Ss  \n  605 Z   \n  605 Z+  \n  606 S+  \n  606 Z   \n"
+
+    def run(argv, **options):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=recorded, stderr="")
+
+    monkeypatch.setattr(starter.subprocess, "run", run)
+    assert starter._live_members(605) is False  # only zombies
+    assert starter._live_members(606) is True
+    assert starter._live_members(999) is False
+    assert asked[0] == ["ps", "-A", "-o", "pgid=", "-o", "stat="]
+
+
 def test_a_session_whose_pid_file_cannot_be_written_is_stopped(tmp_path: Path,
                                                                monkeypatch) -> None:
     claude = stoppable_claude(tmp_path)

@@ -99,7 +99,7 @@ def claude_agent(
         claude_bin = os.path.abspath(claude_bin)
 
     def run_step(request: StepRequest) -> StepOutcome:
-        refusal = _refusal(request)
+        refusal = _refusal(request) or _no_start_times()
         if refusal:
             return StepOutcome(state="did_not_start", cost_usd=0.0, tokens=0, seconds=0.0,
                                session_id=None, detail=refusal)
@@ -259,8 +259,9 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
     Cost and tokens are None (unknown, so the loop charges the step's whole allotment)
     unless the record settles them:
 
-    - A session cut off by its clock or by a stop: always unknown. A result record may
-      be its last line, but the process ran on after it until it was stopped.
+    - A session cut off by its clock or by a stop, or ended by a signal from outside (a
+      negative exit code): always unknown. A result record may be its last line, but the
+      process ran on after it until it was stopped.
     - A session that never started: 0.0 and 0 when the log holds no record of a session
       at all (no `system`, `assistant`, `user` or `result` record: the program failed
       before it began); the last result record's figures when that record ends the log;
@@ -276,7 +277,7 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
     end = ended.ending
     session_id = ended.session_id if isinstance(ended.session_id, str) and ended.session_id \
         else None
-    if ended.state in ("timed_out", "stopped"):
+    if ended.state in ("timed_out", "stopped") or _killed(ended.exit_code):
         cost, tokens = None, None
     elif not end.get("started") and not end.get("session_records"):
         cost, tokens = 0.0, 0
@@ -346,6 +347,16 @@ def _refusal(request: StepRequest) -> str | None:
     return None
 
 
+def _no_start_times() -> str | None:
+    """Why no session may start when `ps` cannot give a process's start time: its pid file
+    could never tell it apart from a later process, so a session left running by a crash
+    could not be stopped, and every later start would refuse it."""
+    if claude.process_start(os.getpid()) is not None:
+        return None
+    return ("not started: the start time of a process cannot be read (no usable ps), so a "
+            "session left running could not be told apart from another process later")
+
+
 def _is_uuid(text: object) -> bool:
     if not isinstance(text, str):
         return False
@@ -357,14 +368,21 @@ def _is_uuid(text: object) -> bool:
 
 def _could_not_run(session: claude.SessionRequest, exc: OSError) -> claude.SessionResult:
     """How a session that `run_session` could not run ended, from whatever record it left:
-    the program would not start, the log could not be opened, or the pid file could not be
-    written (the session was stopped first)."""
-    end = claude.session_ending(claude.read_jsonl(session.log_path))
+    the program would not start, the log could not be opened, the pid file could not be
+    written (the session was stopped first), or it could not be removed. It may have been
+    cut off, so its figures count as unknown even when a result record ends its log;
+    only a log with no record of a session costs nothing."""
+    end = {**claude.session_ending(claude.read_jsonl(session.log_path)), "result_last": False}
     return claude.SessionResult(
         state="error" if end["started"] else "didnt_start", session_id=end["session_id"],
         cost_usd=end["cost_usd"], models_used=end["models_used"],
         detail=f"the session could not be run ({type(exc).__name__}: {exc.strerror or exc})",
         ending=end)
+
+
+def _killed(exit_code: object) -> bool:
+    """Whether a signal ended the process (a negative exit code from subprocess)."""
+    return isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code < 0
 
 
 def _tokens(end: dict) -> int | None:
