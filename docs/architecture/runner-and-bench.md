@@ -487,7 +487,11 @@ only):
   shows for a hook that fails, and how to tell the goals plugin's SessionStart hook
   from another plugin's or the project's.
 - That `--disallowedTools` after `--allowedTools` works as meant: no saved session
-  used it.
+  used it. The same goes for every rule the command passes: the `Edit(//...)` and
+  `Write(//...)` denies on the event store and `runs/` (and whether a path's other
+  spelling, such as `/var` for `/private/var`, is needed), the `git -C <folder> <command>`
+  allows and push deny, and the `goals run` deny. None has been seen working in a real
+  session; the command's tests check only that they are passed to `claude`.
 - Whether helper agents still running when the result record is written go on
   billing after it, and whether anything ever follows the result record in a session
   that ends by itself. The agent counts a cost as known only when the result record
@@ -551,9 +555,10 @@ goals run --status [--run-id ID]                             # read-only
    included), starting or resuming a run is refused, since it would spend past the
    outer run's cap. `--stop` and `--status` still work there.
 2. The options: the limits above; a share of the money cap under one cent, or of a
-   token cap under one token, is refused. Options that only mean something with
-   `--unattended` are refused without it, so `goals run` alone still only prints the
-   instruction.
+   token cap under one token, is refused, and so is a `--run-id` that cannot name a
+   folder, an empty `--model`, and an `--allow` rule that is empty or starts with `-`.
+   Options that only mean something with `--unattended` are refused without it, so
+   `goals run` alone still only prints the instruction.
 3. `--pass-env` names must be set here.
 4. The goals plugin folder, which sessions load with `--plugin-dir`: the checkout this
    `goals` package runs from (a source checkout or an editable install), else the
@@ -569,13 +574,15 @@ goals run --status [--run-id ID]                             # read-only
    Before creating it, the folder must be in a git repository, and for a goal worked
    in place it must pass the secrets check below. Without an objective, `find_goal`
    picks the goal (`--goal ID` to name one), refusing when two unfinished goals make
-   the choice unclear.
+   the choice unclear. A refusal found after an objective created its goal says the
+   goal exists and how to start it (`--goal <id>`), since the objective would now make
+   a second one.
 7. The goal's folder must be in a git repository and hold no untracked secret file:
    `git status --porcelain -z --untracked-files=all` (with optional locks off, so not
    even git's index is refreshed) must list no file git neither tracks nor ignores
    whose name matches `SECRET_FILE_PATTERNS` (`.env`, `.env.*`, `*.pem`, `*.key`,
    `id_rsa*`, `id_ecdsa*`, `id_ed25519*`). The message names each file and says to
-   ignore it or move it. A refusal after the goal was created says so and how to start it.
+   ignore it or move it.
 8. The run id: `--run-id`, or the time and a random part. A new run under an id that
    exists is refused; `--resume` without `--run-id` takes the goal's only run, and
    refuses when there are several.
@@ -596,11 +603,17 @@ goals run --status [--run-id ID]                             # read-only
   the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
   (`events.jsonl`, where your recorded replies live, its lock, and `goal.json`), so a
   session cannot forge your yes with a file tool. Each path is named as given, resolved,
-  and on macOS in its short form (`/var/...` for `/private/var/...`). The rest of the
+  as reached from the folder the session works in (git gives it resolved; a folder
+  reached through a symlink is named through it too), and on macOS in its short form
+  (`/var/...` for `/private/var/...`). The rest of the
   goal's folder is not denied, because the handoff tells sessions to write there: the
   evidence draft (`evidence-p1.json`, also `evidence_file` in `goals next --json`) and
   `architecture.md`. Claude Code's permission docs say an `Edit` rule covers every tool
-  that edits files, and a deny rule wins over an allow rule.
+  that edits files, and a deny rule wins over an allow rule. None of these rules has
+  been seen working in a real session yet (see "Needs a paid probe" above). The
+  `goals run` deny also refuses step 15 of the full handoff (`goals run --adapter`) and
+  a `goals run --stop` or `--status` typed by a session; `goals next` gives the same
+  instruction.
 - The environment: `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SHELL`, `TMPDIR`, Claude
   Code's own login variables (`CLAUDE_LOGIN_ENV`: the API key and tokens, the base URL
   and custom headers, profiles and federation, `CLAUDE_CONFIG_DIR`, and the Bedrock,
@@ -618,6 +631,11 @@ and how to reach the run from another terminal. It sets `GOALS_UNATTENDED=1` in 
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
 `recover` to the loop. A signal between steps also ends the run with exit 130.
+
+**A small remainder.** When less than one cent is left under the money cap, the money
+cap is not reached, but the Claude Code agent refuses the next step (a budget under one
+cent), so the run ends with exit 5, and so does every start after it. Shares make such
+remainders likelier. Start a new run with new limits.
 
 **`--resume`** goes on with a saved run under its own caps: a limit option that differs
 from the saved one is refused, and one that matches is fine. The share is not saved,

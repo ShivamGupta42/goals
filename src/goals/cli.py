@@ -1053,8 +1053,8 @@ def run(
         ("--claude-bin", claude_bin != "claude"),
     ) if given]
     if stop or status:
-        if stop and status or unattended or used:
-            _refuse("--stop and --status go alone (with --goal, and --run-id for --status)")
+        if stop and status or used:
+            _refuse("--stop and --status take only --goal (and --run-id for --status)")
         code = run_command.stop_or_status(stop=stop, cwd=Path.cwd(), goal_id=goal, run_id=run_id,
                                           out=typer.echo, err=_echo_err)
         raise typer.Exit(code)

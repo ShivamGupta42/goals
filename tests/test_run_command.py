@@ -608,6 +608,7 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
     assert stopped.exit_code == 0 and "Left the stop file" in stopped.output
     shown = cli.invoke(app, ["run", "--status"])
     assert shown.exit_code == 0 and "Stop file: yes" in shown.output
+    assert cli.invoke(app, ["run", "--unattended", "--status"]).exit_code == 0
     assert cli.invoke(app, ["run", "--status", "--max-usd", "5"]).exit_code == REFUSED
     assert cli.invoke(app, ["run", "--stop", "--run-id", "r1"]).exit_code == REFUSED
 
@@ -807,6 +808,9 @@ def test_unattended_options_without_unattended_are_refused(tmp_path, monkeypatch
     (["--max-usd", "nan"], "--max-usd must be a number above zero"),
     (["--max-usd", "0.05"], "under one cent"),
     (["--max-usd", "5", "--adapter", "codex"], "--adapter is for the printed instruction"),
+    (["--max-usd", "5", "--run-id", "../x"], "a run id is 1 to 64 letters"),
+    (["--max-usd", "5", "--allow=-x"], "is not a tool rule"),
+    (["--max-usd", "5", "--model", ""], "--model is empty"),
 ])
 def test_the_command_refuses_before_making_anything(tmp_path, monkeypatch, args, says) -> None:
     folder = repo(tmp_path)
@@ -817,6 +821,36 @@ def test_the_command_refuses_before_making_anything(tmp_path, monkeypatch, args,
 
     assert result.exit_code == REFUSED and says in result.output
     assert files(folder) == before and not (folder / ".agent-workflow").exists()
+
+
+def test_a_refusal_after_the_goal_was_made_says_so_and_how_to_start_it(tmp_path) -> None:
+    # A path a deny rule cannot name is only found once the goal's folders exist.
+    folder = repo(tmp_path / "odd[1]", branch="main")
+    agent, out = StandIn(), Output()
+
+    assert start(folder, agent, out=out, objective="ship it") == REFUSED
+
+    assert "cannot name plainly" in out.text and agent.requests == []
+    assert "The goal ship-it was created in" in out.text
+    assert "goals run --unattended --goal ship-it" in out.text
+
+
+def test_a_session_in_a_folder_reached_through_a_symlink_is_denied_in_that_spelling(
+        tmp_path) -> None:
+    real = goal_repo(tmp_path / "real")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    folder = tmp_path / "link" / real.name
+    agent = StandIn()
+
+    assert start(folder, agent, limits=Limits(max_usd=5.0, max_steps=1)) == CAP_HIT
+
+    denied = agent.options["denied_tools"]
+    state = folder / ".agent-workflow" / "goals" / "ship-it"
+    assert os.path.realpath(state) != str(state)  # the session's spelling is not git's
+    for target in (state / "events.jsonl", state / "goal.json"):
+        assert f"Edit(/{target})" in denied
+    assert f"Edit(/{state}/runs/**)" in denied
+    assert f"Edit(/{os.path.realpath(state)}/runs/**)" in denied
 
 
 def test_a_full_run_from_an_objective_completes_the_goal_in_its_worktree(

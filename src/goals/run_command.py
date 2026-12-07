@@ -326,8 +326,8 @@ def _shown(value: object) -> str:
 # --- Tools, environment, plugin folder ---------------------------------------------------
 
 
-def tool_rules(goal_folder: Path, goal_dir: Path,
-               extra: Sequence[str] = ()) -> tuple[list[str], list[str]]:
+def tool_rules(goal_folder: Path, goal_dir: Path, extra: Sequence[str] = (), *,
+               work_folder: Path | None = None) -> tuple[list[str], list[str]]:
     """The allowed and denied tool rules for every session of a run.
 
     Allowed: `ALLOWED_TOOLS`, the approved git commands in the `git -C <goal folder>` form
@@ -337,16 +337,18 @@ def tool_rules(goal_folder: Path, goal_dir: Path,
     (`goal_dir`): everything under `runs/` (its ledgers, the lock, the stop file, the pid
     files) and the event store (`EVENT_STORE_FILES`). An `Edit` rule covers every tool
     that edits files; the `Write` rule is there too. Each folder is named in every
-    spelling `_spellings` gives. Defence in depth, not a sandbox: a session that may run
-    Python can still write anywhere.
+    spelling `_spellings` gives, also as reached from `work_folder`, the folder the
+    session works in (git gives the goal's folders resolved; a session started in a
+    folder reached through a symlink may name them through it). Defence in depth, not a
+    sandbox: a session that may run Python can still write anywhere.
     GoalsError when a folder's path holds a character a rule cannot name plainly.
     """
     allowed, denied = list(ALLOWED_TOOLS), list(DENIED_TOOLS)
-    for folder in _spellings(goal_folder):
+    for folder in _spellings(goal_folder, via=work_folder):
         prefix = git_in(folder)
         allowed += [f"Bash({prefix} {command}:*)" for command in GIT_ALLOWED]
         denied.append(f"Bash({prefix} push:*)")
-    for folder in _spellings(goal_dir):
+    for folder in _spellings(goal_dir, via=work_folder):
         if _PATTERN_CHARS & set(str(folder)) or any(not ch.isprintable() for ch in str(folder)):
             raise GoalsError(
                 f"the goal's folder {folder} has a character (one of "
@@ -360,11 +362,22 @@ def tool_rules(goal_folder: Path, goal_dir: Path,
     return allowed, denied
 
 
-def _spellings(folder: Path) -> list[Path]:
+def _spellings(folder: Path, *, via: Path | None = None) -> list[Path]:
     """Every spelling of a folder a session may use: as given (made absolute), resolved,
-    and on macOS the short form of a folder under /private (/var for /private/var, /tmp for
-    /private/tmp), when it leads to the same place."""
-    found = [Path(os.path.abspath(folder)), Path(os.path.realpath(folder))]
+    as reached from `via` (the nearest folder at or above `via` that resolves to one
+    holding it), and on macOS the short form of a folder under /private (/var for
+    /private/var, /tmp for /private/tmp), when it leads to the same place."""
+    real = os.path.realpath(folder)
+    found = [Path(os.path.abspath(folder)), Path(real)]
+    if via is not None:
+        here = Path(os.path.abspath(via))
+        for above in (here, *here.parents):
+            try:
+                inside = Path(real).relative_to(os.path.realpath(above))
+            except ValueError:
+                continue
+            found.append(above / inside if inside.parts else above)
+            break
     for path in list(found):
         text = str(path)
         if text.startswith("/private/"):
@@ -718,27 +731,28 @@ def start_run(
     expected failure: every one is a plain message on `err`.
     """
     make_agent = make_agent or claude_agent
+    created: list[tuple[str, Path]] = []  # the goal an objective created, once it exists
     try:
         session = _check_before_the_goal(options, environ)
         err(NOT_A_SANDBOX)
         plugin = plugin_dir or find_plugin_dir()
         claude_bin = find_claude(options.claude_bin, session)
-        plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token)
+        plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token, created=created)
         snapshot = EventStore(plan.goal_dir).snapshot()
         allowed, denied = tool_rules(Path(snapshot.topology.worktree_path), plan.goal_dir,
-                                     options.allow)
+                                     options.allow, work_folder=plan.folder)
         agent = make_agent(model=options.model, allowed_tools=allowed, denied_tools=denied,
                            base_env=session, plugin_dir=plugin, add_dir=plan.folder,
                            claude_bin=claude_bin, poll_seconds=POLL_SECONDS)
     except _EXPECTED as exc:
-        err(f"Refused: {exc}")
+        err(f"Refused: {exc}{_created_note(created)}")
         return EXIT_REFUSED
     except KeyboardInterrupt:
-        err("Stopped before the run started; no session was started.")
+        err(f"Stopped before the run started; no session was started.{_created_note(created)}")
         return EXIT_STOPPED
     except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
         err(f"Refused: an unexpected error before any session started ({type(exc).__name__}: "
-            f"{exc})")
+            f"{exc}){_created_note(created)}")
         return EXIT_REFUSED
     out(_header(plan, options))
     os.environ[UNATTENDED_ENV] = "1"  # the loop reads the goal as its sessions do
@@ -773,6 +787,14 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
         raise GoalsError("give an objective (a new goal) or --goal (an existing one), not both")
     if options.objective is not None and not options.objective.strip():
         raise GoalsError("the objective is empty")
+    if options.run_id is not None:
+        check_run_id(options.run_id)
+    if options.model is not None and not options.model.strip():
+        raise GoalsError("--model is empty; leave it out to let Claude Code pick")
+    for rule in options.allow:
+        if not rule.strip() or rule.startswith("-"):
+            raise GoalsError(f"--allow {rule!r} is not a tool rule (an empty one, or one starting "
+                             "with '-', which claude would read as a flag)")
     if options.resume:
         check_limits(options.limits)
     else:
@@ -781,16 +803,14 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
 
 
 def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], datetime],
-          token: Callable[[], str]) -> _Plan:
-    """Find or create the goal, check its folder, and settle the run id, caps and shares."""
+          token: Callable[[], str], created: list[tuple[str, Path]]) -> _Plan:
+    """Find or create the goal, check its folder, and settle the run id, caps and shares.
+    A goal an objective creates is added to `created` at once, so a refusal after it can
+    say the goal exists."""
     if options.objective is not None:
         folder, goal_dir = _create_goal(options.objective, cwd, out)
-        try:
-            check_secrets(folder)
-        except GoalsError as exc:
-            raise GoalsError(f"{exc} The goal {goal_dir.name} was created in {folder}; once this "
-                             "is fixed, start it from there with: goals run --unattended "
-                             f"--goal {goal_dir.name} and your limits") from exc
+        created.append((goal_dir.name, folder))
+        check_secrets(folder)
     else:
         folder, goal_dir = cwd, find_goal(cwd, options.goal_id)
         check_secrets(folder)
@@ -833,6 +853,17 @@ def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
         out("Not copied into the new worktree (untracked here): "
             + ", ".join(report.left_behind[:5]) + (" ..." if len(report.left_behind) > 5 else ""))
     return folder, find_goal(folder, report.snapshot.goal_id)
+
+
+def _created_note(created: list[tuple[str, Path]]) -> str:
+    """For a refusal after an objective created its goal: that the goal exists, and how to
+    start it once the problem is fixed (the objective would now create a second one)."""
+    if not created:
+        return ""
+    goal_id, folder = created[0]
+    return (f" The goal {goal_id} was created in {folder} before this was found. Once it is "
+            f"fixed, start it from there with: cd {shlex.quote(str(folder))} && goals run "
+            f"--unattended --goal {goal_id} and your limits.")
 
 
 def _header(plan: _Plan, options: RunOptions) -> str:
