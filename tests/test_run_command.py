@@ -342,7 +342,9 @@ def test_the_tool_lists_hold_the_approved_rules_and_deny_what_the_run_trusts(tmp
         "Bash(python3:*)", "Bash(pytest:*)", "Bash(ls:*)", "Bash(cat:*)", "Skill"]
     assert list(DENIED_TOOLS) == [
         "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
-        "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(goals run:*)"]
+        "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(rm -fr:*)", "Bash(rm -r -f:*)",
+        "Bash(rm -f -r:*)", "Bash(rm -Rf:*)", "Bash(rm -fR:*)",
+        "Bash(rm --recursive --force:*)", "Bash(goals run:*)"]
     assert allowed[:len(ALLOWED_TOOLS)] == list(ALLOWED_TOOLS)
     assert allowed[-1] == "Bash(npm test:*)"
     assert f"Bash(git -C {goal} commit:*)" in allowed
@@ -653,6 +655,20 @@ def test_a_new_run_under_a_run_id_that_exists_is_refused(tmp_path) -> None:
     out = Output()
     assert start(folder, out=out, run_id="r1") == REFUSED
     assert "already has a run r1" in out.text and "--resume --run-id r1" in out.text
+
+
+def test_the_header_counts_in_plain_words_and_the_warning_says_what_is_pushed(tmp_path):
+    folder = goal_repo(tmp_path)
+    out = Output()
+    start(folder, out=out, limits=Limits(max_usd=5.0, max_steps=1, max_failed_reviews=1,
+                                         max_stalled_steps=1))
+    header = "\n".join(out.out)
+    assert "1 session, 1 failed review on a phase, 1 stalled step" in header
+    assert "The run itself pushes nothing" in run_command.NOT_A_SANDBOX
+    assert "Nothing is pushed" not in run_command.NOT_A_SANDBOX
+    out = Output()
+    start(folder, out=out, run_id="r2", limits=Limits(max_usd=5.0, max_steps=2))
+    assert "2 sessions, 3 failed reviews on a phase, 3 stalled steps" in "\n".join(out.out)
 
 
 def test_the_goals_program_must_be_on_the_sessions_path(tmp_path) -> None:

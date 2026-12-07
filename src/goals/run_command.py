@@ -116,7 +116,12 @@ ALLOWED_TOOLS = (
 #: everything a step starts; this rule is defence in depth.
 DENIED_TOOLS = (
     "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
-    "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(goals run:*)",
+    "Bash(sudo:*)",
+    # The owner's `rm -rf`, and the same command spelled other common ways. A rule matches
+    # the text as written, so this is pattern matching, not a guarantee (`rm -r -v -f`).
+    "Bash(rm -rf:*)", "Bash(rm -fr:*)", "Bash(rm -r -f:*)", "Bash(rm -f -r:*)",
+    "Bash(rm -Rf:*)", "Bash(rm -fR:*)", "Bash(rm --recursive --force:*)",
+    "Bash(goals run:*)",
 )
 #: The goal's event store, in its own folder: the log of everything recorded, the
 #: person's replies included, its lock, and the snapshot built from it. Sessions may not
@@ -757,7 +762,8 @@ Warning: an unattended run is not a sandbox.
   only when typed plainly.
 - For a repository you would not hand to a stranger, run this in a throwaway copy (a
   fresh clone, or a machine you can wipe).
-- The work stays on the goal's branch. Nothing is pushed: you review it and merge it."""
+- The work stays on the goal's branch. The run itself pushes nothing: you review the
+  work and merge it."""
 
 
 @dataclass
@@ -955,8 +961,9 @@ def _header(plan: _Plan, options: RunOptions, goals_bin: str) -> str:
         lines.append(f"Limits: ${caps.money_usd:g}"
                      + (f", {caps.tokens} tokens" if caps.tokens is not None else "")
                      + f", {caps.active_hours:g} h of work, {caps.step_minutes:g} min per "
-                     f"session, {caps.max_steps} sessions, {caps.max_failed_reviews} failed "
-                     f"reviews on a phase, {caps.max_stalled_steps} stalled steps")
+                     f"session, {_counted(caps.max_steps, 'session')}, "
+                     f"{_counted(caps.max_failed_reviews, 'failed review')} on a phase, "
+                     f"{_counted(caps.max_stalled_steps, 'stalled step')}")
     usd, tokens = plan.shares
     lines.append(f"One session may spend at most ${usd:.2f}"
                  + (f" and {tokens} tokens" if tokens is not None else "")
@@ -965,6 +972,10 @@ def _header(plan: _Plan, options: RunOptions, goals_bin: str) -> str:
     lines.append(f"Sessions run goals from {goals_bin}")
     lines.append(f"From a second terminal: cd {where} && goals run --stop  (or --status)")
     return "\n".join(lines)
+
+
+def _counted(number: int, thing: str) -> str:
+    return f"{number} {thing}" + ("" if number == 1 else "s")
 
 
 def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,

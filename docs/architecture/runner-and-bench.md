@@ -615,9 +615,12 @@ goals run --status [--run-id ID]                             # read-only
   `python` and `python3`, `pytest`, `ls`, `cat`, and the Skill tool. Editing files
   needs no rule: every session runs with `acceptEdits`. `--allow "<rule>"` adds a rule.
 - Tools always refused (`DENIED_TOOLS`): `git push` (also as `git -C <goal folder>
-  push`), `gh`, `curl`, `wget`, `ssh`, `sudo`, `rm -rf`, and `goals run`, the one goals
-  command that can start agent sessions (the others start none: `goals adapter check`
-  runs only `claude --version` and `codex features list`).
+  push`), `gh`, `curl`, `wget`, `ssh`, `sudo`, `rm -rf` and the same command spelled
+  `rm -fr`, `rm -r -f`, `rm -f -r`, `rm -Rf`, `rm -fR` and `rm --recursive --force`,
+  and `goals run`, the one goals command that can start agent sessions (the others start
+  none: `goals adapter check` runs only `claude --version` and `codex features list`).
+  These are pattern matches on the command as written, not a guarantee: `rm -r -v -f`
+  or `/bin/rm -rf` is not matched.
 - Edits refused in the goal's own folder (`.agent-workflow/goals/<goal id>/`), as
   `Edit(//<path>)` and `Write(//<path>)` rules: everything under `runs/` (the ledgers,
   the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
@@ -628,8 +631,10 @@ goals run --status [--run-id ID]                             # read-only
   (`/var/...` for `/private/var/...`). The rest of the
   goal's folder is not denied, because the handoff tells sessions to write there: the
   evidence draft (`evidence-p1.json`, also `evidence_file` in `goals next --json`) and
-  `architecture.md`. Claude Code's permission docs say an `Edit` rule covers every tool
-  that edits files, and a deny rule wins over an allow rule. None of these rules has
+  `architecture.md`. Claude Code's permission docs say an `Edit(path)` rule also covers
+  writes (every tool that edits files), and that a `Write(path)` rule is accepted but may
+  never match; both are passed, and the `Edit` rule is the one relied on. A deny rule
+  wins over an allow rule. None of these rules has
   been seen working in a real session yet (see "Needs a paid probe" above). The
   `goals run` deny also refuses step 15 of the full handoff (`goals run --adapter`) and
   a `goals run --stop` or `--status` typed by a session; `goals next` gives the same
@@ -648,7 +653,7 @@ goals run --status [--run-id ID]                             # read-only
 
 **During the run.** The command prints a warning to stderr that this is not a sandbox
 (allowing `python` already allows any code; use a throwaway copy of a repository you
-would not hand to a stranger; the work stays on the goal's branch and you merge it),
+would not hand to a stranger; the work stays on the goal's branch, the run itself pushes nothing, and you merge it),
 and how to reach the run from another terminal. It sets `GOALS_UNATTENDED=1` in its own
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
