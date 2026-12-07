@@ -958,7 +958,8 @@ _UNATTENDED_PANEL = "Unattended run (--unattended)"
     "phase needs your yes, so a first run stops there (exit 2): answer in an attended "
     "session, then --resume.\n\n"
     "Exit codes: 0 done, 1 refused before any session, 2 needs you, 3 a limit was reached, "
-    "4 stuck, 5 an agent or tool error, 130 stopped.",
+    "4 stuck, 5 an agent or tool error, 130 stopped. A command line Typer cannot parse also "
+    "exits 2.",
 )
 def run(
     adapter: ModeAAdapter = typer.Option(

@@ -787,6 +787,7 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
     run_command_line = get_command(app).commands["run"]
     stop_help = next(param.help for param in run_command_line.params if param.name == "stop")
     assert stop_help == "Ask the goal's run to stop (from a second terminal)."
+    assert "cannot parse also exits 2" in " ".join(run_command_line.help.split())
     shown = cli.invoke(app, ["run", "--status"])
     assert shown.exit_code == 0 and "Stop file: yes" in shown.output
     assert cli.invoke(app, ["run", "--unattended", "--status"]).exit_code == 0

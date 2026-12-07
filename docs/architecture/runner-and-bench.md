@@ -491,7 +491,13 @@ only):
   `Write(//...)` denies on the event store and `runs/` (and whether a path's other
   spelling, such as `/var` for `/private/var`, is needed), the `git -C <folder> <command>`
   allows and push deny, and the `goals run` deny. None has been seen working in a real
-  session; the command's tests check only that they are passed to `claude`.
+  session; the command's tests check only that they are passed to `claude`. A
+  `git -C '<path with a space>'` rule also depends on the session copying the quoting
+  exactly as the handoff prints it.
+- Whether an in-place run inside the goals checkout itself can edit anything: Claude
+  Code's permission docs list a folder loaded with `--plugin-dir` as a protected path,
+  whose writes prompt in `acceptEdits` mode, so with no prompts every edit there may be
+  refused.
 - Whether helper agents still running when the result record is written go on
   billing after it, and whether anything ever follows the result record in a session
   that ends by itself. The agent counts a cost as known only when the result record
@@ -650,6 +656,20 @@ goals run --status [--run-id ID]                             # read-only
   `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
 - The working folder as its `--add-dir`, so it grants no other folder, and a stop
   check every `POLL_SECONDS` (2): a number the owner has not been asked about.
+- What else a session may do without asking, by Claude Code's own rules (not the lists
+  above): `acceptEdits` also approves `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and
+  `sed` inside the working folder; the built-in read-only commands (`head`, `tail`,
+  `grep`, `find`, `cd`, read-only `git` and others) run without asking; and in a `-p`
+  session a read outside the working folder runs without the first-read prompt.
+  `--setting-sources project,local` means the project's own settings load (its
+  `.claude/settings.json` and the untracked `.claude/settings.local.json`, with their
+  allow rules and hooks, and the `.mcp.json` servers they enable), while your user
+  settings in `~/.claude` do not.
+- Variables a session may need that the allowlist drops, to name with `--pass-env`:
+  `GOALS_MAX_PHASE_ATTEMPTS`, `PYTHONPATH`, `VIRTUAL_ENV`, `UV_*`, `XDG_CONFIG_HOME`,
+  `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`, `GPG_TTY`, `LC_ALL`, `TZ`, `HTTPS_PROXY`,
+  `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `AWS_REGION`, `AWS_PROFILE`, `CLOUD_ML_REGION`,
+  `ANTHROPIC_MODEL`.
 
 **During the run.** The command prints a warning to stderr that this is not a sandbox
 (allowing `python` already allows any code; use a throwaway copy of a repository you
