@@ -301,7 +301,7 @@ def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path
         "PATH": "/usr/bin:/bin", "GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "0"})
     request = step_request(tmp_path, prompt="yes, that is it", resume_session_id=SESSION,
                            env={"GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}, prior_usd=0.01,
-                           prior_tokens=40)
+                           prior_tokens=0)
 
     outcome = agent(request)
 
@@ -318,7 +318,7 @@ def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path
     assert (seen["env"]["GOALS_IN_RUN"], seen["env"]["GOALS_UNATTENDED"]) == ("1", "1")
     # The record gives the whole conversation's totals; the step is charged the growth.
     assert (outcome.state, outcome.session_id) == ("ok", SESSION)
-    assert outcome.cost_usd == pytest.approx(0.03) and outcome.tokens == 60
+    assert outcome.cost_usd == pytest.approx(0.03) and outcome.tokens == 100
 
 
 def test_a_fresh_reply_step_carries_its_note_and_its_own_new_id(tmp_path: Path) -> None:
@@ -565,28 +565,39 @@ def test_a_missing_plugin_or_hook_says_what_was_missing() -> None:
 
 # --- What a resumed session is charged ---------------------------------------------------
 
+def turn(usage: int | None, *totals: int, **changes) -> dict:
+    """A resumed session's result: `usage` for this run alone, `modelUsage` (one count per
+    model) and the cost for the whole conversation."""
+    return result(usage=None if usage is None else {"input_tokens": usage},
+                  modelUsage={f"m{n}": {"inputTokens": count}
+                              for n, count in enumerate(totals)} or None, **changes)
+
+
 GROWTH = [
     # name, records, session state, the earlier totals (money, tokens), expected (cost, tokens)
-    ("the growth since the earlier totals", [*STARTED, result()], "finished", (0.01, 40),
+    ("the growth since the earlier totals", [*STARTED, turn(60, 100)], "finished", (0.01, 40),
      (0.03, 60)),
-    ("equal totals: nothing more", [*STARTED, result()], "finished", (0.04, 100), (0.0, 0)),
-    ("earlier money unknown: the whole allotment", [*STARTED, result()], "finished",
+    ("equal totals: nothing more", [*STARTED, turn(0, 100)], "finished", (0.04, 100),
+     (0.0, 0)),
+    ("earlier money unknown: the whole allotment", [*STARTED, turn(60, 100)], "finished",
      (None, 40), (None, 60)),
-    ("earlier tokens unknown: the whole allotment", [*STARTED, result()], "finished",
-     (0.01, None), (0.03, None)),
-    ("a lower total than before: the whole allotment", [*STARTED, result()], "finished",
+    ("earlier tokens unknown: the totals cannot be checked, so neither is known",
+     [*STARTED, turn(60, 100)], "finished", (0.01, None), (None, None)),
+    ("a lower total than before: the whole allotment", [*STARTED, turn(60, 100)], "finished",
      (0.05, 150), (None, None)),
-    ("tokens from modelUsage only, which covers the conversation; usage covers one turn",
-     [*STARTED, result(usage={"input_tokens": 500},
-                       modelUsage={"m": {"inputTokens": 90}, "n": {"outputTokens": 10}})],
-     "finished", (0.01, 40), (0.03, 60)),
-    ("no modelUsage: tokens unknown, even with usage",
-     [*STARTED, result(modelUsage=None)], "finished", (0.01, 40), (0.03, None)),
+    ("tokens from modelUsage, which covers the conversation; usage covers one turn",
+     [*STARTED, turn(50, 90, 10)], "finished", (0.01, 40), (0.03, 60)),
+    ("a turn that used more than the totals grew by: they cover this run only",
+     [*STARTED, turn(500, 100)], "finished", (0.01, 40), (None, None)),
+    ("no usage for the turn: the totals cannot be checked", [*STARTED, turn(None, 100)],
+     "finished", (0.01, 40), (None, None)),
+    ("no modelUsage: tokens unknown, even with usage", [*STARTED, turn(60)], "finished",
+     (0.01, 40), (None, None)),
     ("another session id reported: neither figure can be tied to the earlier ones",
      [*hook("SessionStart"), init(PLUGIN, session_id="4a1b2c3d-0000-4000-8000-000000000001"),
-      result()], "finished", (0.01, 40), (None, None)),
-    ("timed out: unknown, as for any step", [*STARTED, result()], "timed_out", (0.01, 40),
-     (None, None)),
+      turn(60, 100)], "finished", (0.01, 40), (None, None)),
+    ("timed out: unknown, as for any step", [*STARTED, turn(60, 100)], "timed_out",
+     (0.01, 40), (None, None)),
     ("nothing began: nothing spent", [], "didnt_start", (0.01, 40), (0.0, 0)),
 ]
 

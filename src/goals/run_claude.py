@@ -322,12 +322,14 @@ def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,
 
     A resumed session's result record covers the whole conversation: `total_cost_usd` and
     `modelUsage` include its earlier runs (`usage` covers only this turn, so it is not
-    used here). The step's figures are those totals less what the ledger charged the
-    session before (`request.prior_usd`, `request.prior_tokens`). A kind is unknown (None,
-    so the loop charges the step's whole allotment of it) when its earlier figure is
-    unknown, when the new total is lower than the earlier one, when `modelUsage` gives no
-    tokens, and for both kinds when the session reports an id other than the one resumed:
-    its totals then cannot be tied to the earlier ones. A figure `step_outcome` already
+    used here, but to check them). The step's figures are those totals less what the ledger
+    charged the session before (`request.prior_usd`, `request.prior_tokens`). A kind is
+    unknown (None, so the loop charges the step's whole allotment of it) when its earlier
+    figure is unknown or the new total is lower than the earlier one. Both are unknown
+    when the session reports an id other than the one resumed (its totals cannot be tied
+    to the earlier ones), and when the totals cannot be shown to cover the conversation:
+    the token totals' growth is unknown, `usage` is missing, or this run's `usage` is more
+    than the totals grew by (totals that covered only this run would be charged too little). A figure `step_outcome` already
     left unknown stays so, and a step that never began still costs nothing.
     """
     if not ended.ending.get("result_last"):
@@ -337,12 +339,16 @@ def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,
             f"{outcome.detail}; the session reported id {outcome.session_id}, not "
             f"{request.resume_session_id}, the one resumed, so its totals cannot be tied to "
             "the earlier ones and the step is charged its whole allotment"))
+    grown = _growth(ended.ending.get("model_usage_tokens"), request.prior_tokens)
+    this_run = ended.ending.get("usage_tokens")
+    # The premise, checked where it can be: the per-model totals cover the whole
+    # conversation, so they grew by at least what this run used. Totals that cover only
+    # this run would grow by less, and charging the growth would charge too little.
+    covers_all = grown is not None and this_run is not None and this_run <= grown
     cost = outcome.cost_usd
     if cost is not None:
-        cost = _growth(cost, request.prior_usd)
-    tokens = outcome.tokens
-    if tokens is not None:
-        tokens = _growth(ended.ending.get("model_usage_tokens"), request.prior_tokens)
+        cost = _growth(cost, request.prior_usd) if covers_all else None
+    tokens = grown if outcome.tokens is not None and covers_all else None
     return replace(outcome, cost_usd=cost, tokens=tokens)
 
 

@@ -863,9 +863,10 @@ the ledger charged that session's earlier steps):
 | Known | Lower | The step's whole allotment |
 | Unknown: a step of that session was charged its allotment (cut off, or it reported no figure; a charge equal to the allotment counts as unknown too, which can only charge more) | Any | The step's whole allotment |
 | Any | Reported under another session id than the one resumed | The whole allotment, money and tokens |
+| Any | Not shown to cover the conversation: this run's `usage` is more than the `modelUsage` totals grew by, or either is missing, or the earlier token figure is unknown | The whole allotment, money and tokens |
 
 Tokens go the same way, from `modelUsage` alone (it covers the conversation; `usage`
-covers one turn; with no `modelUsage`, tokens are unknown). `--max-budget-usd` is the
+covers only this run, and is used to check that premise). `--max-budget-usd` is the
 step's allotment, never the allotment plus earlier spend: if the tool counts earlier
 spend against it, the session stops early, which costs little; the other way round could
 spend past the share. A reply step's pid file names the resumed session, so a crash in it
@@ -936,6 +937,13 @@ first started without `--session-id`, under the bench's own flags:
 
 Needs a paid probe:
 
+- That a resumed session reports the whole conversation's cost and token totals under the
+  run's own flags: the saved runs show it under the bench's flags only. If it reported
+  only its own run, charging the growth would record each reply step as less than it
+  spent, by up to what the ledger charged that session before. The check above (this run's
+  `usage` no more than the totals' growth) charges the whole allotment in the case where
+  `modelUsage` covers only this run; a cost that covered only this run while `modelUsage`
+  covered the whole conversation would not be caught.
 - Whether a resumed session's `--max-budget-usd` counts what it spent before.
 - Whether the hook sees the raw reply text under the run's own flags
   (`--disallowedTools`, `GOALS_UNATTENDED`, a session first started with `--session-id`):
