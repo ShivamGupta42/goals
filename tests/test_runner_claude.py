@@ -7,18 +7,25 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import pytest
 
+from goals.runner import claude as starter
 from goals.runner.claude import (
     SessionRequest,
     build_command,
     run_session,
     session_ending,
+    stop_leftover,
 )
+
+#: The folder holding the `goals` package, for a child process.
+SRC = Path(starter.__file__).resolve().parents[2]
 
 INIT = {"type": "system", "subtype": "init", "session_id": "S-1", "model": "claude-haiku-5-5",
         "claude_code_version": "2.1.331"}
@@ -244,4 +251,391 @@ def test_session_ending_of_an_empty_record() -> None:
     assert session_ending([]) == {
         "started": False, "session_id": None, "model": None, "claude_code_version": None,
         "ended": None, "error": None, "budget_hit": False, "cost_usd": None, "models_used": [],
+        "usage_tokens": None, "model_usage_tokens": None, "plugins": [], "hooks": {},
+        "result_last": False,
     }
+
+
+# ---------------------------------------------------------------- the adapter's fields
+
+
+def test_the_new_fields_left_at_their_defaults_give_the_bench_command() -> None:
+    explicit = SessionRequest(**_BENCH_STYLE, session_id=None, disallowed_tools=(),
+                              should_stop=None, poll_seconds=None, pid_path=None)
+    assert build_command(explicit) == _BENCH_COMMAND
+
+
+_TAIL = ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
+_MIDDLE = ["--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir",
+           "/tmp/run", "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+           "--max-budget-usd", "0.56"]
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({"model": None},
+     ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", *_MIDDLE,
+      "--allowedTools", "Read", "Bash(git:*)", *_TAIL]),
+    ({"session_id": "0b9e3c1a-5f7d-4e2a-9c61-2d8f4a7b1e05"},
+     ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku", *_MIDDLE,
+      "--session-id", "0b9e3c1a-5f7d-4e2a-9c61-2d8f4a7b1e05",
+      "--allowedTools", "Read", "Bash(git:*)", *_TAIL]),
+    ({"disallowed_tools": ["WebFetch", "Bash(rm:*)"]},
+     ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku", *_MIDDLE,
+      "--allowedTools", "Read", "Bash(git:*)", "--disallowedTools", "WebFetch", "Bash(rm:*)",
+      *_TAIL]),
+    ({"model": None, "session_id": "S", "resume_id": "R", "note": "n",
+      "disallowed_tools": ["WebFetch"]},
+     ["/usr/local/bin/claude", "-p", "/goals:create Add a thing", *_MIDDLE,
+      "--session-id", "S", "--resume", "R", "--append-system-prompt", "n",
+      "--allowedTools", "Read", "Bash(git:*)", "--disallowedTools", "WebFetch", *_TAIL]),
+], ids=["no-model", "session-id", "denied-tools", "all"])
+def test_the_adapter_fields_add_their_flags_only_when_set(changes, expected) -> None:
+    assert build_command(SessionRequest(**{**_BENCH_STYLE, **changes})) == expected
+
+
+# ---------------------------------------------------------------- facts read from the record
+
+_USAGE = {"input_tokens": 10, "output_tokens": 5, "cache_creation_input_tokens": 100,
+          "cache_read_input_tokens": 1000, "cache_creation": {"ephemeral_5m_input_tokens": 100,
+                                                              "ephemeral_1h_input_tokens": 0},
+          "server_tool_use": {"web_search_requests": 3}, "service_tier": "standard",
+          "output_tokens_details": {"reasoning_tokens": 4},
+          "iterations": [{"input_tokens": 10, "output_tokens": 5}]}
+_MODEL = {"inputTokens": 20, "outputTokens": 7, "cacheCreationInputTokens": 300,
+          "cacheReadInputTokens": 4000, "cacheCreationEphemeral5mInputTokens": 300,
+          "cacheCreationEphemeral1hInputTokens": 0, "thinkingTokens": 6, "contextWindow": 200000,
+          "maxOutputTokens": 32000, "webSearchRequests": 2, "costUSD": 0.01}
+_PLUGIN = {"name": "goals", "path": "/plugin", "source": "goals@inline", "version": "9.9.9"}
+_OTHER = {"name": "made-up-tool", "path": "/elsewhere", "source": "made-up-tool@x",
+          "version": None}
+
+
+def hook(event: str, outcome: str = "success") -> list[dict]:
+    """The two records the stream holds for one hook run, with --include-hook-events."""
+    return [{"type": "system", "subtype": "hook_started", "hook_event": event,
+             "hook_name": f"{event}:startup", "hook_id": "h-1"},
+            {"type": "system", "subtype": "hook_response", "hook_event": event,
+             "hook_name": f"{event}:startup", "hook_id": "h-1", "outcome": outcome,
+             "exit_code": 0, "output": "", "stdout": "", "stderr": ""}]
+
+
+@pytest.mark.parametrize("records, key, expected", [
+    # Tokens: the top-level counters of `usage` only; the nested parts repeat them.
+    ([INIT, result_record(usage=_USAGE)], "usage_tokens", 1115),
+    ([INIT, result_record(usage={"input_tokens": 3, "output_tokens": True})], "usage_tokens", 3),
+    ([INIT, result_record(usage={"service_tier": "standard"})], "usage_tokens", None),
+    ([INIT, result_record()], "usage_tokens", None),
+    # The same four counters per model, summed over every model; not the limits or splits.
+    ([INIT, result_record(modelUsage={"m-a": _MODEL, "m-b": {**_MODEL, "inputTokens": 1}})],
+     "model_usage_tokens", 2 * 4327 - 19),
+    ([INIT, result_record(modelUsage={"m-a": {}})], "model_usage_tokens", None),
+    # The last result record counts, as for the cost.
+    ([INIT, result_record(usage={"input_tokens": 1}), result_record(usage={"input_tokens": 9})],
+     "usage_tokens", 9),
+    # Plugins: one entry per init record, name and path only; None where none is listed.
+    ([{**INIT, "plugins": [_PLUGIN, _OTHER]}], "plugins",
+     [[{"name": "goals", "path": "/plugin"}, {"name": "made-up-tool", "path": "/elsewhere"}]]),
+    ([{**INIT, "plugins": [_PLUGIN]}, INIT], "plugins", [[{"name": "goals", "path": "/plugin"}],
+                                                         None]),
+    # Hooks: each hook's outcome, from its response record, by event.
+    ([*hook("SessionStart"), *hook("UserPromptSubmit"), INIT, *hook("Stop", "error")], "hooks",
+     {"SessionStart": ["success"], "UserPromptSubmit": ["success"], "Stop": ["error"]}),
+    ([hook("SessionStart")[0], INIT], "hooks", {}),
+    # Whether a result record ends the stream, so its figures cover the whole session.
+    ([INIT, result_record()], "result_last", True),
+    ([INIT, result_record(), INIT], "result_last", False),
+    ([INIT], "result_last", False),
+], ids=["usage", "usage-bool-skipped", "usage-no-counters", "usage-absent", "model-usage",
+        "model-usage-empty", "last-result", "plugins", "plugins-per-init", "hooks",
+        "hook-started-only", "result-last", "turn-after-result", "no-result"])
+def test_session_ending_reads_the_adapters_facts(records, key, expected) -> None:
+    assert session_ending(records)[key] == expected
+
+
+def test_the_result_carries_everything_session_ending_read(tmp_path: Path) -> None:
+    claude = fake_claude(tmp_path, [{**INIT, "plugins": [_PLUGIN]}, *hook("SessionStart"),
+                                    result_record(usage={"input_tokens": 4})])
+    result = run_session(request(tmp_path, claude))
+    assert result.ending["usage_tokens"] == 4
+    assert result.ending["plugins"] == [[{"name": "goals", "path": "/plugin"}]]
+    assert result.ending["hooks"] == {"SessionStart": ["success"]}
+    assert result.ending["result_last"] is True
+
+
+# ---------------------------------------------------------------- a stop asked for while it runs
+
+#: A stand-in session that writes its init record, says it is ready, then waits. It notes
+#: which signal ended it; one asked to may first write a result record. Its own handlers,
+#: so a SIGINT that a background shell set to be ignored does not change what the test sees.
+STOPPABLE = '''#!{python}
+import json, signal, sys, time
+from pathlib import Path
+
+mark = Path({mark!r})
+
+
+def ended_by(signum, frame):
+    mark.write_text(signal.Signals(signum).name)
+    if signum == signal.SIGINT and {result_on_stop!r}:
+        print(json.dumps({result!r}), flush=True)
+    sys.exit(0)
+
+
+for name in ("SIGINT", "SIGTERM"):
+    handler = signal.SIG_IGN if name in {ignored!r} else ended_by
+    signal.signal(getattr(signal, name), handler)
+print(json.dumps({init!r}), flush=True)
+Path({ready!r}).write_text("ready")
+time.sleep(60)
+'''
+
+
+def stoppable_claude(tmp_path: Path, *, ignored: tuple[str, ...] = (),
+                     result_on_stop: dict | None = None) -> Path:
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(STOPPABLE.format(python=sys.executable, init=INIT,
+                                       mark=str(tmp_path / "ended-by"),
+                                       ready=str(tmp_path / "ready"), ignored=ignored,
+                                       result_on_stop=bool(result_on_stop),
+                                       result=result_on_stop or {}))
+    script.chmod(0o755)
+    return script
+
+
+class StopWhenReady:
+    """`should_stop` that says yes once the stand-in session is ready, and counts the questions."""
+
+    def __init__(self, folder: Path) -> None:
+        self.ready, self.asked = folder / "ready", 0
+
+    def __call__(self) -> bool:
+        self.asked += 1
+        return self.ready.exists()
+
+
+def ended_by(tmp_path: Path) -> str:
+    return (tmp_path / "ended-by").read_text()
+
+
+@pytest.mark.parametrize("ignored, signal_seen", [((), "SIGINT"), (("SIGINT",), "SIGTERM")],
+                         ids=["stops-on-sigint", "deaf-to-sigint-then-sigterm"])
+def test_a_stop_request_sends_sigint_first_then_sigterm(tmp_path: Path, ignored,
+                                                        signal_seen: str) -> None:
+    claude = stoppable_claude(tmp_path, ignored=ignored)
+    should_stop = StopWhenReady(tmp_path)
+    started = time.monotonic()
+    result = run_session(request(tmp_path, claude, timeout_seconds=30, should_stop=should_stop,
+                                 poll_seconds=0.1))
+    assert result.state == "stopped"
+    assert result.session_id == "S-1"
+    assert should_stop.asked >= 1
+    assert ended_by(tmp_path) == signal_seen
+    assert time.monotonic() - started < 20
+
+
+def test_a_session_stopped_after_writing_its_result_keeps_that_result(tmp_path: Path) -> None:
+    claude = stoppable_claude(tmp_path, result_on_stop=result_record(total_cost_usd=0.03))
+    result = run_session(request(tmp_path, claude, should_stop=StopWhenReady(tmp_path),
+                                 poll_seconds=0.1))
+    assert (result.state, result.cost_usd) == ("stopped", 0.03)
+    assert result.ending["result_last"] is True
+
+
+def test_with_should_stop_the_clock_still_ends_it_with_the_clocks_signals(tmp_path: Path) -> None:
+    claude = stoppable_claude(tmp_path)
+    result = run_session(request(tmp_path, claude, timeout_seconds=1,
+                                 should_stop=lambda: False, poll_seconds=0.2))
+    assert result.state == "timed_out"
+    assert ended_by(tmp_path) == "SIGTERM"  # never the gentler SIGINT
+
+
+def test_a_session_that_ends_before_any_stop_is_not_stopped(tmp_path: Path) -> None:
+    claude = fake_claude(tmp_path, [INIT, result_record()])
+    result = run_session(request(tmp_path, claude, should_stop=lambda: False, poll_seconds=0.05))
+    assert result.state == "finished"
+
+
+@pytest.mark.parametrize("poll_seconds", [None, 0, -1, float("nan"), float("inf"), True])
+def test_should_stop_needs_a_poll_interval_above_zero(tmp_path: Path, poll_seconds) -> None:
+    claude = fake_claude(tmp_path, [INIT, result_record()])
+    with pytest.raises(ValueError):
+        run_session(request(tmp_path, claude, should_stop=lambda: False,
+                            poll_seconds=poll_seconds))
+    assert not (tmp_path / "session.jsonl").exists()  # refused before anything started
+
+
+# ---------------------------------------------------------------- the pid file and leftovers
+
+#: A stand-in that reads the pid file once it is there, as the session it names.
+PEEK = '''#!{python}
+import json, os, time
+from pathlib import Path
+
+pid_file = Path({pid_file!r})
+deadline = time.monotonic() + 20
+while not pid_file.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+seen = json.loads(pid_file.read_text()) if pid_file.exists() else None
+leftovers = sorted(p.name for p in pid_file.parent.iterdir() if p.name.startswith("."))
+Path({out!r}).write_text(json.dumps({{"seen": seen, "me": os.getpid(), "group": os.getpgid(0),
+                                     "leftovers": leftovers}}))
+print(json.dumps({init!r}))
+'''
+
+
+def test_the_pid_file_names_the_session_while_it_runs_and_is_removed_after(
+        tmp_path: Path) -> None:
+    pid_file = tmp_path / "logs" / "session.pid"
+    pid_file.parent.mkdir()
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(PEEK.format(python=sys.executable, pid_file=str(pid_file),
+                                  out=str(tmp_path / "peek.json"), init=INIT))
+    claude.chmod(0o755)
+
+    run_session(request(tmp_path, claude, pid_path=pid_file))
+
+    peek = json.loads((tmp_path / "peek.json").read_text())
+    assert set(peek["seen"]) == {"pid", "pgid", "started"}
+    assert peek["seen"]["pid"] == peek["seen"]["pgid"] == peek["me"] == peek["group"]
+    assert isinstance(peek["seen"]["started"], str) and peek["seen"]["started"]
+    assert peek["leftovers"] == []  # written through a temp file that is gone once renamed
+    assert not pid_file.exists()  # removed once the session was over
+
+
+#: Runs one session with a pid file in a child process, which the test then kills hard,
+#: as a runner killed by the system: the session goes on running in its own group.
+CHILD = """
+import sys
+from pathlib import Path
+
+from goals.runner.claude import SessionRequest, run_session
+
+folder = Path(sys.argv[1])
+run_session(SessionRequest(
+    prompt="p", cwd=folder, model=None, plugin_dir=folder, add_dir=folder, allowed_tools=["Read"],
+    budget_usd=1.0, timeout_seconds=120, log_path=folder / "session.jsonl",
+    claude_bin=str(folder / "bin" / "claude"), pid_path=folder / "session.pid"))
+"""
+
+
+def wait_for(path: Path, seconds: float = 30) -> None:
+    deadline = time.monotonic() + seconds
+    while not path.exists():
+        if time.monotonic() > deadline:
+            pytest.fail(f"{path.name} never appeared")
+        time.sleep(0.05)
+
+
+def gone(pid: int, seconds: float = 10) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+@pytest.fixture
+def left_running(tmp_path: Path):
+    """A session left running by a runner that was killed hard; its pid file is left too."""
+    stoppable_claude(tmp_path)
+    child = subprocess.Popen([sys.executable, "-c", CHILD, str(tmp_path)],
+                             env={**os.environ, "PYTHONPATH": str(SRC)})
+    pid_file = tmp_path / "session.pid"
+    wait_for(pid_file)
+    child.kill()
+    child.wait(timeout=30)
+    session = json.loads(pid_file.read_text())["pid"]
+    yield pid_file, session
+    kill_group(session)
+
+
+def test_a_session_left_by_a_killed_runner_is_stopped_from_its_pid_file(left_running) -> None:
+    pid_file, session = left_running
+    os.kill(session, 0)  # still running after its runner died
+
+    said = stop_leftover(pid_file)
+
+    assert said is not None and str(session) in said
+    assert gone(session)
+    assert not pid_file.exists()
+
+
+def test_no_pid_file_means_nothing_to_stop(tmp_path: Path) -> None:
+    assert stop_leftover(tmp_path / "session.pid") is None
+
+
+def test_a_pid_file_whose_session_already_ended_is_cleared(tmp_path: Path) -> None:
+    ended = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    ended.wait()
+    pid_file = tmp_path / "session.pid"
+    pid_file.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x"}))
+    said = stop_leftover(pid_file)
+    assert said is not None and str(ended.pid) in said
+    assert not pid_file.exists()
+
+
+@pytest.fixture
+def other_process():
+    """A live process in a group of its own that no session started."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                            start_new_session=True)
+    yield proc
+    kill_group(proc.pid)
+    proc.wait()
+
+
+@pytest.mark.parametrize("pgid, started", [
+    ("another group", "its own"),
+    ("its own", "Thu Jan  1 00:00:00 1970"),
+], ids=["another-group", "another-start-time"])
+def test_a_pid_now_used_by_another_process_is_left_alone(tmp_path: Path, other_process, pgid,
+                                                         started) -> None:
+    pid = other_process.pid
+    record = {"pid": pid, "pgid": pid + 1 if pgid == "another group" else pid,
+              "started": starter.process_start(pid) if started == "its own" else started}
+    pid_file = tmp_path / "session.pid"
+    pid_file.write_text(json.dumps(record))
+
+    said = stop_leftover(pid_file)
+
+    assert said is not None and "left alone" in said
+    assert other_process.poll() is None  # not signalled
+    assert not pid_file.exists()
+
+
+def test_a_start_time_that_cannot_be_read_again_leaves_the_session_and_the_file(
+        tmp_path: Path, other_process, monkeypatch) -> None:
+    pid = other_process.pid
+    pid_file = tmp_path / "session.pid"
+    pid_file.write_text(json.dumps({"pid": pid, "pgid": pid, "started": "recorded"}))
+    monkeypatch.setattr(starter, "process_start", lambda pid: None)
+    with pytest.raises(RuntimeError):
+        stop_leftover(pid_file)
+    assert other_process.poll() is None
+    assert pid_file.exists()  # kept for the person to look at
+
+
+@pytest.mark.parametrize("text", [
+    "", "not json", "[]", '{"pid": 5}', '{"pid": "5", "pgid": 5, "started": null}',
+    '{"pid": true, "pgid": 5, "started": null}', '{"pid": 0, "pgid": 5, "started": null}',
+    '{"pid": 5, "pgid": 5, "started": 7}', '{"pid": 5, "pgid": 5, "started": null, "x": 1}',
+])
+def test_a_pid_file_that_is_not_a_pid_record_is_refused_and_kept(tmp_path: Path,
+                                                                 text: str) -> None:
+    pid_file = tmp_path / "session.pid"
+    pid_file.write_text(text)
+    with pytest.raises(ValueError):
+        stop_leftover(pid_file)
+    assert pid_file.exists()

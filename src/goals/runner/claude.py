@@ -5,7 +5,17 @@
 The session runs as `claude -p ... --output-format stream-json`, in its own
 process group, with its record saved to `log_path` as it goes (stderr beside it,
 with the suffix `.stderr`). When the clock runs out, the session and every
-process it started are stopped.
+process it started are stopped: SIGTERM, then SIGKILL.
+
+Two things only an unattended run asks for (the bench asks for neither):
+
+- `should_stop`, asked every `poll_seconds` while the session runs. Once it says
+  yes, the session's group gets SIGINT first, then SIGTERM, then SIGKILL, and the
+  session ends as `stopped`. The clock's path keeps its own two signals.
+- `pid_path`, a small file naming the session: its pid, its process group and its
+  start time as `ps` prints it. It is written (through a temp file and a rename)
+  before the wait, and removed once the session has ended. A runner that is killed
+  hard leaves it behind, and `stop_leftover` stops that session from it later.
 
 Standard library only, and no import from the rest of `goals`: the test bench
 loads this file by its path, so that it always runs the copy in its own checkout.
@@ -14,26 +24,48 @@ loads this file by its path, so that it always runs the copy in its own checkout
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import subprocess
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-#: How a session ended, checked in this order: the clock ran out; it never
-#: started (no `system/init` record); it hit its budget; it ended with an error
-#: or without a result record; it finished.
-State = Literal["finished", "budget_hit", "timed_out", "error", "didnt_start"]
+#: How a session ended, checked in this order: the clock ran out; it was stopped on
+#: request (`should_stop`); it never started (no `system/init` record); it hit its
+#: budget; it ended with an error or without a result record; it finished.
+State = Literal["finished", "budget_hit", "timed_out", "stopped", "error", "didnt_start"]
+
+#: The signals that end a session whose clock ran out, and the gentler order a stop
+#: request uses. Each is sent to the whole process group, with a short wait after it.
+CLOCK_SIGNALS = (signal.SIGTERM, signal.SIGKILL)
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGKILL)
+
+#: The token counters a result record carries: the top-level ones of `usage`, and the
+#: same four for each model in `modelUsage`. Other fields repeat or describe them (the
+#: nested `cache_creation` and `iterations`, the 5-minute and 1-hour cache splits,
+#: `thinkingTokens`), or are not tokens (`contextWindow`, `maxOutputTokens`, request
+#: counts), so they are not added.
+USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                  "cache_read_input_tokens")
+MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
+                        "cacheReadInputTokens")
+
+#: `ps` runs with this environment, so it prints a start time the same way in every process.
+_PS_ENV = {"PATH": "/bin:/usr/bin", "LC_ALL": "C", "TZ": "UTC"}
+#: The largest process id there is (a signed 32-bit number).
+_MAX_PID = 2**31 - 1
 
 
 @dataclass
 class SessionRequest:
     prompt: str
     cwd: Path
-    model: str
+    model: str | None  # None: no --model flag, so the tool picks its own
     plugin_dir: Path
     add_dir: Path
     allowed_tools: Sequence[str]
@@ -44,6 +76,11 @@ class SessionRequest:
     resume_id: str | None = None
     note: str | None = None  # appended to the system prompt
     claude_bin: str = "claude"
+    session_id: str | None = None  # --session-id: an id the caller chose (the tool wants a UUID)
+    disallowed_tools: Sequence[str] = ()  # --disallowedTools; left out when empty
+    should_stop: Callable[[], bool] | None = None  # asked while the session runs; see above
+    poll_seconds: float | None = None  # how often; required, above zero, with should_stop
+    pid_path: Path | None = None  # see above
 
 
 @dataclass
@@ -55,13 +92,19 @@ class SessionResult:
     exit_code: int | None = None
     seconds: float = 0.0
     detail: str | None = None
+    ending: dict = field(default_factory=dict)  # everything `session_ending` read from the record
 
 
 def build_command(req: SessionRequest) -> list[str]:
-    """The argument list for one headless session. Run without a shell, so no alias applies."""
-    cmd = [
-        str(req.claude_bin), "-p", req.prompt,
-        "--model", req.model,
+    """The argument list for one headless session. Run without a shell, so no alias applies.
+
+    A flag for a field left at its default is left out, so a request made the way the
+    bench makes one gives the same list it always did.
+    """
+    cmd = [str(req.claude_bin), "-p", req.prompt]
+    if req.model is not None:
+        cmd += ["--model", req.model]
+    cmd += [
         "--setting-sources", "project,local",
         "--plugin-dir", str(req.plugin_dir),
         "--add-dir", str(req.add_dir),
@@ -69,18 +112,22 @@ def build_command(req: SessionRequest) -> list[str]:
         "--permission-prompts", "none",
         "--max-budget-usd", f"{req.budget_usd:.2f}",
     ]
+    if req.session_id:
+        cmd += ["--session-id", req.session_id]
     if req.resume_id:
         cmd += ["--resume", req.resume_id]
     if req.note:
         cmd += ["--append-system-prompt", req.note]
     cmd += ["--allowedTools", *req.allowed_tools]
+    if req.disallowed_tools:
+        cmd += ["--disallowedTools", *req.disallowed_tools]
     cmd += ["--output-format", "stream-json", "--verbose", "--include-hook-events"]
     return cmd
 
 
-def stop_group(proc: subprocess.Popen) -> None:
+def stop_group(proc: subprocess.Popen, signals: Sequence[int] = CLOCK_SIGNALS) -> None:
     """Stop a session and every process it started: they all share its process group."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    for sig in signals:
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):  # nothing left that can be signalled
@@ -114,16 +161,35 @@ def session_ending(records: list[dict]) -> dict:
     `system/init` record); ended (the result subtype), cost_usd, models_used,
     budget_hit (from the last result record); error (set by any result record
     that is an error other than the budget, and never cleared).
+
+    And what an unattended run checks:
+
+    - usage_tokens: the `USAGE_COUNTERS` of the last result record's `usage`, summed;
+      model_usage_tokens: the `MODEL_USAGE_COUNTERS` of each model in its `modelUsage`,
+      summed. None when the record holds none of them.
+    - plugins: one entry per `system/init` record, in order: the plugins it lists, as
+      {"name", "path"}, or None when it lists none.
+    - hooks: hook event name -> the outcome of each hook run for it, from the
+      `system/hook_response` records (`--include-hook-events`).
+    - result_last: whether the stream's last record is a result record. Only then do
+      its cost and tokens cover the whole session: a later turn (a background task
+      reporting back starts one) adds to them.
     """
     end = {"started": False, "session_id": None, "model": None, "claude_code_version": None,
            "ended": None, "error": None, "budget_hit": False, "cost_usd": None,
-           "models_used": []}
+           "models_used": [], "usage_tokens": None, "model_usage_tokens": None,
+           "plugins": [], "hooks": {}, "result_last": False}
     for record in records:
         kind, subtype = record.get("type"), record.get("subtype")
         if kind == "system" and subtype == "init":
             end.update(started=True, session_id=record.get("session_id"),
                        model=record.get("model"),
                        claude_code_version=record.get("claude_code_version"))
+            end["plugins"].append(_plugins(record.get("plugins")))
+        elif kind == "system" and subtype == "hook_response":
+            event = record.get("hook_event")
+            if isinstance(event, str):
+                end["hooks"].setdefault(event, []).append(record.get("outcome"))
         elif kind == "result":
             end["ended"] = subtype
             end["cost_usd"] = record.get("total_cost_usd")
@@ -131,19 +197,50 @@ def session_ending(records: list[dict]) -> dict:
             end["budget_hit"] = subtype == "error_max_budget_usd"
             if record.get("is_error") and not end["budget_hit"]:
                 end["error"] = f"{subtype} (API status {record.get('api_error_status')})"
+            end["usage_tokens"] = _tokens([record.get("usage")], USAGE_COUNTERS)
+            per_model = record.get("modelUsage")
+            end["model_usage_tokens"] = _tokens(
+                per_model.values() if isinstance(per_model, dict) else (), MODEL_USAGE_COUNTERS)
     if not end["models_used"] and end["model"]:
         end["models_used"] = [end["model"]]
+    end["result_last"] = bool(records) and records[-1].get("type") == "result"
     return end
+
+
+def _plugins(listed: object) -> list[dict] | None:
+    if not isinstance(listed, list):
+        return None
+    return [{"name": entry.get("name"), "path": entry.get("path")}
+            for entry in listed if isinstance(entry, dict)]
+
+
+def _tokens(parts: Iterable[object], counters: Sequence[str]) -> int | None:
+    """The named counters summed over the parts that are JSON objects; None when none is there."""
+    total, found = 0, False
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        for name in counters:
+            value = part.get(name)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                total, found = total + value, True
+    return total if found else None
 
 
 def run_session(req: SessionRequest) -> SessionResult:
     """Run one session, saving its record as it goes. Kill its whole process group on timeout.
 
     If the runner itself is interrupted, the session's group is stopped and the
-    interrupt goes on up. A `claude_bin` that cannot be started raises OSError.
+    interrupt goes on up. A `claude_bin` that cannot be started raises OSError, as
+    does a pid file that cannot be written (the session is stopped first). A
+    `should_stop` without a `poll_seconds` above zero raises ValueError before
+    anything starts.
     """
+    if req.should_stop is not None and not _above_zero(req.poll_seconds):
+        raise ValueError(f"poll_seconds must be a number above zero when should_stop is given; "
+                         f"got {req.poll_seconds!r}")
     started = time.monotonic()
-    timed_out = False
+    timed_out = stopped = False
     with open(req.log_path, "wb") as out, open(req.log_path.with_suffix(".stderr"), "wb") as err:
         proc = subprocess.Popen(
             build_command(req), cwd=req.cwd, env=req.env, stdin=subprocess.DEVNULL,
@@ -151,18 +248,27 @@ def run_session(req: SessionRequest) -> SessionResult:
             start_new_session=True,  # its own process group, so every child can be stopped
         )
         try:
-            proc.wait(timeout=max(req.timeout_seconds, 0.1))
+            if req.pid_path is not None:
+                write_pid_file(req.pid_path, proc.pid)
+            if req.should_stop is None:
+                proc.wait(timeout=max(req.timeout_seconds, 0.1))
+            else:
+                stopped = _wait_unless_stopped(proc, req, started + max(req.timeout_seconds, 0.1))
         except subprocess.TimeoutExpired:
             timed_out = True
-        finally:  # the clock ran out, or the runner itself was interrupted
+        finally:  # the clock ran out, a stop was asked for, or the runner itself was interrupted
             if proc.poll() is None:
-                stop_group(proc)
+                stop_group(proc, STOP_SIGNALS if stopped else CLOCK_SIGNALS)
+            if req.pid_path is not None:  # not reached if stopping it failed: it may still run
+                req.pid_path.unlink(missing_ok=True)
     seconds = round(time.monotonic() - started, 1)
     end = session_ending(read_jsonl(req.log_path))
     code = proc.returncode
     state: State
     if timed_out:
         state, detail = "timed_out", f"stopped after {req.timeout_seconds:.0f} s"
+    elif stopped:
+        state, detail = "stopped", f"stopped on request after {seconds:.0f} s"
     elif not end["started"]:
         state, detail = "didnt_start", f"no init record (exit code {code})"
     elif end["budget_hit"]:
@@ -175,4 +281,145 @@ def run_session(req: SessionRequest) -> SessionResult:
         state, detail = "finished", end["ended"]
     return SessionResult(state=state, session_id=end["session_id"], cost_usd=end["cost_usd"],
                          models_used=end["models_used"], exit_code=code, seconds=seconds,
-                         detail=detail)
+                         detail=detail, ending=end)
+
+
+def _above_zero(value: object) -> bool:
+    return (not isinstance(value, bool) and isinstance(value, (int, float))
+            and math.isfinite(value) and value > 0)
+
+
+def _wait_unless_stopped(proc: subprocess.Popen, req: SessionRequest, deadline: float) -> bool:
+    """Wait for the session, asking `should_stop` every `poll_seconds`. True once it says yes,
+    False when the session ended first. Raises TimeoutExpired when the clock runs out first."""
+    while True:
+        try:
+            proc.wait(timeout=max(min(req.poll_seconds, deadline - time.monotonic()), 0))
+            return False
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= deadline:
+                raise
+            if req.should_stop():
+                return True
+
+
+# ---------------------------------------------------------------- the pid file
+
+
+def write_pid_file(path: Path, pid: int) -> None:
+    """Name a running session in `path`: its pid, its process group and its start time.
+
+    The session was started with `start_new_session`, so it leads a process group of
+    its own whose id is its pid. The text goes to a temp file beside `path`, then a
+    rename puts it in place, so a reader never sees half of one.
+    """
+    text = json.dumps({"pid": pid, "pgid": pid, "started": process_start(pid)},
+                      sort_keys=True) + "\n"
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def process_start(pid: int) -> str | None:
+    """When the process with this pid started, as `ps` prints it; None when that cannot be read.
+
+    Two processes that had the same pid one after the other have different start times,
+    so this tells a session apart from a later process that was given its pid.
+    """
+    try:
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
+                              text=True, env=_PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = done.stdout.strip()
+    return text if done.returncode == 0 and text else None
+
+
+def stop_leftover(pid_path: Path) -> str | None:
+    """Stop the session a pid file names, if that session is still running.
+
+    For a runner that was killed hard: its session runs on in its own process group.
+    None when there is no pid file. Otherwise a sentence saying what was found and
+    done, and the file is removed. A process counts as that session only when its pid
+    is alive, it still leads the process group named, and `ps` gives the start time
+    recorded (when one was). Then its whole group gets SIGTERM, then SIGKILL.
+
+    Raises ValueError for a file that is not a pid record, and RuntimeError when the
+    session may still be running but cannot be checked or stopped; the file is then
+    left in place for the person to look at.
+    """
+    try:
+        text = pid_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    pid, pgid, started = _pid_record(text, pid_path)
+    try:
+        group = os.getpgid(pid)
+    except ProcessLookupError:
+        group = None
+    except PermissionError as exc:
+        raise RuntimeError(f"pid {pid} from {pid_path} cannot be looked at, so this run cannot "
+                           "tell whether it is the session left running; check it by hand, "
+                           "then remove the file") from exc
+    if group is None:
+        said = f"the session it names (pid {pid}) had already ended"
+    elif group != pgid:
+        said = f"pid {pid} is now another process (in group {group}, not {pgid}); it was left alone"
+    else:
+        now = process_start(pid) if started is not None else None
+        if started is not None and now is None:
+            raise RuntimeError(f"pid {pid} from {pid_path} still leads group {pgid}, but its start "
+                               "time cannot be read to tell whether it is the session left "
+                               "running; stop it by hand if it is, then remove the file")
+        if started is not None and now != started:
+            said = (f"pid {pid} is now another process (it started {now}, the session "
+                    f"{started}); it was left alone")
+        else:
+            _stop_group_id(pgid)
+            said = f"stopped the session left running (pid {pid}, process group {pgid})"
+    pid_path.unlink(missing_ok=True)
+    return said
+
+
+def _pid_record(text: str, path: Path) -> tuple[int, int, str | None]:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and set(data) == {"pid", "pgid", "started"}:
+        pid, pgid, started = data["pid"], data["pgid"], data["started"]
+        if (all(not isinstance(n, bool) and isinstance(n, int) and 0 < n <= _MAX_PID
+                for n in (pid, pgid))
+                and (started is None or isinstance(started, str))):
+            return pid, pgid, started
+    raise ValueError(f"{path} is not a session pid record; check by hand whether a session from "
+                     "the step it belongs to still runs, then remove it")
+
+
+def _stop_group_id(pgid: int) -> None:
+    """SIGTERM, then SIGKILL, to a process group this process did not start, waiting until
+    it is gone. RuntimeError when it cannot be signalled or does not go."""
+    for sig in CLOCK_SIGNALS:
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            return
+        except PermissionError as exc:
+            raise RuntimeError(f"process group {pgid} may not be signalled by this user; "
+                               "stop it by hand") from exc
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+    raise RuntimeError(f"process group {pgid} is still there after SIGKILL; stop it by hand")
