@@ -55,6 +55,7 @@ from urllib.parse import unquote, urlparse
 
 import goals
 from goals.brief import build_goal_brief
+from goals.checkpoint_workflows import HOST_SESSION_ENV_VARS
 from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
@@ -851,7 +852,8 @@ def start_run(
     code = _start_run(options, cwd=cwd, environ=environ, out=out, err=err,
                       make_agent=make_agent, loop=loop, now=now, token=token, clock=clock,
                       new_session_id=new_session_id, plugin_dir=plugin_dir, ended=ended)
-    if options.notify_cmd is not None and options.notify_cmd.strip() and not _inside(environ):
+    if (options.notify_cmd is not None and options.notify_cmd.strip() and not _inside(environ)
+            and not _in_agent_shell(environ)):
         try:  # SIGTERM and SIGHUP take the Ctrl-C path here too, so the command is stopped
             with signals_as_ctrl_c():
                 run_notify(options.notify_cmd, code=code, message=ended.message or f"exit {code}",
@@ -950,6 +952,12 @@ def _inside(environ: Mapping[str, str]) -> list[str]:
     return [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
 
 
+def _in_agent_shell(environ: Mapping[str, str]) -> list[str]:
+    """The variables a host sets in its agent's shell (`CLAUDE_CODE_SESSION_ID`) set in
+    `environ`, if any."""
+    return [name for name in HOST_SESSION_ENV_VARS if environ.get(name)]
+
+
 def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
     """The checks that need no goal; the sessions' environment."""
     inside = _inside(environ)
@@ -959,6 +967,12 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
             "inside a run's session (or something it started). A session may not start or "
             "resume a run of its own: it would spend past the run's cap. --status and --stop "
             "still work here.")
+    host = _in_agent_shell(environ)
+    if host:
+        raise GoalsError(
+            f"{host[0]} is set, so this runs in an agent's shell (a Claude Code session). An "
+            "agent there could start a run, or answer one as if it were you: start, resume and "
+            "answer runs from a terminal of your own. --status and --stop still work here.")
     if options.resume and options.objective:
         raise GoalsError("--resume continues a run of an existing goal; it takes no objective")
     if options.reply is not None:

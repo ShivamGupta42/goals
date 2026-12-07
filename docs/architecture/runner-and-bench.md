@@ -570,7 +570,9 @@ run ends (see [Your reply](#your-reply)).
 1. Not from inside a run: with `GOALS_IN_RUN` or `GOALS_RUNNER_STEP` set (the loop sets
    one or both on every step, and everything a step starts inherits them, a check
    `goals phase verify` runs included), starting, resuming or answering a run
-   (`--reply`) is refused, since it would spend past the outer run's cap. `--stop` and `--status` are not refused there
+   (`--reply`) is refused, since it would spend past the outer run's cap. The same goes
+   where `CLAUDE_CODE_SESSION_ID` is set: that is an agent's shell in a Claude Code
+   session, where an agent could start a run or answer one as if it were you. `--stop` and `--status` are not refused there
    (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--max-usd` too large to count in
@@ -869,10 +871,29 @@ spend against it, the session stops early, which costs little; the other way rou
 spend past the share. A reply step's pid file names the resumed session, so a crash in it
 is cleaned up like any other step's.
 
-**One guard fewer in that session.** A reply step has no `GOALS_RUNNER_STEP`; `GOALS_IN_RUN`
-still refuses `goals run` there. Both are only environment variables: a session that runs
-Python can clear them, and the goal's lock refuses a second run on the same goal at the
-same time, not a run on another goal. Not a sandbox.
+**One guard fewer in that session, and the tripwire.** A reply step has no
+`GOALS_RUNNER_STEP`, which has two consequences. The nested-run guard rests on
+`GOALS_IN_RUN` alone there (it is still set, so `goals run` is still refused). And the
+reply hook is live for the whole resumed session, so the session itself could record words
+as yours (`goals hooks user-prompt` is allowed by `Bash(goals:*)`). A normal step could do
+the same by clearing the variable with Python, so this is no new power, but the run checks
+for it: before and after every step, however it ended (a budget hit, a clock run out and an
+error included), the loop reads the replies the goal's log holds (`recorded_replies` in
+`src/goals/run_state.py`: every `user_message_recorded` event, whoever wrote it, since the
+engine counts each as yours). After a step that delivered no reply there must be no new
+one; after a reply step at most one, in the words sent (or the hook's shortened form of
+them) and from the session resumed. Anything else ends the run with exit 5 after the step
+is charged and saved, saying that a reply was recorded that the run did not deliver, so it
+may not be yours, and naming the goal's `events.jsonl` to check. A reply step that recorded
+nothing is not an error by itself (whether a resumed session's hook records the prompt is
+unproven): the question stays open and the run goes on, or stops waiting on you, as the
+rules say. The code decides this, not a model.
+
+Both variables are only environment variables: a session that runs Python can clear them,
+and the goal's lock refuses a second run on the same goal at the same time, not a run on
+another goal. `goals run` also refuses to start, resume or answer a run where
+`CLAUDE_CODE_SESSION_ID` is set, the variable Claude Code exports to its sessions' shells,
+so an agent in an attended session cannot answer for you that way. Not a sandbox.
 
 ### `--notify-cmd`
 

@@ -43,10 +43,13 @@ The order of work:
    step open, in the reason the run ends with.
 4. Before each step: the stop file, then find the goal again and check its workspace,
    read it, and `decide`. Before the first step a start runs, an old `waiting.md` is
-   removed. A step: `start_step` and save, before the agent runs; run
+   removed. A step: note the replies the goal's log holds; `start_step` and save, before
+   the agent runs; run
    the agent; close the step with the figures it reported and save, before the goal
    is read, so a read that fails cannot lose what it spent; read the goal; update the
-   stall count and failed reviews and save; `decide` with the step's outcome. Any
+   stall count and failed reviews and save; `decide` with the step's outcome. Between the
+   two saves, and also when the agent raised or was interrupted, the tripwire: a reply the
+   step added that the run did not deliver ends the run with exit 5 (`_Run._tripwire`). Any
    error while reading the goal (a log the engine cannot replay raises `KeyError`,
    say) ends the run with exit 5 and a reason.
 5. At the end: save the ledger with `stop_reason`; when that save worked, write
@@ -163,11 +166,13 @@ from goals.checkpoints import is_automatic_notice
 from goals.gates import UNATTENDED_ENV, unattended_run
 from goals.run_state import (
     AnsweredQuestion,
+    RecordedReply,
     answered_in,
     event_offset,
     find_goal,
     one_line,
     read_run_state,
+    recorded_replies,
     reply_route,
 )
 from goals.runner.decide import (
@@ -525,6 +530,7 @@ class _Run:
                 return decision
             self.where = f"starting step {number}"
             self._clear_waiting()
+            replies = self._replies()
             request = self._start(number, before, prompt, plan)
             self.waits_on_you = None  # unknown until the goal is read after the step
             prompt = NEXT_PROMPT
@@ -534,18 +540,23 @@ class _Run:
                 if problem:
                     raise TypeError(problem)
             except KeyboardInterrupt:
-                return Decision("stopped", f"interrupted by you (Ctrl-C) during step {number}; "
-                                f"step {number} is left open and is charged its whole "
-                                "allotment when the run starts again", EXIT_STOPPED)
+                return self._tripwire(number, replies, request, Decision(
+                    "stopped", f"interrupted by you (Ctrl-C) during step {number}; step "
+                    f"{number} is left open and is charged its whole allotment when the run "
+                    "starts again", EXIT_STOPPED))
             except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
-                return _error(f"the agent failed in step {number} ({type(exc).__name__}: "
-                              f"{exc}); the step stays open and is charged its whole "
-                              "allotment when the run starts again")
+                return self._tripwire(number, replies, request, _error(
+                    f"the agent failed in step {number} ({type(exc).__name__}: {exc}); the "
+                    "step stays open and is charged its whole allotment when the run starts "
+                    "again"))
             # What the step spent is known now: save it before the goal is read, so a
             # read that fails cannot lose it. Kept even if the save fails, for the end.
             self.where = f"saving step {number}"
             self.ledger = close_with_outcome(self.ledger, outcome)
             self._save(self.ledger)
+            tripped = self._tripwire(number, replies, request)
+            if tripped is not None:
+                return tripped
             self.where = f"reading the goal after step {number}"
             after = self._read()
             self.where = f"saving step {number}"
@@ -557,6 +568,36 @@ class _Run:
             self.ended_on_stop_file = stop  # a stop request wins over every other rule
             if decision.exit_code is not None:
                 return decision
+
+    def _replies(self) -> list[RecordedReply]:
+        with _reading_the_goal():
+            return recorded_replies(self.goal_dir)
+
+    def _tripwire(self, number: int, before: list[RecordedReply], request: StepRequest,
+                  otherwise: Decision | None = None) -> Decision | None:
+        """Whether step `number` left a reply in the goal's log that the run did not deliver.
+
+        Every step is checked, however it ended. A step that delivers no reply may add none;
+        a step that resumes the asking session with your reply may add exactly that one, in
+        your words (or the hook's shortened form of them) and from that session. One that
+        adds none is not wrong by itself: whether a resumed session's hook records the
+        reply is unproven, and the question then stays open. Anything else ends the run
+        with exit 5: a session can record words as yours (`goals hooks user-prompt`, or by
+        clearing GOALS_RUNNER_STEP), so the person must look. `otherwise`, the decision the
+        step's end gave, is returned when nothing is wrong, and kept in the reason when
+        something is."""
+        self.where = f"reading the goal after step {number}"
+        after = self._replies()
+        wrong = _unexpected_replies(before, after, request)
+        if wrong is None:
+            return otherwise
+        reason = (f"a reply was recorded during step {number} that the run did not deliver "
+                  f"({wrong}), so it may not be the person's. Check the replies in "
+                  f"{self.goal_dir / 'events.jsonl'} (its user_message_recorded events) before "
+                  "going on")
+        if otherwise is not None:
+            reason += f"; also, {otherwise.reason}"
+        return _error(reason)
 
     def _reply_plan(self, decision: Decision, reply: str) -> _Reply | Decision:
         """How your reply is sent, or the decision that refuses it (nothing is sent)."""
@@ -733,6 +774,37 @@ class _Reply:
 
     resume: str | None
     note: str | None
+
+
+def _unexpected_replies(before: list[RecordedReply], after: list[RecordedReply],
+                        request: StepRequest) -> str | None:
+    """What is wrong with the replies a step added, or None (see `_Run._tripwire`)."""
+    if after[:len(before)] != before:
+        return "the replies recorded before it changed"
+    new = after[len(before):]
+    if request.resume_session_id is None:
+        return f"{_replies_counted(len(new))} in a step that delivered none" if new else None
+    if not new:
+        return None
+    if len(new) > 1:
+        return f"{_replies_counted(len(new))} where the run delivered one"
+    (reply,) = new
+    if reply.session_id != request.resume_session_id:
+        return "it came from another session than the one the run resumed"
+    if not _same_words(reply.text, request.prompt):
+        return "it holds other words than the ones the run sent"
+    return None
+
+
+def _same_words(recorded: str, sent: str) -> bool:
+    """The words sent, or the reply hook's shortened form of them: their first part, then
+    "…" (`agent_hooks.record_user_prompt`)."""
+    return recorded == sent or (recorded.endswith("…") and len(recorded) - 1 < len(sent)
+                                and sent.startswith(recorded[:-1]))
+
+
+def _replies_counted(number: int) -> str:
+    return f"{number} {'reply' if number == 1 else 'replies'}"
 
 
 def _named_questions(answered: list[AnsweredQuestion]) -> str:

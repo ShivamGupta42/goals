@@ -291,6 +291,30 @@ def one_line(text: object) -> str:
     return " ".join(kept.split())
 
 
+@dataclass(frozen=True)
+class RecordedReply:
+    """A reply the goal's log holds as the person's: its words and the session it came from."""
+
+    text: str
+    session_id: str
+
+
+def recorded_replies(goal_dir: Path) -> list[RecordedReply]:
+    """Every reply the goal's log holds, in order: each `user_message_recorded` event,
+    whoever wrote it (the reply hook writes them, but the engine counts any such event as
+    the person's words, so the run counts them all). For the loop's tripwire: a step may
+    add none, and a step that delivers a reply exactly that one."""
+    found = []
+    for event in EventStore(goal_dir).read_events():
+        if event.event_type != EventType.USER_MESSAGE_RECORDED:
+            continue
+        message = event.payload.get("message") if isinstance(event.payload, dict) else None
+        message = message if isinstance(message, dict) else {}
+        found.append(RecordedReply(str(message.get("text", "")),
+                                   str(message.get("session_id", ""))))
+    return found
+
+
 def event_offset(goal_dir: Path) -> int:
     """How many events the goal's log holds, replies included: a run's `since_event`."""
     return len(EventStore(goal_dir).read_events())

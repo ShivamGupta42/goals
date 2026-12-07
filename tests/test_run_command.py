@@ -155,10 +155,10 @@ def the_person_said_yes(folder: Path) -> None:
 
 
 def accept_current_phase(folder: Path) -> None:
+    """One phase done for real. Unattended, the first needs the person's yes on record first:
+    a step that recorded it itself would be stopped by the run's tripwire."""
     snapshot = load_active_snapshot(folder)
     phase = next(p for p in snapshot.phases if p.phase_id == snapshot.current_phase)
-    if phase.phase_id == "P1":
-        the_person_said_yes(folder)
     checks = [Verification(covers=f"{phase.phase_id}.C{n}", kind="auto",
                            command="test -f README.md")
               for n in range(1, len(phase.acceptance_criteria) + 1)]
@@ -1302,21 +1302,55 @@ def test_a_session_in_a_folder_reached_through_a_symlink_is_denied_in_that_spell
     assert f"Edit(/{os.path.realpath(state)}/runs/**)" in denied
 
 
+class AsksThenWorks(StandIn):
+    """Asks for the person's yes in its first session; takes the reply when resumed (as the
+    hook would record it), closes the question, and accepts the current phase in every step
+    after that."""
+
+    def __init__(self, monkeypatch) -> None:
+        super().__init__()
+        self.monkeypatch = monkeypatch
+
+    def step(self, request) -> StepOutcome:
+        self.requests.append(request)
+        folder = request.folder
+        if request.resume_session_id is not None:
+            record_user_prompt(folder, request.prompt, session_id=request.resume_session_id)
+            record_checkpoint(folder, "P1", "confirm-outcome", status=CheckpointStatus.PASSED)
+            accept_current_phase(folder)
+        elif len(self.requests) == 1:
+            self.monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", request.session_id)
+            record_checkpoint(folder, "P1", "confirm-outcome",
+                              kind=CheckpointKind.UNDERSTANDING,
+                              status=CheckpointStatus.NEEDS_USER)
+            self.monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        else:
+            accept_current_phase(folder)
+        return StepOutcome(state="ok", cost_usd=self.cost, tokens=100, seconds=60.0,
+                           session_id=request.session_id)
+
+
 def test_a_full_run_from_an_objective_completes_the_goal_in_its_worktree(
         tmp_path, monkeypatch) -> None:
+    # The first phase needs the person's yes: the first run asks and waits, the reply goes to
+    # the session that asked, and the run goes on to the end.
     folder = repo(tmp_path, branch="main")
     monkeypatch.chdir(folder)
-    agent = StandIn(accept_current_phase)
+    agent = AsksThenWorks(monkeypatch)
     monkeypatch.setattr(run_command, "claude_agent", agent)
 
-    result = cli.invoke(app, ["run", "--unattended", "ship it", "--max-usd", "5",
-                              "--claude-bin", sys.executable])
+    asked = cli.invoke(app, ["run", "--unattended", "ship it", "--max-usd", "5",
+                             "--claude-bin", sys.executable])
+    assert asked.exit_code == NEEDS_YOU, asked.output
+    worktree = Path(load_active_snapshot(agent.requests[0].folder).topology.worktree_path)
+    monkeypatch.chdir(worktree)
+    result = cli.invoke(app, ["run", "--reply", "yes, that is what I want", "--claude-bin",
+                              sys.executable])
 
     assert result.exit_code == DONE, result.output
-    worktree = Path(load_active_snapshot(agent.requests[0].folder).topology.worktree_path)
     assert worktree != folder and all(r.folder == worktree for r in agent.requests)
-    assert len(agent.requests) == 4  # one phase accepted per step
-    assert "Created goal ship-it in" in result.output
+    assert len(agent.requests) == 5  # the question, then one phase accepted per step
+    assert "Created goal ship-it in" in asked.output
     assert "ended: the goal is complete" in result.output and "Exit 0" in result.output
     assert "Checks the engine ran" in result.output
     assert "P1 P1.C1: `test -f README.md` (passed)" in result.output
@@ -1727,6 +1761,8 @@ def test_the_notify_command_gets_the_runs_end_in_its_environment_only(tmp_path,
 def test_the_notify_command_runs_whatever_the_end(tmp_path, monkeypatch, agent, options,
                                                   exit_code, has_file) -> None:
     folder = goal_repo(tmp_path)
+    if exit_code == DONE:
+        the_person_said_yes(folder)  # before the run, as in an attended first phase
     command, seen = notify_cmd(tmp_path)
     assert start(folder, agent(monkeypatch), notify_cmd=command, **options) == exit_code
     env = json.loads(seen.read_text())["env"]
@@ -1873,3 +1909,26 @@ def test_a_signal_while_the_notify_command_runs_stops_it_and_keeps_the_exit_code
     while not gone(pid):
         assert time.monotonic() < deadline, "the notify command's child was left running"
         time.sleep(0.05)
+
+
+@pytest.mark.parametrize("options", [{"run_id": "r2"}, {"resume": True}, {"reply": "yes"}],
+                         ids=["start", "resume", "reply"])
+def test_a_run_is_refused_in_an_agents_shell(tmp_path, monkeypatch, options) -> None:
+    # Claude Code sets CLAUDE_CODE_SESSION_ID in its sessions' shells: an agent in an attended
+    # session could otherwise start a run, or answer one for the person.
+    folder = goal_repo(tmp_path)
+    waits_on_you(folder, monkeypatch)
+    command, seen = notify_cmd(tmp_path)
+    before, agent, out = files(folder), StandIn(), Output()
+    environ = {"PATH": os.environ["PATH"],
+               "CLAUDE_CODE_SESSION_ID": "5d0c7e1a-1111-4222-8333-444455556666"}
+
+    code = start(folder, agent, out=out, environ=environ, notify_cmd=command,
+                 **({"run_id": "r1"} | options))
+
+    assert code == REFUSED and agent.requests == [] and files(folder) == before
+    assert "CLAUDE_CODE_SESSION_ID is set" in out.text and "a terminal of your own" in out.text
+    assert not seen.exists()  # nor is the notify command run there
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "5d0c7e1a-1111-4222-8333-444455556666")
+    assert cli.invoke(app, ["run", "--status"]).exit_code == 0
