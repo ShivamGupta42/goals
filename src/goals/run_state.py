@@ -327,7 +327,7 @@ def _shown_id(text: str) -> str | None:
 
 def one_line(text: object) -> str:
     """Text the goal holds, as one line of plain text for a message a person reads: no
-    backticks, no control characters, blank space collapsed, so it cannot pose as a
+    backticks, no control characters, blank space collapsed, which makes it harder to pose as a
     command."""
     kept = "".join(ch for ch in str(text).replace("`", "") if ch.isprintable() or ch.isspace())
     return " ".join(kept.split())

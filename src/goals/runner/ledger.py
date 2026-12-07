@@ -102,7 +102,7 @@ class Ledger:
     stalled_steps: int = 0
     failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> count
     last_session_id: str | None = None
-    asking_session_id: str | None = None  # the session that asked; set by a later slice
+    asking_session_id: str | None = None  # reserved; not used yet
     stop_reason: str | None = None  # why the run last ended; the loop saves it as it stops
     # Where the run began in the goal's log: the log's length when the run was created.
     # Failed reviews are counted from here, so ones from before the run cannot stop it.

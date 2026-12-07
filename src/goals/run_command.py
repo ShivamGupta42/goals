@@ -99,7 +99,7 @@ DEFAULT_LIMITS: Mapping[str, float] = {
     "step_minutes": 30.0,  # --step-minutes: the clock of one session
     "max_steps": 25,  # --max-steps: sessions in the run
     "max_failed_reviews": 3,  # --max-failed-reviews: on one phase, then the run gives up
-    "max_stalled_steps": 3,  # --max-stalled-steps: steps in a row with no phase accepted
+    "max_stalled_steps": 3,  # --max-stalled-steps: the stall count that ends the run as stuck
     "step_share": 0.1,  # --step-share: of the money cap (and of a token cap) per session
 }
 
@@ -844,7 +844,7 @@ def start_run(
 
     Returns the loop's exit code, or `EXIT_REFUSED` (1) when the run was refused before
     any session started, 130 when a signal arrived outside a step. Never raises for an
-    expected failure: every one is a plain message on `err`. Then, whatever the exit code,
+    expected failure: every one is a plain message on `err`. Then, whatever that exit code,
     runs the `--notify-cmd` command (`run_notify`), unless this is inside a run's session.
     """
     ended = _Ended()
@@ -1213,7 +1213,7 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
 
     `--reply` is offered only where the run would take it (`run_state.reply_route`);
     otherwise it says why not and to answer in an attended session. The text the goal
-    holds is flattened to one line each, with no backticks, so nothing in it can pose as a
+    holds is flattened to one line each, with no backticks, which makes it harder to pose as a
     command. The file sits in the run's folder, so nothing secret goes in it: never the
     `--notify-cmd` command.
     """

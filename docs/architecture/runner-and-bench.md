@@ -803,8 +803,9 @@ delivery is unproven live until a paid run** (see the probes at the end).
 - Written through a temp file and a rename, private to you (mode 0600), after the ledger
   is saved and while the lock is held. Sessions may not edit anything under `runs/`
   (the deny rules), and nothing secret goes in it: never the `--notify-cmd` command.
-- The goal's own text is flattened to one line each with no backticks, so nothing in it
-  can pose as a command. An asking session is named (`claude --resume <id>`) only when
+- The goal's own text is flattened to one line each with no backticks or control
+  characters, which makes it harder for it to pose as a command; it is still text an
+  agent wrote, so read it as such. An asking session is named (`claude --resume <id>`) only when
   its id is a UUID: a session can stamp a question with any id it likes.
 - Removed before the first step a later start runs, replaced by a start that ends waiting
   again, removed by one that ends any other way, and left as it was by a start that
@@ -912,16 +913,21 @@ lock. Not a sandbox.
 
 ### `--notify-cmd`
 
-`--notify-cmd "<command>"` runs once the run has ended, whatever its exit code (a start
-refused at once included), never inside a run's session.
+`--notify-cmd "<command>"` runs once `goals run` has gone as far as starting, resuming or
+answering a run, whatever exit code that gives (a start refused at once included). It does
+not run inside a run's session or an agent's shell, when it is empty, or when the command
+line is refused before that: Typer cannot parse it (exit 2), or it combines options that do
+not fit, such as `goals run --unattended --adapter codex --notify-cmd ...` (exit 1, no
+notify).
 
 - Through the shell, exactly as you typed it, in its own process group, with stdin
   closed. Nothing goes on its command line.
 - Its environment holds only `BASE_ENV` and `GOALS_ENV` from yours (not Claude Code's
   login variables, not `--pass-env` names), and `GOALS_RUN_MESSAGE` (the run's status
   line: run, goal, exit code, what it means, why), `GOALS_RUN_EXIT` and `GOALS_RUN_FILE`
-  (the `waiting.md` path, only when the run wrote one). Anything else it needs, put in
-  the command or a script it runs.
+  (the `waiting.md` path, only when the run wrote one). Anything else it needs, such as a
+  webhook address or a token, keep in a script it runs, not on its command line: other
+  programs on the machine can see a command line (`ps`).
 - After `NOTIFY_SECONDS` (30: an engineering value, not a limit the owner approved), or on
   Ctrl-C, SIGTERM or SIGHUP, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
   start, fails or is stopped is said on stderr; the run's exit code does not change.

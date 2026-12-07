@@ -994,7 +994,8 @@ def run(
     ),
     notify_cmd: Optional[str] = typer.Option(
         None, "--notify-cmd", rich_help_panel=_UNATTENDED_PANEL,
-        help="A shell command to run when the run ends, whatever the exit code, with "
+        help="A shell command to run when the run ends, whatever its exit code (not when this "
+        "command line itself is refused), with "
         "GOALS_RUN_MESSAGE, GOALS_RUN_EXIT and GOALS_RUN_FILE (its waiting.md) in its "
         "environment. It gets only PATH, HOME and a few such variables, no secrets. Never "
         "saved: give it again with --resume or --reply.",
