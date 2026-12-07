@@ -819,8 +819,9 @@ def test_with_no_question_open_a_reply_goes_to_a_fresh_session_with_a_note(
     assert (request.prompt, request.resume_session_id, request.session_id) == (
         "use sqlite", None, "T-1")
     assert request.note == REPLY_NOTE == (
-        "This is the person's answer to the open item in `goals brief`. Record it with the "
-        "matching goals command, then continue as `/goals:next` describes.")
+        "The message above is the person's reply to the question or decision that `goals "
+        "brief` lists as waiting on them. Record their answer with the goals command for that "
+        "kind of item, then go on to the next step as `/goals:next` says.")
     assert request.env == {"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1",
                            "GOALS_UNATTENDED": "1"}
     assert (request.prior_usd, request.prior_tokens) == (None, None)

@@ -221,8 +221,10 @@ WAITING_NAME = "waiting.md"
 #: Added to the system prompt of the fresh session that gets your reply when no session
 #: asked (the wait comes from a decision or another item `goals brief` names). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
-REPLY_NOTE = ("This is the person's answer to the open item in `goals brief`. Record it with "
-              "the matching goals command, then continue as `/goals:next` describes.")
+REPLY_NOTE = ("The message above is the person's reply to the question or decision that "
+              "`goals brief` lists as waiting on them. Record their answer with the goals "
+              "command for that kind of item, then go on to the next step as `/goals:next` "
+              "says.")
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 #: Names a run's folder may not take, in any case: on a file system that ignores case,
@@ -644,7 +646,7 @@ class _Run:
         return (f"The person already answered {_named_questions(answered)}: their reply is "
                 "recorded in the goal's log (a user_message_recorded event in events.jsonl "
                 "with that message id). Do not ask them again. Record their answer with the "
-                "matching goals command (for a yes: `goals checkpoint record "
+                "goals command that fits it (for a yes: `goals checkpoint record "
                 f"{one_line(first.phase_id)} {one_line(first.checkpoint_id)} --status passed "
                 f"--user-message {one_line(first.reply_id)}`), then continue as `/goals:next` "
                 "describes.")
