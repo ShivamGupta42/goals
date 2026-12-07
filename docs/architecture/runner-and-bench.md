@@ -860,7 +860,7 @@ with the question, the reply id and what to do: if they say yes, close the quest
 them; if they say no or ask for a change, act on that and do not close it as passed.
 Whether a real session follows that note is unproven.
 
-**Money.** A resumed session's result record covers the whole conversation, so the
+**Money.** A resumed session's result record gives totals since the session began, so the
 Claude Code agent charges a reply step only what it grew by since the ledger's earlier
 figure for that session (`session_spend` in `src/goals/runner/ledger.py`: the sum of what
 the ledger charged that session's earlier steps):
@@ -889,15 +889,31 @@ the same by clearing the variable with Python, so this is no new power, but the 
 for it. When a start begins it notes the replies the goal's log holds (`recorded_replies`
 in `src/goals/run_state.py`: every `user_message_recorded` event, whoever wrote it, since
 the engine counts each as yours); replies from before then, such as your answer in an
-attended session before `--resume`, are fine. After every step, however it ended (a budget
-hit, a clock run out and an error included), and again before the next one, it reads them
+attended session before `--resume`, are fine. After every step that ends on its own, by
+its budget, its clock, an error, or Ctrl-C (or SIGTERM or SIGHUP), and again before the
+next one, it reads them
 from the same read of the log as the goal's state, and compares them with what it has
 accounted for so far. After a step that delivered no reply, and between steps, there must
 be no new one (a process a session left running could record one later); after a reply
 step at most one, exactly as the hook records the words sent (whole, or for a reply longer
 than it keeps, the hook's own shortened form, from its own code) and from the session
-resumed. Anything else ends the run with exit 5 after the step is charged and saved, saying that a reply was recorded that the run did not deliver, so it
-may not be yours, and naming the goal's `events.jsonl` to check. A reply step that recorded
+resumed. Anything else ends the run with exit 5 after the step is charged and saved, saying
+that a reply was recorded that the run did not deliver, so it may not be yours, and naming
+the goal's `events.jsonl` to check. That includes a reply you type yourself in an attended
+session while a step runs: the run cannot tell it from a forged one, hence "may not be".
+
+The reason begins `Stopped by the reply check: ` (`TRIPPED` in `src/goals/run_loop.py`),
+in the saved ledger too, and such a run is never started again: `--resume` and `--reply`
+of it are refused (exit 1, nothing written). Check the replies in `events.jsonl`. If one
+is not yours, put the question to you again (`goals checkpoint record <phase>
+<checkpoint> --status needs_user`: replies recorded before that stop counting). Then start
+a new run with a new `--run-id`: it counts replies recorded before it starts as already
+there, and its header shows what earlier runs spent. The check is a warning and a refusal
+to go on; it does not take the reply back.
+
+It does not run when the runner is killed hard, or when a save or a read fails right after
+the agent returned: the next start counts the replies recorded then as already there. A
+reply step that recorded
 nothing is not an error by itself (whether a resumed session's hook records the prompt is
 unproven): the question stays open and the run goes on, or stops waiting on you, as the
 rules say. The code decides this, not a model.
@@ -908,8 +924,8 @@ another goal. `goals run` also refuses to start, resume or answer a run where
 `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
 sessions' shells. That is a convenience check against an agent typing the command by
 accident, not proof: the caller controls its environment, and a session that clears the
-variables passes it. The checks that hold are the tripwire after each step and the goal's
-lock. Not a sandbox.
+variables passes it. What holds is the tripwire, which warns and refuses to go on with the
+run but does not take a reply back, and the goal's lock. Not a sandbox.
 
 ### `--notify-cmd`
 
@@ -959,8 +975,8 @@ first started without `--session-id`, under the bench's own flags:
 
 - A resumed session keeps its id: every start record of it has the same `session_id`, and
   its SessionStart hook is `SessionStart:resume` (`SessionStart:startup` the first time).
-- `total_cost_usd` and the `modelUsage` counters grow across resumes: each covers the
-  whole conversation. `usage` covers only that run (the growth in `modelUsage` matched it).
+- `total_cost_usd` and the `modelUsage` counters grow across resumes: each is a running
+  total since the session began. `usage` covers only that run (the growth in `modelUsage` matched it).
   Each result record also has `model_usage_since_last_result`, per model with a
   `costUSD` that matched the growth in `total_cost_usd`; it was empty in the second
   result record of a run, so the agent does not use it.
@@ -973,13 +989,15 @@ first started without `--session-id`, under the bench's own flags:
 
 Needs a paid probe:
 
-- That a resumed session reports the whole conversation's cost and token totals under the
-  run's own flags: the saved runs show it under the bench's flags only. If it reported
-  only its own run, charging the growth would record each reply step as less than it
-  spent, by up to what the ledger charged that session before. The check above (this run's
-  `usage` no more than the totals' growth) charges the whole allotment in the case where
-  `modelUsage` covers only this run; a cost that covered only this run while `modelUsage`
-  covered the whole conversation would not be caught.
+- That a resumed session reports cost and token totals since it began, earlier runs
+  included, under the run's own flags: the saved runs show it under the bench's flags
+  only. If it reported only its own run, charging the growth would record each reply step
+  as less than it spent, by up to what the ledger charged that session before. The check
+  above (this run's `usage` no more than the totals' growth) charges the whole allotment
+  in most such cases, but not all: if `modelUsage` covered only this run and this run's
+  helper agents used at least as many tokens as the earlier charge, or if the cost
+  covered only this run while `modelUsage` kept running totals, the step is still charged
+  too little, by at most the earlier charge, and only if this premise is false.
 - Whether a resumed session's `--max-budget-usd` counts what it spent before.
 - Whether the hook sees the raw reply text under the run's own flags
   (`--disallowedTools`, `GOALS_UNATTENDED`, a session first started with `--session-id`):

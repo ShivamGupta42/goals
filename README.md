@@ -272,8 +272,10 @@ A runner that drives agent sessions for you sets `GOALS_RUNNER_STEP` for them.
 While it is set (any non-empty value), the reply hook records nothing, so the
 prompts it sends to do the work never count as your yes. `goals run --reply` is
 the one step that runs without it, on purpose: it hands your own words to the
-session that asked. After every step the run checks the replies in the goal's log,
-and stops if one appeared that it did not deliver.
+session that asked. After every step that ends on its own (by its budget, its clock,
+an error, or Ctrl-C), the run checks the replies in the goal's log and stops if one
+appeared that it did not deliver; it then refuses to go on with that run. It does not
+check when the runner is killed hard.
 
 ## For developers
 
