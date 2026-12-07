@@ -332,6 +332,30 @@ def test_a_fresh_reply_step_carries_its_note_and_its_own_new_id(tmp_path: Path) 
     assert (env["GOALS_RUNNER_STEP"], env["GOALS_IN_RUN"]) == ("1", "1")
 
 
+def test_a_reply_steps_pid_file_names_the_session_it_resumes(tmp_path: Path,
+                                                             monkeypatch) -> None:
+    # The pid file is how a crash in the step is cleaned up: it must name the step's id.
+    asked = []
+    monkeypatch.setattr(claude, "run_session", lambda session: asked.append(session) or
+                        claude.SessionResult(state="didnt_start", session_id=None,
+                                             cost_usd=None, ending=claude.session_ending([])))
+    request = step_request(tmp_path, resume_session_id=SESSION, prior_usd=0.0, prior_tokens=0)
+    agent_for(tmp_path, tmp_path / "bin" / "claude")(request)
+    (session,) = asked
+    assert (session.session_id, session.resume_id) == (None, SESSION)
+    assert session.pid_path == request.log_folder / "session.pid"
+
+
+def test_a_reply_step_resuming_another_id_than_its_own_never_starts(tmp_path: Path) -> None:
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    outcome = agent_for(tmp_path, claude_bin)(step_request(
+        tmp_path, session_id=SESSION, resume_session_id="4a1b2c3d-0000-4000-8000-000000000001",
+        prior_usd=0.0, prior_tokens=0))
+    assert called(tmp_path) is None
+    assert (outcome.state, outcome.cost_usd) == ("did_not_start", 0.0)
+    assert "the step's own session id" in outcome.detail
+
+
 def test_a_reply_step_whose_resume_id_is_not_a_uuid_never_starts(tmp_path: Path) -> None:
     # The id comes from the goal's log; --resume also takes a name or a search term.
     claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))

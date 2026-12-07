@@ -1715,8 +1715,10 @@ def test_a_reply_through_the_claude_code_agent_resumes_and_is_charged_the_growth
 
 NOTE_ENV = '''import json, os, sys
 from pathlib import Path
+fd0, null = os.fstat(0), os.stat(os.devnull)
 Path(sys.argv[1]).write_text(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ),
-                                         "stdin": sys.stdin.read()}))
+                                         "stdin_is_null": (fd0.st_dev, fd0.st_ino, fd0.st_rdev)
+                                         == (null.st_dev, null.st_ino, null.st_rdev)}))
 '''
 
 
@@ -1734,8 +1736,16 @@ def test_the_notify_command_gets_the_runs_end_in_its_environment_only(tmp_path,
     environ = {"PATH": os.environ["PATH"], "HOME": "/home/me", "GOALS_HOME": "/goals-home",
                "ANTHROPIC_API_KEY": "sk-secret", "EXTRA": "for-sessions", "OTHER": "x"}
 
-    code = start(folder, Session(monkeypatch), run_id="r1", notify_cmd=command,
-                 environ=environ, pass_env=("EXTRA",), limits=Limits(max_usd=5.0))
+    # This process's stdin is a pipe meanwhile, so a command that inherited it would show.
+    kept, (read_end, write_end) = os.dup(0), os.pipe()
+    os.dup2(read_end, 0)
+    try:
+        code = start(folder, Session(monkeypatch), run_id="r1", notify_cmd=command,
+                     environ=environ, pass_env=("EXTRA",), limits=Limits(max_usd=5.0))
+    finally:
+        os.dup2(kept, 0)
+        for fd in (kept, read_end, write_end):
+            os.close(fd)
 
     assert code == NEEDS_YOU
     noted = json.loads(seen.read_text())
@@ -1747,7 +1757,7 @@ def test_the_notify_command_gets_the_runs_end_in_its_environment_only(tmp_path,
                                                              "/goals-home")
     for secret in ("ANTHROPIC_API_KEY", "EXTRA", "OTHER", "GOALS_IN_RUN", "GOALS_RUNNER_STEP"):
         assert secret not in env
-    assert noted["argv"] == [str(seen)] and noted["stdin"] == ""
+    assert noted["argv"] == [str(seen)] and noted["stdin_is_null"]  # stdin is /dev/null
 
 
 @pytest.mark.parametrize("agent, options, exit_code, has_file", [
@@ -1790,6 +1800,17 @@ def test_a_failing_notify_command_does_not_change_the_exit_code(tmp_path, comman
     assert says in "\n".join(out.err) and "exit code is unchanged" in "\n".join(out.err)
 
 
+def written_pid(path: Path) -> int:
+    """The pid a stand-in wrote to `path`, waiting until the whole line is there."""
+    deadline = time.monotonic() + 30
+    while True:
+        text = path.read_text() if path.exists() else ""
+        if text.endswith("\n") and text.strip().isdigit():
+            return int(text)
+        assert time.monotonic() < deadline, f"no pid was written to {path}"
+        time.sleep(0.02)
+
+
 def test_a_slow_notify_command_and_its_children_are_stopped(tmp_path, monkeypatch) -> None:
     folder = goal_repo(tmp_path)
     monkeypatch.setattr(run_command, "NOTIFY_SECONDS", 1.0)
@@ -1802,7 +1823,7 @@ def test_a_slow_notify_command_and_its_children_are_stopped(tmp_path, monkeypatc
     assert code == CAP_HIT and time.monotonic() - started < 30
     assert "did not end within 1 s" in "\n".join(out.err)
     assert "exit code is unchanged" in "\n".join(out.err)
-    pid = int(child.read_text())  # the shell wrote it at once, long before the clock ran out
+    pid = written_pid(child)
     deadline = time.monotonic() + 10
     while not gone(pid):  # killed with its group; it may take a moment to be reaped
         assert time.monotonic() < deadline, "the notify command's child was left running"
@@ -1902,7 +1923,7 @@ def test_a_signal_while_the_notify_command_runs_stops_it_and_keeps_the_exit_code
 
     assert code == CAP_HIT
     assert "Interrupted while the notify command ran" in "\n".join(out.err)
-    pid = int(child.read_text())
+    pid = written_pid(child)
     deadline = time.monotonic() + 10
     while not gone(pid):
         assert time.monotonic() < deadline, "the notify command's child was left running"

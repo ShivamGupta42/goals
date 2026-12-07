@@ -37,6 +37,7 @@ from goals.models import (
 from goals.brief import build_goal_brief
 from goals.run_state import (
     AnsweredQuestion,
+    one_line,
     answered_questions,
     count_failed_reviews,
     event_offset,
@@ -744,3 +745,18 @@ def test_every_session_end_state_has_its_own_step_state() -> None:
         mapped = step_state(session)
         assert mapped in get_args(StepState), session
         assert mapped != "error" or session == "error", session
+
+
+ONE_LINE = [
+    ("plain", "Is this it?", "Is this it?"),
+    ("backticks go", "run `rm -rf ~` now", "run rm -rf ~ now"),
+    ("control characters go", "red\x1b[2Jblue\x07", "red[2Jblue"),
+    ("line breaks and tabs become one space", "a\n\n    b\tc\r\nd", "a b c d"),
+    ("blank space around goes", "  \n x \n ", "x"),
+    ("not text", 12, "12"),
+]
+
+
+@pytest.mark.parametrize("name, text, expected", ONE_LINE, ids=[row[0] for row in ONE_LINE])
+def test_one_line_leaves_one_line_of_plain_text(name: str, text, expected: str) -> None:
+    assert one_line(text) == expected
