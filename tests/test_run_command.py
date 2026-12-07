@@ -927,16 +927,22 @@ def test_resume_never_guesses_which_run(tmp_path) -> None:
 # --- A session cannot start a run of its own ---------------------------------------------
 
 
-def test_a_start_from_inside_a_runs_step_is_refused(tmp_path) -> None:
-    # Every step's session has GOALS_RUNNER_STEP set, and so does everything it starts
-    # (a check `goals phase verify` runs included): a run started there would spend past
-    # the outer run's cap.
+#: Either variable marks a run's session (or something it started): GOALS_RUNNER_STEP on
+#: every step but a reply step, GOALS_IN_RUN on every step, a reply step included.
+INSIDE = ["GOALS_RUNNER_STEP", "GOALS_IN_RUN"]
+
+
+@pytest.mark.parametrize("name", INSIDE)
+def test_a_start_from_inside_a_runs_step_is_refused(tmp_path, name) -> None:
+    # Every step's session has these set, and so does everything it starts (a check
+    # `goals phase verify` runs included): a run started there would spend past the outer
+    # run's cap.
     folder = goal_repo(tmp_path)
     agent, out = StandIn(), Output()
-    inside = {"PATH": os.environ["PATH"], "GOALS_RUNNER_STEP": "1"}
+    inside = {"PATH": os.environ["PATH"], name: "1"}
 
     assert start(folder, agent, out=out, environ=inside) == REFUSED
-    assert "GOALS_RUNNER_STEP" in out.text and "inside a run's session" in out.text
+    assert name in out.text and "inside a run's session" in out.text
     assert agent.requests == [] and not runs(folder).exists()
 
     out = Output()
@@ -944,24 +950,45 @@ def test_a_start_from_inside_a_runs_step_is_refused(tmp_path) -> None:
     assert "inside a run's session" in out.text
 
 
-def test_a_resume_from_inside_a_runs_step_is_refused(tmp_path) -> None:
+@pytest.mark.parametrize("name", INSIDE)
+def test_a_resume_from_inside_a_runs_step_is_refused(tmp_path, name) -> None:
     folder = goal_repo(tmp_path)
     start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
     before = files(folder)
     agent, out = StandIn(), Output()
 
     code = start(folder, agent, out=out, resume=True,
-                 environ={"PATH": os.environ["PATH"], "GOALS_RUNNER_STEP": "1"})
+                 environ={"PATH": os.environ["PATH"], name: "1"})
 
     assert code == REFUSED and agent.requests == [] and files(folder) == before
     assert "inside a run's session" in out.text
 
 
-def test_stop_and_status_still_work_from_inside_a_step(tmp_path, monkeypatch) -> None:
+def test_pass_env_cannot_bring_in_or_clear_the_in_run_guard(tmp_path) -> None:
+    # Named with --pass-env it must be set here, and set it refuses the run. An empty value
+    # marks nothing; passed on, it lies under the step's own variables, which win (the Claude
+    # Code agent lays a step's variables over the base environment).
+    folder = goal_repo(tmp_path)
+    out = Output()
+    assert start(folder, out=out, pass_env=("GOALS_IN_RUN",)) == REFUSED
+    assert "not set here" in out.text and not runs(folder).exists()
+    out = Output()
+    assert start(folder, out=out, pass_env=("GOALS_IN_RUN",),
+                 environ={"PATH": os.environ["PATH"], "GOALS_IN_RUN": "1"}) == REFUSED
+    assert "inside a run's session" in out.text and not runs(folder).exists()
+    agent = StandIn()
+    start(folder, agent, pass_env=("GOALS_IN_RUN",), limits=Limits(max_usd=5.0, max_steps=1),
+          environ={"PATH": os.environ["PATH"], "GOALS_IN_RUN": ""})
+    assert agent.options["base_env"]["GOALS_IN_RUN"] == ""
+    assert agent.requests[0].env["GOALS_IN_RUN"] == "1"
+
+
+@pytest.mark.parametrize("name", INSIDE)
+def test_stop_and_status_still_work_from_inside_a_step(tmp_path, monkeypatch, name) -> None:
     folder = goal_repo(tmp_path)
     start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
     monkeypatch.chdir(folder)
-    monkeypatch.setenv("GOALS_RUNNER_STEP", "1")
+    monkeypatch.setenv(name, "1")
 
     started = cli.invoke(app, ["run", "--unattended", "--max-usd", "5",
                                "--claude-bin", sys.executable])
@@ -1373,7 +1400,7 @@ def test_a_run_through_the_claude_code_agent_passes_the_policy_to_claude(
     assert set(ALLOWED_TOOLS) <= set(allowed) and set(DENIED_TOOLS) <= set(denied)
     assert any(rule.startswith("Edit(//") and rule.endswith("/runs/**)") for rule in denied)
     assert env["ANTHROPIC_API_KEY"] == "sk-for-claude" and "GITHUB_TOKEN" not in env
-    assert env["GOALS_UNATTENDED"] == "1" and env["GOALS_RUNNER_STEP"] == "1"
+    assert env["GOALS_UNATTENDED"] == env["GOALS_RUNNER_STEP"] == env["GOALS_IN_RUN"] == "1"
     ledger = load_ledger(next(runs(folder).glob(f"*/{LEDGER_NAME}")))
     assert ledger.records[0].result == "ok" and ledger.spent_usd == 0.03
 

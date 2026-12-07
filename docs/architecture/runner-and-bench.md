@@ -21,7 +21,7 @@ what is only planned.
 | `goals run` | **BUILT, small** | Without `--unattended`: prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`), as before. It does not start or control any agent process. |
 | `goals run --unattended` (`src/goals/run_command.py`) | **BUILT** | The command: picks the session's policy (limits, tools, environment), creates or finds the goal, and drives Claude Code sessions through it with the loop. Also `--resume`, `--stop` and `--status`. See [The command](#the-command). |
 | A Codex agent, delivering your reply to the session that asked | **PLANNED, not built** | The "Mode B standalone runner" section of `ROADMAP.md` describes them. |
-| Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts) and `GOALS_UNATTENDED` (stricter proof), on every step. `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
+| Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts; on every step but a reply step), `GOALS_IN_RUN` (`goals run` refuses to start, resume or answer a run; on every step) and `GOALS_UNATTENDED` (stricter proof; on every step). `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
 
 ## How to read this
 
@@ -238,9 +238,10 @@ switched ends the run before the next step, so the agent is not sent into comman
 that would fail. If the goal's folder is gone, the loop does not make it again to
 save the ledger; the reason says the ledger was not saved.
 
-**Unattended.** Each step gets a new session id, and two environment additions in
+**Unattended.** Each step gets a new session id, and three environment additions in
 its request: `GOALS_RUNNER_STEP=1`, so the reply hook records nothing the runner
-types, and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
+types; `GOALS_IN_RUN=1`, so `goals run` refuses to start, resume or answer a run inside
+the step; and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
 check that was never run (a manual one) or that always passes does not count, and
 the first phase cannot be accepted without your yes on record. The loop reads the
 goal between steps, so it must read it the way its agents do: it does not start
@@ -556,11 +557,11 @@ goals run --status [--run-id ID]                             # read-only
 
 **Before any session** (each refusal is a plain message, exit 1, nothing spent):
 
-1. Not from inside a run: with `GOALS_RUNNER_STEP` set (the loop sets it on every step,
-   and everything a step starts inherits it, a check `goals phase verify` runs
-   included), starting or resuming a run is refused, since it would spend past the
-   outer run's cap. `--stop` and `--status` are not refused there (see
-   [Inside an agent step](#inside-an-agent-step)).
+1. Not from inside a run: with `GOALS_IN_RUN` or `GOALS_RUNNER_STEP` set (the loop sets
+   one or both on every step, and everything a step starts inherits them, a check
+   `goals phase verify` runs included), starting or resuming a run is refused, since it
+   would spend past the outer run's cap. `--stop` and `--status` are not refused there
+   (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--max-usd` too large to count in
    cents exactly (above 2^53 cents, where a float loses cents), a `--run-id` that cannot
@@ -653,7 +654,8 @@ goals run --status [--run-id ID]                             # read-only
   Cloud, Foundry and client-certificate ones, each a row of Claude Code's environment
   variable reference); and each `--pass-env NAME`. Each only when set here. Nothing
   else: not `GOALS_ENFORCE`, not general cloud credentials or regions. The loop adds
-  `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
+  `GOALS_RUNNER_STEP=1`, `GOALS_IN_RUN=1` and `GOALS_UNATTENDED=1`, laid over all of
+  these, so a `--pass-env` name cannot change them.
 - The working folder as its `--add-dir`, so it grants no other folder, and a stop
   check every `POLL_SECONDS` (2): a number the owner has not been asked about.
 - What else a session may do without asking, by Claude Code's own rules (not the lists
@@ -688,15 +690,21 @@ gets SIGKILL after a wait), which would leave it running. The report names the s
 (the loop's saved reason says Ctrl-C whichever it was). A signal between steps also
 ends the run with exit 130.
 
-**Inside an agent step.** Every step's session has `GOALS_RUNNER_STEP` set, and so does
-everything it starts. Two separate guards apply there:
+**Inside an agent step.** Two variables mark a step, each with its own job:
+
+| Variable | Set on | What reads it |
+|---|---|---|
+| `GOALS_RUNNER_STEP` | every step but a reply step | The reply hook: while it is set, nothing typed is recorded as your reply. A reply step drops it, so your words are recorded. |
+| `GOALS_IN_RUN` | every step, a reply step included | The command: starting, resuming or answering a run is refused while it (or `GOALS_RUNNER_STEP`) is set. |
+
+Everything a step starts inherits them. Two separate guards apply there:
 
 | Typed in a step | The command | The session's Bash tool |
 |---|---|---|
 | `goals run --status` | Works: it only reads. | Refused by the `goals run` deny rule. |
 | `goals run --stop` | Works: it leaves the stop file. | Refused by the `goals run` deny rule. |
-| `goals run --unattended` (start) | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
-| `goals run --unattended --resume` | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended` (start) | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended --resume` | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
 
 So a session's own Bash tool runs none of them. The command's refusal is what holds
 where the deny rule does not: a check command `goals phase verify` runs, a script the
@@ -743,11 +751,14 @@ nothing (`is_empty_check`). The exit code is the loop's.
 | 5 | An agent or tool error. |
 | 130 | Stopped: the stop file, Ctrl-C, SIGTERM or SIGHUP. |
 
-**Not a sandbox.** The deny rules and the refusal inside a step are defence in depth.
-A deny rule matches the command as it is written: Claude Code's docs say `git -C . push`
-(other than the goal folder's own spellings), `/usr/bin/curl` and `sh -c` get past one,
-and a session that may run Python, or a check command `goals phase verify` runs, may run
-anything and write anywhere, the event store and `runs/` included.
+**Not a sandbox.** The deny rules, the refusal inside a step and the goal's lock are
+defence in depth. A deny rule matches the command as it is written: Claude Code's docs
+say `git -C . push` (other than the goal folder's own spellings), `/usr/bin/curl` and
+`sh -c` get past one, and a session that may run Python, or a check command
+`goals phase verify` runs, may run anything and write anywhere, the event store and
+`runs/` included. Such a session can also clear `GOALS_IN_RUN` and `GOALS_RUNNER_STEP`
+before it starts a program, and the lock refuses a second run on the same goal at the
+same time, not a run on another goal.
 
 ## `goals run`, both ways
 
@@ -760,7 +771,7 @@ flowchart LR
     loop["run_loop.py<br/>the loop"]
     agent["run_claude.py<br/>the Claude Code agent"]
     starter["runner/claude.py<br/>used by the bench and run_claude.py"]
-    env["GOALS_RUNNER_STEP and GOALS_UNATTENDED<br/>on every step"]
+    env["GOALS_RUNNER_STEP, GOALS_IN_RUN and GOALS_UNATTENDED<br/>on every step"]
     hook["Reply hook records nothing<br/>while GOALS_RUNNER_STEP is set"]
     gate["GOALS_UNATTENDED proof rules"]
     codex["PLANNED: a Codex agent"]

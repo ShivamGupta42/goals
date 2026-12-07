@@ -150,7 +150,7 @@ def step_request(tmp_path: Path, **changes) -> StepRequest:
     work.mkdir(exist_ok=True)
     fields = dict(number=1, prompt="/goals:next", folder=work, session_id=SESSION,
                   allotment_usd=1.0, allotment_tokens=None, seconds=60.0, log_folder=log_folder,
-                  env={"GOALS_RUNNER_STEP": "1", "GOALS_UNATTENDED": "1"})
+                  env={"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"})
     fields.update(changes)
     return StepRequest(**fields)
 
@@ -162,7 +162,8 @@ def test_a_step_starts_the_session_the_request_describes(tmp_path: Path, monkeyp
     monkeypatch.setenv("ONLY_IN_THIS_PROCESS", "x")  # the adapter must not pass this on
     claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
     agent = agent_for(tmp_path, claude_bin, denied_tools=["WebFetch"],
-                      base_env={"PATH": "/usr/bin:/bin", "KEEP": "1", "GOALS_RUNNER_STEP": "0"})
+                      base_env={"PATH": "/usr/bin:/bin", "KEEP": "1", "GOALS_RUNNER_STEP": "0",
+                                "GOALS_IN_RUN": "0"})
     request = step_request(tmp_path, allotment_usd=0.999, seconds=90.0)
 
     outcome = agent(request)
@@ -179,6 +180,7 @@ def test_a_step_starts_the_session_the_request_describes(tmp_path: Path, monkeyp
     assert Path(seen["cwd"]).resolve() == request.folder.resolve()
     env = seen["env"]
     assert (env["KEEP"], env["GOALS_RUNNER_STEP"], env["GOALS_UNATTENDED"]) == ("1", "1", "1")
+    assert env["GOALS_IN_RUN"] == "1"  # the step's own variables win over the base ones
     assert "ONLY_IN_THIS_PROCESS" not in env
     assert claude.read_jsonl(request.log_folder / "session.jsonl")[-1]["type"] == "result"
     assert not (request.log_folder / "session.pid").exists()  # removed once it ended
@@ -292,12 +294,14 @@ def test_a_step_without_a_budget_a_clock_or_a_usable_id_never_starts(
 def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path) -> None:
     # No --session-id beside --resume (that pair is unproven), and no GOALS_RUNNER_STEP, so
     # the reply hook records the words as the person's answer. Even one in the base
-    # environment is taken out.
+    # environment is taken out. GOALS_IN_RUN stays: it keeps the session from starting a run
+    # of its own, and a base value cannot change it.
     claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
-    agent = agent_for(tmp_path, claude_bin,
-                      base_env={"PATH": "/usr/bin:/bin", "GOALS_RUNNER_STEP": "1"})
+    agent = agent_for(tmp_path, claude_bin, base_env={
+        "PATH": "/usr/bin:/bin", "GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "0"})
     request = step_request(tmp_path, prompt="yes, that is it", resume_session_id=SESSION,
-                           env={"GOALS_UNATTENDED": "1"}, prior_usd=0.01, prior_tokens=40)
+                           env={"GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}, prior_usd=0.01,
+                           prior_tokens=40)
 
     outcome = agent(request)
 
@@ -310,7 +314,8 @@ def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path
         "--allowedTools", "Read", "Bash(goals:*)",
         "--output-format", "stream-json", "--verbose", "--include-hook-events",
     ]
-    assert "GOALS_RUNNER_STEP" not in seen["env"] and seen["env"]["GOALS_UNATTENDED"] == "1"
+    assert "GOALS_RUNNER_STEP" not in seen["env"]
+    assert (seen["env"]["GOALS_IN_RUN"], seen["env"]["GOALS_UNATTENDED"]) == ("1", "1")
     # The record gives the whole conversation's totals; the step is charged the growth.
     assert (outcome.state, outcome.session_id) == ("ok", SESSION)
     assert outcome.cost_usd == pytest.approx(0.03) and outcome.tokens == 60
@@ -323,7 +328,8 @@ def test_a_fresh_reply_step_carries_its_note_and_its_own_new_id(tmp_path: Path) 
     argv = called(tmp_path)["argv"]
     assert argv[argv.index("--session-id") + 1] == SESSION and "--resume" not in argv
     assert argv[argv.index("--append-system-prompt") + 1] == "Record it, then go on."
-    assert called(tmp_path)["env"]["GOALS_RUNNER_STEP"] == "1"
+    env = called(tmp_path)["env"]
+    assert (env["GOALS_RUNNER_STEP"], env["GOALS_IN_RUN"]) == ("1", "1")
 
 
 def test_a_reply_step_whose_resume_id_is_not_a_uuid_never_starts(tmp_path: Path) -> None:

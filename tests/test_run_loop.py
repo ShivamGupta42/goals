@@ -51,6 +51,7 @@ from goals.phase_workflows import (
     verify_phase_workflow,
 )
 from goals.run_loop import (
+    IN_RUN_ENV,
     LEDGER_NAME,
     NEXT_PROMPT,
     RUNNER_STEP_ENV,
@@ -319,10 +320,11 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_both_flags(
     assert [r.session_id for r in result.ledger.records] == ["S-1", "S-2", "S-3"]
     assert [r.prompt for r in requests] == ["/goals:next"] * 3 == [NEXT_PROMPT] * 3
     assert all(r.folder == folder for r in requests)
-    assert all(r.env == {"GOALS_RUNNER_STEP": "1", "GOALS_UNATTENDED": "1"} for r in requests)
+    assert all(r.env == {"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}
+               for r in requests)
     # Handed to the agent; the loop never changes its own environment.
     assert seen_in_this_process == [environment] * 3 and dict(os.environ) == environment
-    assert RUNNER_STEP_ENV not in environment
+    assert RUNNER_STEP_ENV not in environment and IN_RUN_ENV not in environment
     assert [r.log_folder for r in requests] == [
         runs(folder) / "r1" / f"step-{n:04d}" for n in (1, 2, 3)]
     assert all(r.log_folder.is_dir() for r in requests)
@@ -332,6 +334,9 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_both_flags(
 def test_the_runner_flag_is_the_reply_hooks_own_name() -> None:
     assert RUNNER_STEP_ENV == HOOK_RUNNER_STEP_ENV
     assert UNATTENDED_ENV == UNATTENDED
+    # The guard against a run inside a run is its own variable: a reply step drops the
+    # reply hook's one, never this.
+    assert IN_RUN_ENV == "GOALS_IN_RUN" != RUNNER_STEP_ENV
 
 
 def test_a_run_is_refused_unless_the_unattended_setting_is_set_here(tmp_path: Path,

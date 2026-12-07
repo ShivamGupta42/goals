@@ -56,6 +56,7 @@ from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
 from goals.run_claude import claude_agent, stop_leftover_session, stop_leftover_sessions
 from goals.run_loop import (
+    IN_RUN_ENV,
     LEDGER_NAME,
     RUNNER_STEP_ENV,
     RUNS_FOLDER,
@@ -112,8 +113,8 @@ ALLOWED_TOOLS = (
 #: which is one reason an unattended run is not a sandbox. The owner's list, and
 #: `goals run`, the one goals command that can start agent sessions: a session that
 #: started a run of its own would spend past this run's cap. The real guard against that
-#: is `start_run` refusing wherever `GOALS_RUNNER_STEP` is set, as it is in every step and
-#: everything a step starts; this rule is defence in depth.
+#: is `start_run` refusing wherever `GOALS_IN_RUN` or `GOALS_RUNNER_STEP` is set, as one is
+#: in every step and everything a step starts; this rule is defence in depth.
 DENIED_TOOLS = (
     "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
     "Bash(sudo:*)",
@@ -881,11 +882,13 @@ def start_run(
 
 def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
     """The checks that need no goal; the sessions' environment."""
-    if environ.get(RUNNER_STEP_ENV):
+    inside = [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
+    if inside:
         raise GoalsError(
-            f"{RUNNER_STEP_ENV} is set, so this is inside a run's session (or something it "
-            "started). A session may not start or resume a run of its own: it would spend "
-            "past the run's cap. --status and --stop still work here.")
+            f"{' and '.join(inside)} {'is' if len(inside) == 1 else 'are'} set, so this is "
+            "inside a run's session (or something it started). A session may not start or "
+            "resume a run of its own: it would spend past the run's cap. --status and --stop "
+            "still work here.")
     if options.resume and options.objective:
         raise GoalsError("--resume continues a run of an existing goal; it takes no objective")
     if options.objective is not None and options.goal_id is not None:

@@ -65,8 +65,9 @@ or a branch switched ends the run before the next step, instead of sending the a
 into commands that fail.
 
 Unattended. Every step's request carries `GOALS_RUNNER_STEP=1` (the reply hook then
-records nothing the runner types) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`):
-with nobody watching, the engine is stricter. A check that was never run (a manual
+records nothing the runner types), `GOALS_IN_RUN=1` (`goals run` then refuses to start,
+resume or answer a run there) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`): with
+nobody watching, the engine is stricter. A check that was never run (a manual
 one) or that always passes does not count, and the first phase cannot be accepted
 without the person's yes on record. The loop reads the goal between steps, so it must
 read it the way its agents do: it does not start unless `GOALS_UNATTENDED` is set in
@@ -169,9 +170,15 @@ from goals.storage import GoalsError
 
 #: The prompt of every step, unless the caller gives the first step of a start another.
 NEXT_PROMPT = "/goals:next"
-#: Set in every step's environment, so the reply hook records nothing the runner types.
-#: The same name as `agent_hooks.RUNNER_STEP_ENV`, written out: views do not import hooks.
+#: Set in every step's environment but a reply step's, so the reply hook records nothing the
+#: runner types. The same name as `agent_hooks.RUNNER_STEP_ENV`, written out: views do not
+#: import hooks.
 RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
+#: Set in every step's environment, a reply step's included, and so in everything a step
+#: starts: `goals run` refuses to start, resume or answer a run where it (or
+#: `RUNNER_STEP_ENV`) is set, so a session cannot start a run of its own that spends past
+#: this one's cap. Its own variable, because a reply step must drop `RUNNER_STEP_ENV`.
+IN_RUN_ENV = "GOALS_IN_RUN"
 RUNS_FOLDER = "runs"
 LEDGER_NAME = "ledger.json"
 
@@ -512,7 +519,7 @@ class _Run:
                            session_id=session_id, allotment_usd=usd, allotment_tokens=tokens,
                            seconds=_step_clock(caps, ledger.active_seconds),
                            log_folder=log_folder,
-                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"},
+                           env={RUNNER_STEP_ENV: "1", IN_RUN_ENV: "1", UNATTENDED_ENV: "1"},
                            should_stop=lambda: stop_requested(self.runs))
 
     def _check_lock(self) -> None:
