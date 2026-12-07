@@ -233,7 +233,7 @@ AFTER_A_TRIP = ("If a recorded reply is not the person's, put the question to th
                 "recorded before that stop counting). Then start a new run id: it counts the "
                 "replies recorded before it starts as already there")
 #: Added to the system prompt of the fresh session that gets your reply when no session
-#: asked (the wait comes from a decision or another item `goals brief` names). That session
+#: asked (what the goal waits on is a decision or another item that `goals brief` lists). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
 #: The most of the person's words the note for an answered question quotes: the reply
 #: hook's own limit, so a reply the hook recorded is quoted whole.
