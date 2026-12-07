@@ -325,7 +325,9 @@ def check_resume_limits(limits: Limits, saved: Caps) -> None:
 
 
 def _shown(value: object) -> str:
-    return "none" if value is None else f"{value:g}" if isinstance(value, (int, float)) else str(value)
+    if value is None:
+        return "none"
+    return f"{value:g}" if isinstance(value, (int, float)) else str(value)
 
 
 # --- Tools, environment, plugin folder ---------------------------------------------------
@@ -805,7 +807,7 @@ def start_run(
         if len(seen.received) > 1:
             err(f"Signals received: {', '.join(seen.received)}. The first stopped the run; the "
                 "rest were ignored while it stopped its session.")
-    out(end_report(result, plan.goal_dir, plan.folder, plan.run_id))
+    out(end_report(result, plan.goal_dir, plan.folder, plan.run_id, options))
     return result.exit_code
 
 
@@ -929,8 +931,10 @@ def _header(plan: _Plan, options: RunOptions) -> str:
     return "\n".join(lines)
 
 
-def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str) -> str:
-    """The short report a run ends with."""
+def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
+               options: RunOptions | None = None) -> str:
+    """The short report a run ends with. A run that can go on gets the whole command for
+    it, with the options this run was given that are not saved with it."""
     code = result.exit_code
     lines = [f"Run {run_id} ended: {result.decision.reason}",
              f"Exit {code}: {EXIT_MEANINGS.get(code, 'unknown')}"]
@@ -940,17 +944,49 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str) -> 
         lines.append(f"Ledger: {result.ledger_path}")
     if code == EXIT_DONE:
         lines += check_lines(goal_dir)
-    where = shlex.quote(str(folder))
-    if code == EXIT_NEEDS_YOU:
-        lines.append("The goal waits on you. Answer it in an attended session in that folder "
-                     "(`goals check` shows the question), then go on with: "
-                     f"cd {where} && goals run --unattended --resume --run-id {run_id}")
-    elif code in (EXIT_AGENT_ERROR, EXIT_STOPPED) and result.ledger is not None:
-        lines.append(f"To go on: cd {where} && goals run --unattended --resume --run-id {run_id}")
+    can_go_on = result.ledger is not None and code in (EXIT_NEEDS_YOU, EXIT_AGENT_ERROR,
+                                                       EXIT_STOPPED)
+    if can_go_on and _under_a_cent_left(result.ledger):
+        cap = result.ledger.caps.money_usd
+        lines.append(f"Less than one cent is left under this run's ${cap:g} cap, too little"
+                     " for a session's budget, so resuming it cannot start a session: start a new "
+                     "run (a new --run-id) with a new cap.")
+    elif can_go_on:
+        command = resume_command(folder, goal_dir.name, run_id, options or RunOptions())
+        if code == EXIT_NEEDS_YOU:
+            lines.append("The goal waits on you. Answer it in an attended session in that "
+                         f"folder (`goals check` shows the question), then go on with: {command}")
+        else:
+            lines.append(f"To go on: {command}")
+        lines.append("--step-share, --model, --allow and --pass-env are not saved with the run, "
+                     "so give them again (the command above repeats the ones this run had); "
+                     "its limits are saved.")
     elif code in (EXIT_CAP, EXIT_STUCK):
         lines.append("A run's limits are fixed when it starts: to go on, start a new run with "
                      "new limits.")
     return "\n".join(lines)
+
+
+def _under_a_cent_left(ledger: Ledger) -> bool:
+    """Whether the money cap leaves less than the one cent a session's budget needs."""
+    caps = ledger.caps
+    return caps.money_usd is not None and caps.money_usd - ledger.spent_usd < 0.01
+
+
+def resume_command(folder: Path, goal_id: str, run_id: str, options: RunOptions) -> str:
+    """The command that goes on with a run, with the options that are not saved with it."""
+    parts = ["goals", "run", "--unattended", "--resume", "--run-id", run_id, "--goal", goal_id]
+    if options.limits.step_share is not None:
+        parts += ["--step-share", f"{options.limits.step_share:g}"]
+    if options.model is not None:
+        parts += ["--model", options.model]
+    for rule in options.allow:
+        parts += ["--allow", rule]
+    for name in options.pass_env:
+        parts += ["--pass-env", name]
+    if options.claude_bin != "claude":
+        parts += ["--claude-bin", options.claude_bin]
+    return f"cd {shlex.quote(str(folder))} && " + " ".join(shlex.quote(part) for part in parts)
 
 
 def check_lines(goal_dir: Path) -> list[str]:

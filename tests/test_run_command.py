@@ -543,6 +543,50 @@ def test_a_run_ends_with_a_short_report(tmp_path) -> None:
     assert "not a sandbox" in "\n".join(out.err)
 
 
+def test_after_a_stop_the_report_gives_the_whole_resume_command(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+    environ = {"PATH": os.environ["PATH"], "EXTRA": "1"}
+
+    code = start(folder, StandIn(decide_something, interrupt_at=2), out=out, run_id="r1",
+                 environ=environ, model="m-small", allow=("Bash(npm test:*)",),
+                 pass_env=("EXTRA",), limits=Limits(max_usd=5.0, step_share=0.2))
+
+    assert code == STOPPED
+    report = "\n".join(out.out)
+    assert (f"cd {folder} && goals run --unattended --resume --run-id r1 --goal ship-it "
+            "--step-share 0.2 --model m-small --allow 'Bash(npm test:*)' --pass-env EXTRA "
+            f"--claude-bin {sys.executable}") in report
+    assert ("--step-share, --model, --allow and --pass-env are not saved with the run" in
+            report)
+
+
+class Spender(StandIn):
+    """Spends almost all of the cap in its first step; then, like the Claude Code agent,
+    refuses a step whose allotment is under one cent."""
+
+    def step(self, request) -> StepOutcome:
+        self.requests.append(request)
+        if request.allotment_usd < 0.01:
+            return StepOutcome(state="did_not_start", cost_usd=0.0, tokens=0, seconds=0.0,
+                               detail="not started: the allotment is under one cent")
+        decide_something(request.folder)
+        return StepOutcome(state="ok", cost_usd=0.495, tokens=100, seconds=60.0)
+
+
+def test_with_under_a_cent_left_the_report_says_start_a_new_run(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    out = Output()
+
+    code = start(folder, Spender(), out=out, run_id="r1",
+                 limits=Limits(max_usd=0.5, step_share=1.0, max_stalled_steps=50))
+
+    assert code == 5
+    report = "\n".join(out.out)
+    assert "--resume" not in report
+    assert "start a new run (a new --run-id) with a new cap" in report
+
+
 def test_a_new_run_under_a_run_id_that_exists_is_refused(tmp_path) -> None:
     folder = goal_repo(tmp_path)
     assert start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1)) == CAP_HIT

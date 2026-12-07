@@ -674,7 +674,11 @@ then who holds the lock (pid, host, since when) and whether a stop file is there
 reads only, and never takes the lock.
 
 **The end.** A short report: why the run ended, spend against the cap, steps, active
-time, where the ledger is, and what to do next. For a done goal it lists each check
+time, where the ledger is, and what to do next. After exit 2, 5 or 130 that is the whole
+`--resume` command, repeating the options that are not saved with the run
+(`--step-share`, `--model`, `--allow`, `--pass-env`); its limits are saved. When less
+than one cent is left under the money cap, resuming cannot start a session, so the
+report says to start a new run with a new cap instead. For a done goal it lists each check
 the engine ran, with its command, and says when one always succeeds and so proves
 nothing (`is_empty_check`). The exit code is the loop's.
 
