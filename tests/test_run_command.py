@@ -417,6 +417,23 @@ def test_the_plugin_folder_is_the_checkout_the_package_runs_from(tmp_path) -> No
         find_plugin_dir([empty])
 
 
+@pytest.mark.parametrize("broken", ["another name", "no hooks"])
+def test_a_folder_counts_as_the_plugin_only_with_its_name_and_its_hooks(tmp_path,
+                                                                       broken) -> None:
+    folder = tmp_path / "plugin"
+    (folder / ".claude-plugin").mkdir(parents=True)
+    (folder / "hooks").mkdir()
+    name = "other" if broken == "another name" else "goals"
+    (folder / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name}))
+    if broken != "no hooks":
+        (folder / "hooks" / "hooks.json").write_text("{}")
+    with pytest.raises(run_command.GoalsError, match="cannot find the goals plugin folder"):
+        find_plugin_dir([folder])
+    (folder / "hooks" / "hooks.json").write_text("{}")
+    (folder / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "goals"}))
+    assert find_plugin_dir([folder]) == folder.resolve()
+
+
 def test_a_run_id_comes_from_the_clock_and_the_id_source() -> None:
     run_id = new_run_id(datetime(2026, 12, 7, 10, 15, 0, tzinfo=timezone.utc), "3f2a9c")
     assert run_id == "20261207-101500-3f2a9c"
@@ -822,6 +839,39 @@ def test_resume_refuses_a_limit_that_differs_from_the_saved_one(tmp_path) -> Non
     assert code == REFUSED and agent.requests == []
     assert "--max-usd 9 (the run has 5)" in out.text
     check_resume_limits(Limits(max_usd=5, max_steps=1), new_caps(Limits(max_usd=5, max_steps=1)))
+
+
+def test_resume_takes_a_typed_step_share(tmp_path) -> None:
+    # The share is not saved with the run: a resumed run takes the one given.
+    folder = goal_repo(tmp_path)
+    start(folder, StandIn(decide_something, interrupt_at=1), run_id="r1",
+          limits=Limits(max_usd=5.0, max_stalled_steps=50))
+    agent = StandIn(decide_something)
+    start(folder, agent, resume=True, limits=Limits(step_share=0.2))
+    assert agent.requests and agent.requests[0].allotment_usd == 1.0  # a fifth of $5
+
+
+@pytest.mark.parametrize(("options", "says"), [
+    ({"objective": "   "}, "the objective is empty"),
+    ({"objective": "ship it", "goal_id": "ship-it"}, "not both"),
+    ({"objective": "ship it", "resume": True}, "takes no objective"),
+])
+def test_contradicting_options_are_refused_before_anything_is_made(tmp_path, options,
+                                                                  says) -> None:
+    folder = goal_repo(tmp_path)
+    before = files(folder)
+    out = Output()
+    assert start(folder, out=out, **options) == REFUSED
+    assert says in out.text and files(folder) == before
+
+
+def test_status_of_a_run_the_goal_does_not_have_is_refused(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
+    monkeypatch.chdir(folder)
+    result = cli.invoke(app, ["run", "--status", "--run-id", "r9"])
+    assert result.exit_code == REFUSED
+    assert "has no run 'r9'" in result.output and "its runs: r1" in result.output
 
 
 def test_resume_never_guesses_which_run(tmp_path) -> None:
