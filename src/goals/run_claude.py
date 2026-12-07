@@ -30,7 +30,7 @@ A step that delivers your reply to the session that asked (`resume_session_id`) 
 it with `--resume` and no `--session-id` (whether the two combine is unproven), and
 without `GOALS_RUNNER_STEP` in its environment, even when `base_env` has it, so the reply
 hook records the reply as your words. Its id must be a UUID: `--resume` also takes a
-name or a search term. Its session reports the whole conversation's totals, so it is
+name or a search term. Its session reports running totals since it began, so it is
 charged only what they grew by (`resumed_outcome`).
 
 The step's token allotment is not passed on: the tool has no flag for one. Tokens are
@@ -320,7 +320,7 @@ def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,
                     request: StepRequest) -> StepOutcome:
     """The outcome of a step that resumed a session, charged only what the session grew by.
 
-    A resumed session's result record covers the whole conversation: `total_cost_usd` and
+    A resumed session's result record gives totals since it began: `total_cost_usd` and
     `modelUsage` include its earlier runs (`usage` covers only this turn, so it is not
     used here, but to check them). The step's figures are those totals less what the ledger
     charged the session before (`request.prior_usd`, `request.prior_tokens`). A kind is

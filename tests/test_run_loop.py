@@ -62,6 +62,7 @@ from goals.run_loop import (
     NEXT_PROMPT,
     REPLY_NOTE,
     REPLY_QUOTE_CHARS,
+    TRIPPED,
     WAITING_NAME,
     RUNNER_STEP_ENV,
     RUNS_FOLDER,
@@ -861,8 +862,8 @@ REFUSED_REPLIES = [
                          ask_the_person(folder), mp.delenv("CLAUDE_CODE_SESSION_ID")),
      f"claude --resume {ELSEWHERE}"),
     ("the reply is already recorded", "asks", MONEY,
-     lambda folder, mp: record_user_prompt(folder, "yes", session_id="S-1"),
-     "already recorded"),
+     lambda folder, mp: record_user_prompt(folder, "yes, but in red", session_id="S-1"),
+     '"yes, but in red") is already recorded'),
 ]
 
 
@@ -884,6 +885,8 @@ def test_a_reply_is_sent_only_while_the_goal_needs_you(tmp_path: Path, monkeypat
     assert (result.exit_code, result.decision.kind, agent.requests) == (1, "refused", [])
     assert result.decision.reason.startswith("your reply was not sent: ")
     assert words in result.decision.reason
+    if "already recorded" in words:  # words the person may never have written: how to void them
+        assert "--status needs_user" in result.decision.reason
     assert result.ledger.steps == before.steps and result.ledger.records == before.records
     assert (runs(folder) / STOP_NAME).exists() == stop_file  # a stop file is left alone
 
@@ -1053,6 +1056,9 @@ SHAPES = [
     ("a short reply cut short with an ellipsis", "yes, that is what I want",
      lambda sent: "yes…", True),
     ("a short reply whole", "yes, that is what I want", lambda sent: sent, False),
+    ("blank space added around it", "yes, that is what I want", lambda sent: f" {sent}\n", True),
+    ("blank space inside it changed", "yes,  that is   what I want",
+     lambda sent: " ".join(sent.split()), True),
 ]
 
 
@@ -1118,6 +1124,78 @@ def test_a_reply_recorded_between_two_steps_ends_the_run(tmp_path: Path, monkeyp
     assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
     assert "a reply was recorded before step 2 that the run did not deliver" in \
         result.decision.reason
+
+
+def test_a_reply_recorded_by_a_step_whose_agent_then_failed_ends_the_run(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def forge_then_fail(request: StepRequest) -> StepOutcome:
+        forges()(request.folder)
+        raise RuntimeError("adapter bug")
+
+    result = run(folder, forge_then_fail)
+    assert result.exit_code == ERROR and "did not deliver" in result.decision.reason
+    assert "the agent failed in step 1 (RuntimeError: adapter bug)" in result.decision.reason
+
+
+def test_an_earlier_reply_that_changes_between_steps_ends_the_run(tmp_path: Path,
+                                                                  monkeypatch) -> None:
+    folder = project(tmp_path)
+    forges("yes, at first")(folder)
+    log = goal_dir(folder) / "events.jsonl"
+    real, looks = loop_module.stop_requested, []
+
+    def stop_requested(runs_folder: Path) -> bool:
+        looks.append(runs_folder)
+        if len(looks) == 2:  # after step 1: the earlier reply is rewritten in place
+            log.write_text(log.read_text().replace("yes, at first", "no, never"))
+        return real(runs_folder)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+    result = run(folder, Script(step()), caps=Caps(money_usd=10.0, max_steps=3))
+    assert result.exit_code == ERROR
+    assert "the replies recorded before it changed" in result.decision.reason
+
+
+def test_a_failed_read_after_ctrl_c_keeps_why_the_step_ended(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    folder = project(tmp_path)
+    real, reads = loop_module.recorded_replies, []
+
+    def replies(goal: Path):
+        reads.append(goal)
+        if len(reads) == 2:  # the check after the step; the first is when the call starts
+            raise OSError("the disk went away")
+        return real(goal)
+
+    monkeypatch.setattr(loop_module, "recorded_replies", replies)
+    result = run_catching_ctrl_c(folder, ctrl_c)
+    assert (result.exit_code, result.decision.kind) == (STOPPED, "stopped")
+    assert result.decision.reason.startswith("interrupted by you (Ctrl-C) during step 1")
+    assert "the replies could not be checked" in result.decision.reason
+
+
+def test_the_tripwire_marks_its_reason_and_says_how_to_go_on(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, Script(step(forges())))
+    reason = result.decision.reason
+    assert reason.startswith(TRIPPED)
+    assert "goals checkpoint record" in reason and "--status needs_user" in reason
+    assert "new run id" in reason
+    assert load_ledger(ledger_file(folder)).stop_reason.startswith(TRIPPED)
+
+
+def test_a_run_the_tripwire_stopped_does_not_start_again(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    run(folder, Script(step(forges())))
+    before = files(folder)
+    agent = Script(step())
+    again = run(folder, agent, caps=None)
+    assert (again.exit_code, agent.requests) == (ERROR, [])
+    assert "did not start" in again.decision.reason and "new run id" in again.decision.reason
+    assert files(folder) == before
+    fresh = run(folder, Script(step()), run_id="r2", caps=Caps(money_usd=10.0, max_steps=1))
+    assert fresh.decision.kind == "cap_hit"  # a new run counts the old reply as there before
 
 
 def test_a_reply_recorded_before_the_run_starts_is_fine(tmp_path: Path) -> None:

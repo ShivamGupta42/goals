@@ -316,7 +316,7 @@ def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path
     ]
     assert "GOALS_RUNNER_STEP" not in seen["env"]
     assert (seen["env"]["GOALS_IN_RUN"], seen["env"]["GOALS_UNATTENDED"]) == ("1", "1")
-    # The record gives the whole conversation's totals; the step is charged the growth.
+    # The record gives totals since the session began; the step is charged the growth.
     assert (outcome.state, outcome.session_id) == ("ok", SESSION)
     assert outcome.cost_usd == pytest.approx(0.03) and outcome.tokens == 100
 
@@ -591,7 +591,7 @@ def test_a_missing_plugin_or_hook_says_what_was_missing() -> None:
 
 def turn(usage: int | None, *totals: int, **changes) -> dict:
     """A resumed session's result: `usage` for this run alone, `modelUsage` (one count per
-    model) and the cost for the whole conversation."""
+    model) and the cost since the session began, earlier runs included."""
     return result(usage=None if usage is None else {"input_tokens": usage},
                   modelUsage={f"m{n}": {"inputTokens": count}
                               for n, count in enumerate(totals)} or None, **changes)
@@ -609,6 +609,8 @@ GROWTH = [
      [*STARTED, turn(60, 100)], "finished", (0.01, None), (None, None)),
     ("a lower total than before: the whole allotment", [*STARTED, turn(60, 100)], "finished",
      (0.05, 150), (None, None)),
+    ("a lower cost total while the tokens grew: money unknown", [*STARTED, turn(60, 100)],
+     "finished", (0.05, 40), (None, 60)),
     ("tokens from modelUsage, which covers the conversation; usage covers one turn",
      [*STARTED, turn(50, 90, 10)], "finished", (0.01, 40), (0.03, 60)),
     ("a turn that used more than the totals grew by: they cover this run only",

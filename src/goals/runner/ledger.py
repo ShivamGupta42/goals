@@ -217,7 +217,7 @@ def charge_interrupted(ledger: Ledger, detail: str | None = None) -> Ledger:
 def session_spend(ledger: Ledger, session_id: str) -> tuple[float | None, int | None]:
     """What the ledger charged for the closed steps that ran under `session_id`: money, tokens.
 
-    A session that is resumed reports the whole conversation's totals, so a step that
+    A session that is resumed reports totals since it began, earlier runs included, so a step that
     resumes it is charged only what they grew by since this. A kind is None, not known,
     when no closed step ran under the session or one of them was charged its allotment of
     that kind instead of a figure it reported: cut off by a crash, or it reported none.

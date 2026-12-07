@@ -125,7 +125,7 @@ is left for the next start). Where it goes is `run_state.reply_route`: to the se
 that asked, when that session is one of this run's ledger's, resumed under its own id
 (`resume_session_id`) without `GOALS_RUNNER_STEP`, so the reply hook records your words,
 and with what the ledger charged that session so far (`ledger.session_spend`), since it
-reports the whole conversation's totals; or, when no question is open (a decision waits),
+reports running totals since that session began; or, when no question is open (a decision waits),
 to a new session with `REPLY_NOTE`. Otherwise it is refused: answer in an attended session.
 After it the run goes on with fresh sessions, as always.
 
@@ -224,6 +224,14 @@ RUNS_FOLDER = "runs"
 LEDGER_NAME = "ledger.json"
 #: Beside the ledger when the run ends waiting on you: what is asked and how to answer.
 WAITING_NAME = "waiting.md"
+#: How the reason of a run the tripwire stopped begins, in its saved ledger too: such a run is
+#: never started again (see `_Run._tripwire`).
+TRIPPED = "Stopped by the reply check: "
+#: How to go on after the tripwire, for its reason and the refusals that follow it.
+AFTER_A_TRIP = ("If a recorded reply is not the person's, put the question to them again "
+                "(`goals checkpoint record <phase> <checkpoint> --status needs_user`: replies "
+                "recorded before that stop counting). Then start a new run id: it counts the "
+                "replies recorded before it starts as already there")
 #: Added to the system prompt of the fresh session that gets your reply when no session
 #: asked (the wait comes from a decision or another item `goals brief` names). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
@@ -276,7 +284,7 @@ class StepRequest:
     resume_session_id: str | None = None
     note: str | None = None  # added to the session's system prompt; None: nothing added
     # For a resumed session, what the ledger charged for it so far (`ledger.session_spend`):
-    # its report covers the whole conversation, so the step is charged only what that grew
+    # it reports totals since it began, earlier runs included, so the step is charged what they grew
     # by. None: not known, so the step is charged its whole allotment of that kind.
     prior_usd: float | None = None
     prior_tokens: int | None = None
@@ -450,6 +458,10 @@ class _Run:
         except (ValueError, OSError, RecursionError) as exc:
             raise ValueError(f"the run's ledger {self.path} cannot be used: "
                              f"{_ledger_problem(exc)}") from exc
+        if (ledger.stop_reason or "").startswith(TRIPPED):
+            raise ValueError(f"run {self.run_id} was stopped by the reply check, so it is not "
+                             f"started again. Check the replies in "
+                             f"{self.goal_dir / 'events.jsonl'}. {AFTER_A_TRIP}")
         if caps is not None and caps != ledger.caps:
             changed = ", ".join(f"{f.name}: {getattr(ledger.caps, f.name)!r} saved, "
                                 f"{getattr(caps, f.name)!r} given" for f in fields(Caps)
@@ -550,12 +562,12 @@ class _Run:
                 if problem:
                     raise TypeError(problem)
             except KeyboardInterrupt:
-                return self._tripwire(number, self._replies(), request, Decision(
+                return self._tripwire_after_an_end(number, request, Decision(
                     "stopped", f"interrupted by you (Ctrl-C) during step {number}; step "
                     f"{number} is left open and is charged its whole allotment when the run "
                     "starts again", EXIT_STOPPED))
             except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
-                return self._tripwire(number, self._replies(), request, _error(
+                return self._tripwire_after_an_end(number, request, _error(
                     f"the agent failed in step {number} ({type(exc).__name__}: {exc}); the "
                     "step stays open and is charged its whole allotment when the run starts "
                     "again"))
@@ -608,11 +620,22 @@ class _Run:
             return otherwise
         return self._tripped(f"during step {number}", wrong, otherwise)
 
+    def _tripwire_after_an_end(self, number: int, request: StepRequest,
+                               ended: Decision) -> Decision:
+        """The tripwire for a step that was interrupted or whose agent raised: `ended` is
+        kept, with a note, when the replies cannot be read."""
+        try:
+            after = self._replies()
+        except (*_FAILURES, _LockLost) as exc:
+            return replace(ended, reason=f"{ended.reason}; the replies could not be checked "
+                                         f"after it ({exc})")
+        return self._tripwire(number, after, request, ended)
+
     def _tripped(self, when: str, wrong: str, otherwise: Decision | None = None) -> Decision:
-        reason = (f"a reply was recorded {when} that the run did not deliver ({wrong}), so it "
-                  f"may not be the person's. Check the replies in "
-                  f"{self.goal_dir / 'events.jsonl'} (its user_message_recorded events) before "
-                  "going on")
+        reason = (f"{TRIPPED}a reply was recorded {when} that the run did not deliver "
+                  f"({wrong}), so it may not be the person's, and this run is not started "
+                  f"again. Check the replies in {self.goal_dir / 'events.jsonl'} (its "
+                  f"user_message_recorded events). {AFTER_A_TRIP}")
         if otherwise is not None:
             reason += f"; also, {otherwise.reason}"
         return _error(reason)
@@ -623,10 +646,14 @@ class _Run:
             with _reading_the_goal():
                 answered = answered_in(self.goal_dir)
             if decision.kind == "continue" and answered:
-                return _refused(f"your answer to {_named_questions(answered)} is already "
-                                "recorded, and the agent has not closed the question yet, so "
-                                "it is not sent again. Go on with --resume: the next step "
-                                "closes it")
+                first = answered[0]
+                return _refused(
+                    f"an answer to {_named_questions(answered, quote=True)} is already "
+                    "recorded, and the agent has not closed the question yet, so yours is not "
+                    "sent. Go on with --resume: the next step acts on it. If those are not "
+                    "your words, put the question to you again (`goals checkpoint record "
+                    f"{one_line(first.phase_id)} {one_line(first.checkpoint_id)} --status "
+                    "needs_user`: replies recorded before that stop counting), then reply")
             if decision.kind == "continue":
                 return _refused("the goal waits on the agent, not on you. Go on with --resume")
             return _refused(decision.reason)
@@ -837,9 +864,11 @@ def _quoted(text: str) -> str:
     return flat if len(flat) <= REPLY_QUOTE_CHARS else flat[:REPLY_QUOTE_CHARS - 1] + "…"
 
 
-def _named_questions(answered: list[AnsweredQuestion]) -> str:
+def _named_questions(answered: list[AnsweredQuestion], *, quote: bool = False) -> str:
     return ", ".join(f"checkpoint {one_line(item.checkpoint_id)} of {one_line(item.phase_id)} "
-                     f"(reply {one_line(item.reply_id)})" for item in answered)
+                     f"(reply {one_line(item.reply_id)}"
+                     + (f': "{_quoted(item.reply_text)}"' if quote else "") + ")"
+                     for item in answered)
 
 
 def _write_private(path: Path, text: str) -> None:

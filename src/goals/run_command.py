@@ -64,6 +64,7 @@ from goals.run_loop import (
     LEDGER_NAME,
     RUNNER_STEP_ENV,
     RUNS_FOLDER,
+    TRIPPED,
     Agent,
     RunResult,
     check_reply,
@@ -1027,10 +1028,20 @@ def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], date
         run_id = pick_run(goal_dir, options.run_id, doing="resume")
         path = runs_folder(goal_dir) / run_id / LEDGER_NAME
         try:
-            saved = load_ledger(path).caps
+            ledger = load_ledger(path)
         except (ValueError, OSError, RecursionError) as exc:
             raise GoalsError(f"the run's ledger {path} cannot be read ({type(exc).__name__})") \
                 from exc
+        if (ledger.stop_reason or "").startswith(TRIPPED):
+            raise GoalsError(
+                f"run {run_id} was stopped by the reply check: a reply was recorded that the run "
+                "did not deliver, so it may not be yours, and the run is not started again. "
+                f"Check the replies in {goal_dir / 'events.jsonl'}. If one is not yours, put the "
+                "question to you again (`goals checkpoint record <phase> <checkpoint> --status "
+                "needs_user`: replies recorded before that stop counting). Then start a new run "
+                "with a new --run-id: it counts replies recorded before it starts as already "
+                "there, and its header shows what earlier runs spent.")
+        saved = ledger.caps
         check_resume_limits(options.limits, saved)
         return _Plan(folder, goal_dir, run_id, None, step_shares(saved, options.limits.step_share))
     caps = new_caps(options.limits)
@@ -1128,9 +1139,13 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
         lines.append(f"What is asked, and how to answer: {result.waiting_path}")
     if code == EXIT_DONE:
         lines += check_lines(goal_dir)
+    tripped = result.decision.reason.startswith(TRIPPED)
     can_go_on = result.ledger is not None and code in (EXIT_NEEDS_YOU, EXIT_AGENT_ERROR,
-                                                       EXIT_STOPPED)
-    if can_go_on and _under_a_cent_left(result.ledger):
+                                                       EXIT_STOPPED) and not tripped
+    if tripped:
+        lines.append("This run is not started again: check the replies, as the reason above "
+                     "says, then start a new run (a new --run-id).")
+    elif can_go_on and _under_a_cent_left(result.ledger):
         cap = result.ledger.caps.money_usd
         lines.append(f"Less than one cent is left under this run's ${cap:g} cap, too little"
                      " for a session's budget, so resuming it cannot start a session: start a new "
