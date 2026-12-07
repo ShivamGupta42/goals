@@ -880,13 +880,17 @@ is cleaned up like any other step's.
 reply hook is live for the whole resumed session, so the session itself could record words
 as yours (`goals hooks user-prompt` is allowed by `Bash(goals:*)`). A normal step could do
 the same by clearing the variable with Python, so this is no new power, but the run checks
-for it: before and after every step, however it ended (a budget hit, a clock run out and an
-error included), the loop reads the replies the goal's log holds (`recorded_replies` in
-`src/goals/run_state.py`: every `user_message_recorded` event, whoever wrote it, since the
-engine counts each as yours). After a step that delivered no reply there must be no new
-one; after a reply step at most one, in the words sent (or the hook's shortened form of
-them) and from the session resumed. Anything else ends the run with exit 5 after the step
-is charged and saved, saying that a reply was recorded that the run did not deliver, so it
+for it. When a start begins it notes the replies the goal's log holds (`recorded_replies`
+in `src/goals/run_state.py`: every `user_message_recorded` event, whoever wrote it, since
+the engine counts each as yours); replies from before then, such as your answer in an
+attended session before `--resume`, are fine. After every step, however it ended (a budget
+hit, a clock run out and an error included), and again before the next one, it reads them
+from the same read of the log as the goal's state, and compares them with what it has
+accounted for so far. After a step that delivered no reply, and between steps, there must
+be no new one (a process a session left running could record one later); after a reply
+step at most one, exactly as the hook records the words sent (whole, or for a reply longer
+than it keeps, the hook's own shortened form, from its own code) and from the session
+resumed. Anything else ends the run with exit 5 after the step is charged and saved, saying that a reply was recorded that the run did not deliver, so it
 may not be yours, and naming the goal's `events.jsonl` to check. A reply step that recorded
 nothing is not an error by itself (whether a resumed session's hook records the prompt is
 unproven): the question stays open and the run goes on, or stops waiting on you, as the

@@ -140,8 +140,19 @@ def read_run_state(goal_dir: Path, *, since_event: int = 0) -> RunState:
       began, so reviews a goal failed before this run cannot stop it at its first
       step. That number is the log's length, not `event_count`.
     """
+    return run_state_of(EventStore(goal_dir).read_events(), since_event=since_event)
+
+
+def read_goal(goal_dir: Path, *, since_event: int = 0) -> tuple[RunState, list[RecordedReply]]:
+    """`read_run_state` and `recorded_replies` from one read of the goal's log, so nothing can
+    be recorded between the two."""
     events = EventStore(goal_dir).read_events()
-    snapshot = derive_snapshot(events)
+    return run_state_of(events, since_event=since_event), replies_in(events)
+
+
+def run_state_of(events: Sequence[Event], *, since_event: int = 0) -> RunState:
+    """`read_run_state` from events already read."""
+    snapshot = derive_snapshot(list(events))
     waiting: str = build_goal_brief(snapshot).waiting_on
     if waiting == "you":
         answered = answered_questions(snapshot)
@@ -305,8 +316,13 @@ def recorded_replies(goal_dir: Path) -> list[RecordedReply]:
     whoever wrote it (the reply hook writes them, but the engine counts any such event as
     the person's words, so the run counts them all). For the loop's tripwire: a step may
     add none, and a step that delivers a reply exactly that one."""
+    return replies_in(EventStore(goal_dir).read_events())
+
+
+def replies_in(events: Sequence[Event]) -> list[RecordedReply]:
+    """`recorded_replies` from events already read."""
     found = []
-    for event in EventStore(goal_dir).read_events():
+    for event in events:
         if event.event_type != EventType.USER_MESSAGE_RECORDED:
             continue
         message = event.payload.get("message") if isinstance(event.payload, dict) else None

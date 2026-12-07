@@ -24,11 +24,13 @@ import os
 from pathlib import Path
 
 from goals.brief import build_goal_brief
+from goals.checkpoints import MAX_USER_MESSAGE_CHARS  # noqa: F401 - re-exported, see below
 from goals.checkpoints import (
     checkpoint_is_asked,
     checkpoint_waits_on_user,
     is_automatic_notice,
     is_future_phase,
+    reply_as_recorded,
 )
 from goals.git_ops import (
     GIT_ALONE,
@@ -60,8 +62,8 @@ from goals.token_budget import transcript_token_usage
 #: Re-exported so callers/tests can reach the cap env var via agent_hooks.
 MAX_ATTEMPTS_ENV = MAX_PHASE_ATTEMPTS_ENV
 
-#: Longest user message kept verbatim; anything past it is clipped.
-MAX_USER_MESSAGE_CHARS = 2000
+# The longest user message kept verbatim is `checkpoints.MAX_USER_MESSAGE_CHARS`, imported
+# above so callers and tests still find it here; `checkpoints.reply_as_recorded` clips the rest.
 
 #: Env var that turns the Stop gate on. Off by default so it never nags.
 ENFORCE_ENV = "GOALS_ENFORCE"
@@ -468,8 +470,7 @@ def record_user_prompt(cwd: Path, prompt: str, *, session_id: str = "") -> int:
     text = prompt.strip()
     if not text or text.startswith("/") or is_automatic_notice(text):
         return 0
-    if len(text) > MAX_USER_MESSAGE_CHARS:
-        text = text[: MAX_USER_MESSAGE_CHARS - 1] + "…"
+    text = reply_as_recorded(text)
     matched: list[tuple[EventStore, str]] = []
     unstamped_tiers: list[tuple[list[tuple[EventStore, str]], bool]] = []
     for goal_dirs, own in _candidate_goal_dirs(cwd):

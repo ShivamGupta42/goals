@@ -18,6 +18,8 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -28,6 +30,7 @@ import pytest
 from goals import run_loop as loop_module
 from goals.agent_hooks import RUNNER_STEP_ENV as HOOK_RUNNER_STEP_ENV
 from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, record_user_prompt
+from goals.checkpoints import reply_as_recorded
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
 from goals.decision_workflows import record_decision
 from goals.gates import UNATTENDED_ENV
@@ -1040,6 +1043,95 @@ def test_a_reply_step_must_record_exactly_the_reply_it_delivered(tmp_path: Path,
         assert "did not deliver" in result.decision.reason and words in result.decision.reason
 
 
+LONG = "yes, and " + "tags under each title " * 150  # longer than the hook keeps
+
+SHAPES = [
+    # name, the reply sent, what the hook records from it, whether the run stops
+    ("a long reply in the hook's exact shortened form", LONG, reply_as_recorded, False),
+    ("a prefix of the right length but another tail", LONG,
+     lambda sent: (sent[:1980] + "but put them in red")[:MAX_USER_MESSAGE_CHARS - 1] + "…", True),
+    ("a short reply cut short with an ellipsis", "yes, that is what I want",
+     lambda sent: "yes…", True),
+    ("a short reply whole", "yes, that is what I want", lambda sent: sent, False),
+]
+
+
+@pytest.mark.parametrize("name, sent, recorded, stops", SHAPES, ids=[row[0] for row in SHAPES])
+def test_only_the_hooks_exact_form_of_the_reply_counts(tmp_path: Path, monkeypatch, name: str,
+                                                       sent: str, recorded, stops: bool) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=2))
+
+    def act(request: StepRequest) -> StepOutcome:
+        forges(recorded(request.prompt), request.resume_session_id)(request.folder)
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    result = run(folder, Script(act), caps=None, session_ids="T", reply=sent)
+
+    assert (result.decision.kind == "agent_error") == stops, result.decision.reason
+    if stops:
+        assert "other words than the ones the run sent" in result.decision.reason
+
+
+def test_a_reply_a_step_left_running_records_later_ends_the_run(tmp_path: Path) -> None:
+    # A session can leave a process behind that records a reply after the step has ended.
+    folder = project(tmp_path)
+    done = threading.Event()
+
+    def leaves_a_process(request: StepRequest) -> StepOutcome:
+        def later() -> None:
+            deadline = time.monotonic() + 30
+            while load_ledger(ledger_file(folder)).open_step() is not None:  # step 1 closed
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            forges()(folder)
+            done.set()
+        threading.Thread(target=later, daemon=True).start()
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    def waits_for_it(request: StepRequest) -> StepOutcome:
+        assert done.wait(30)
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    result = run(folder, Script(leaves_a_process, waits_for_it),
+                 caps=Caps(money_usd=10.0, max_steps=3))
+
+    assert done.wait(30)
+    assert result.exit_code == ERROR and "that the run did not deliver" in result.decision.reason
+
+
+def test_a_reply_recorded_between_two_steps_ends_the_run(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    real, looks = loop_module.stop_requested, []
+
+    def stop_requested(runs_folder: Path) -> bool:
+        looks.append(runs_folder)
+        if len(looks) == 2:  # right after step 1, before step 2 is read
+            forges()(folder)
+        return real(runs_folder)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+    agent = Script(step())
+
+    result = run(folder, agent, caps=Caps(money_usd=10.0, max_steps=3))
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "a reply was recorded before step 2 that the run did not deliver" in \
+        result.decision.reason
+
+
+def test_a_reply_recorded_before_the_run_starts_is_fine(tmp_path: Path) -> None:
+    # Such as the person answering in an attended session before going on with the run.
+    folder = project(tmp_path)
+    run(folder, Script(step(lambda f: request_stop(runs(f)))),
+        caps=Caps(money_usd=10.0, max_steps=3))
+    forges()(folder)
+    agent = Script(step())
+    result = run(folder, agent, caps=None)
+    assert result.decision.kind != "agent_error", result.decision.reason
+    assert len(agent.requests) >= 1
+
+
 def test_a_reply_the_hook_did_not_record_leaves_the_question_open(tmp_path: Path,
                                                                    monkeypatch) -> None:
     # Whether the hook records a resumed session's prompt is unproven live: a reply step
@@ -1797,7 +1889,7 @@ def test_python_running_out_of_stack_while_reading_the_goal_is_said_in_own_words
     # Python's words for it differ by version ("maximum recursion depth exceeded" before
     # 3.14, "Stack overflow" from 3.14 on), so the reason uses the loop's own.
     folder = project(tmp_path)
-    real = loop_module.read_run_state
+    real = loop_module.read_goal
     reads = []
 
     def read(*args, **kwargs):
@@ -1806,7 +1898,7 @@ def test_python_running_out_of_stack_while_reading_the_goal_is_said_in_own_words
             raise RecursionError("Stack overflow (used 16344 kB) while decoding")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(loop_module, "read_run_state", read)
+    monkeypatch.setattr(loop_module, "read_goal", read)
     result = run(folder, Script(step()))
     assert result.exit_code == ERROR
     assert result.decision.reason == ("reading the goal after step 1: the goal's log could not "
@@ -1902,7 +1994,7 @@ def test_what_a_step_spent_is_on_disk_before_the_goal_is_read(tmp_path: Path,
     # The process dies inside the read of the goal right after a step. The step was
     # already closed with what it reported and saved, so nothing it spent is lost.
     folder = project(tmp_path)
-    real = loop_module.read_run_state
+    real = loop_module.read_goal
     reads = []
 
     def read(*args, **kwargs):
@@ -1912,7 +2004,7 @@ def test_what_a_step_spent_is_on_disk_before_the_goal_is_read(tmp_path: Path,
         return real(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(loop_module, "read_run_state", read)
+        patch.setattr(loop_module, "read_goal", read)
         with pytest.raises(Crash):
             run(folder, Script(step(cost=1.5)), caps=Caps(money_usd=5.0), allotment_usd=1.0)
     saved = load_ledger(ledger_file(folder))

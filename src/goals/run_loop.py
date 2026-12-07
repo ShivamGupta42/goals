@@ -163,7 +163,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from goals.checkpoints import is_automatic_notice
+from goals.checkpoints import MAX_USER_MESSAGE_CHARS, is_automatic_notice, reply_as_recorded
 from goals.gates import UNATTENDED_ENV, unattended_run
 from goals.run_state import (
     AnsweredQuestion,
@@ -172,7 +172,7 @@ from goals.run_state import (
     event_offset,
     find_goal,
     one_line,
-    read_run_state,
+    read_goal,
     recorded_replies,
     reply_route,
 )
@@ -228,9 +228,8 @@ WAITING_NAME = "waiting.md"
 #: asked (the wait comes from a decision or another item `goals brief` names). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
 #: The most of the person's words the note for an answered question quotes: the reply
-#: hook's own limit (`agent_hooks.MAX_USER_MESSAGE_CHARS`, written out: views do not import
-#: hooks), so a reply the hook recorded is quoted whole.
-REPLY_QUOTE_CHARS = 2000
+#: hook's own limit, so a reply the hook recorded is quoted whole.
+REPLY_QUOTE_CHARS = MAX_USER_MESSAGE_CHARS
 REPLY_NOTE = ("The message above is the person's reply to the question or decision that "
               "`goals brief` lists as waiting on them. Record their answer with the goals "
               "command for that kind of item, then go on to the next step as `/goals:next` "
@@ -405,6 +404,9 @@ class _Run:
     ended_on_stop_file: bool = False
     # Whether the goal waited on you at the last decision; None until the run reads it.
     waits_on_you: bool | None = None
+    # The replies in the goal's log the run has accounted for: those there when this call
+    # started, then what the tripwire saw after each step. See `_tripwire`.
+    seen: list[RecordedReply] = field(default_factory=list)
     went_on: bool = False  # a step began, so an old waiting.md was removed
 
     @property
@@ -424,6 +426,7 @@ class _Run:
             self._recover(opened)
             ledger = replace(self._charge(opened), stop_reason=None)
             self._save(ledger)
+            self.seen = self._replies()  # replies from before this call are not the run's
         except (*_FAILURES, _LockLost) as exc:
             return RunResult(_with_notes(_not_started(exc), self.notes), None, self.path)
         self.ledger = ledger
@@ -522,7 +525,10 @@ class _Run:
                 return _STOPPED
             self.where = f"checking the goal before step {number}"
             self._check_goal()
-            before = self._read()
+            before, replies = self._read()
+            wrong = _unexpected_replies(self.seen, replies, None)
+            if wrong is not None:
+                return self._tripped(f"before step {number}", wrong)
             decision = decide(self.ledger, before, False)
             self.waits_on_you = decision.kind == "needs_you"
             plan = None
@@ -535,7 +541,6 @@ class _Run:
                 return decision
             self.where = f"starting step {number}"
             self._clear_waiting()
-            replies = self._replies()
             request = self._start(number, before, prompt, plan)
             self.waits_on_you = None  # unknown until the goal is read after the step
             prompt = NEXT_PROMPT
@@ -545,12 +550,12 @@ class _Run:
                 if problem:
                     raise TypeError(problem)
             except KeyboardInterrupt:
-                return self._tripwire(number, replies, request, Decision(
+                return self._tripwire(number, self._replies(), request, Decision(
                     "stopped", f"interrupted by you (Ctrl-C) during step {number}; step "
                     f"{number} is left open and is charged its whole allotment when the run "
                     "starts again", EXIT_STOPPED))
             except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
-                return self._tripwire(number, replies, request, _error(
+                return self._tripwire(number, self._replies(), request, _error(
                     f"the agent failed in step {number} ({type(exc).__name__}: {exc}); the "
                     "step stays open and is charged its whole allotment when the run starts "
                     "again"))
@@ -559,11 +564,11 @@ class _Run:
             self.where = f"saving step {number}"
             self.ledger = close_with_outcome(self.ledger, outcome)
             self._save(self.ledger)
+            self.where = f"reading the goal after step {number}"
+            after, replies = self._read()  # one read: the tripwire and the state agree
             tripped = self._tripwire(number, replies, request)
             if tripped is not None:
                 return tripped
-            self.where = f"reading the goal after step {number}"
-            after = self._read()
             self.where = f"saving step {number}"
             self.ledger = count_progress(self.ledger, before, after, outcome)
             self._save(self.ledger)
@@ -578,7 +583,7 @@ class _Run:
         with _reading_the_goal():
             return recorded_replies(self.goal_dir)
 
-    def _tripwire(self, number: int, before: list[RecordedReply], request: StepRequest,
+    def _tripwire(self, number: int, after: list[RecordedReply], request: StepRequest,
                   otherwise: Decision | None = None) -> Decision | None:
         """Whether step `number` left a reply in the goal's log that the run did not deliver.
 
@@ -590,14 +595,22 @@ class _Run:
         with exit 5: a session can record words as yours (`goals hooks user-prompt`, or by
         clearing GOALS_RUNNER_STEP), so the person must look. `otherwise`, the decision the
         step's end gave, is returned when nothing is wrong, and kept in the reason when
-        something is."""
-        self.where = f"reading the goal after step {number}"
-        after = self._replies()
-        wrong = _unexpected_replies(before, after, request)
+        something is.
+
+        The replies are compared with those the run has accounted for (`seen`): the ones
+        there when this call started, then what this check saw after each step. So a reply
+        recorded between two steps (by a process a session left running, say) is caught
+        too, by the check before the next step. When nothing is wrong, `seen` moves on to
+        `after`."""
+        wrong = _unexpected_replies(self.seen, after, request)
         if wrong is None:
+            self.seen = after
             return otherwise
-        reason = (f"a reply was recorded during step {number} that the run did not deliver "
-                  f"({wrong}), so it may not be the person's. Check the replies in "
+        return self._tripped(f"during step {number}", wrong, otherwise)
+
+    def _tripped(self, when: str, wrong: str, otherwise: Decision | None = None) -> Decision:
+        reason = (f"a reply was recorded {when} that the run did not deliver ({wrong}), so it "
+                  f"may not be the person's. Check the replies in "
                   f"{self.goal_dir / 'events.jsonl'} (its user_message_recorded events) before "
                   "going on")
         if otherwise is not None:
@@ -638,12 +651,13 @@ class _Run:
                                  f"{self.goal_dir}")
             claim_worktree(self.folder)
 
-    def _read(self) -> RunState:
+    def _read(self) -> tuple[RunState, list[RecordedReply]]:
+        """The goal's state and the replies its log holds, from one read."""
         if not self.goal_dir.is_dir():
             raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
                              "removed")
         with _reading_the_goal():
-            return read_run_state(self.goal_dir, since_event=self.ledger.log_start)
+            return read_goal(self.goal_dir, since_event=self.ledger.log_start)
 
     def _start(self, number: int, before: RunState, prompt: str,
                plan: _Reply | None) -> StepRequest:
@@ -784,11 +798,14 @@ class _Reply:
 
 
 def _unexpected_replies(before: list[RecordedReply], after: list[RecordedReply],
-                        request: StepRequest) -> str | None:
-    """What is wrong with the replies a step added, or None (see `_Run._tripwire`)."""
+                        request: StepRequest | None) -> str | None:
+    """What is wrong with the replies added since `before`, or None (see `_Run._tripwire`).
+    `request` is the step that ran in between, or None between steps."""
     if after[:len(before)] != before:
         return "the replies recorded before it changed"
     new = after[len(before):]
+    if request is None:
+        return f"{_replies_counted(len(new))} since the last step" if new else None
     if request.resume_session_id is None:
         return f"{_replies_counted(len(new))} in a step that delivered none" if new else None
     if not new:
@@ -804,10 +821,9 @@ def _unexpected_replies(before: list[RecordedReply], after: list[RecordedReply],
 
 
 def _same_words(recorded: str, sent: str) -> bool:
-    """The words sent, or the reply hook's shortened form of them: their first part, then
-    "…" (`agent_hooks.record_user_prompt`)."""
-    return recorded == sent or (recorded.endswith("…") and len(recorded) - 1 < len(sent)
-                                and sent.startswith(recorded[:-1]))
+    """Exactly what the reply hook records for the words sent (`reply_as_recorded`, the
+    hook's own code): them whole, or for a reply longer than it keeps, its shortened form."""
+    return recorded == reply_as_recorded(sent)
 
 
 def _replies_counted(number: int) -> str:
