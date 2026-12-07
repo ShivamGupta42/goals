@@ -2,8 +2,7 @@
 
     agent = claude_agent(model=..., allowed_tools=[...], denied_tools=[...], base_env={...},
                          plugin_dir=..., add_dir=..., claude_bin=..., poll_seconds=...)
-    result = run_loop(folder, agent, ...,
-                      recover=lambda step, log_folder: stop_leftover_session(log_folder))
+    result = run_loop(folder, agent, ..., cleanup=stop_leftover_sessions)
 
 Nothing in `goals` calls it yet, and no command-line option builds it. Every choice of
 policy is an input with no default: the model (None: the tool picks), the tools allowed
@@ -130,6 +129,34 @@ def stop_leftover_session(log_folder: Path) -> str | None:
     still run but cannot be checked or stopped; see `runner.claude.stop_leftover`.
     """
     return claude.stop_leftover(Path(log_folder) / PID_FILE)
+
+
+def stop_leftover_sessions(runs_folder: Path) -> str | None:
+    """Stop every session that any run of a goal left running, from all its pid files.
+
+    For `run_loop(cleanup=...)`, which calls it with the goal's `runs/` folder before
+    any ledger is read, so a session left by a run that died is stopped whatever run id
+    starts next. Every `<run>/step-*/session.pid` under it is handed to
+    `stop_leftover_session`'s check. None when there is none; otherwise what was found
+    and done for each. When any of them cannot be dealt with (a file refused, a group
+    that needs a person), the others are still dealt with, and then RuntimeError names
+    them all: the run must not start while a session may still run.
+    """
+    said, refused = [], []
+    for pid_file in sorted(Path(runs_folder).glob(f"*/step-*/{PID_FILE}")):
+        where = f"{pid_file.parent.parent.name} {pid_file.parent.name}"
+        try:
+            note = claude.stop_leftover(pid_file)
+        except (ValueError, RuntimeError, OSError) as exc:
+            refused.append(f"{where}: {exc}")
+            continue
+        if note:
+            said.append(f"{where}: {note}")
+    if refused:
+        done = f" (dealt with: {'; '.join(said)})" if said else ""
+        raise RuntimeError(f"a session an earlier run left may still run, and needs a person: "
+                           f"{'; '.join(refused)}{done}")
+    return "; ".join(said) or None
 
 
 def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:

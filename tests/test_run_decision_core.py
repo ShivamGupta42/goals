@@ -451,6 +451,14 @@ def test_an_interrupted_step_is_charged_its_whole_allotment(tmp_path: Path) -> N
     assert (last.result, last.cost_usd, last.tokens) == ("interrupted", 4.0, 30_000)
     assert charged.open_step() is None
     assert decide(charged, state(), False).kind == "continue"
+    assert last.detail is None
+
+
+def test_an_interrupted_step_keeps_a_note_on_what_was_found() -> None:
+    ledger = started(Ledger(caps=Caps(money_usd=5.0)), allotment_usd=1.0)
+    charged = charge_interrupted(ledger, detail="stopped the session left running (pid 7)")
+    assert charged.records[-1].detail == "stopped the session left running (pid 7)"
+    assert charge_interrupted(Ledger(caps=FAR), detail="x") == Ledger(caps=FAR)  # none open
 
 
 def test_an_interrupted_step_is_charged_its_whole_clock_when_one_is_set() -> None:

@@ -1538,6 +1538,7 @@ def test_a_step_left_open_is_handed_to_recover_before_it_is_charged(tmp_path: Pa
     assert (resumed.exit_code, [r.result for r in ledger.records]) == (
         NEEDS_YOU, ["interrupted", "ok"])
     assert ledger.records[0].cost_usd == 1.0
+    assert ledger.records[0].detail == "nothing was left running"  # what recover said, kept
 
 
 def test_recover_is_not_called_when_no_step_was_left_open(tmp_path: Path) -> None:
@@ -1567,6 +1568,70 @@ def test_a_recover_that_fails_keeps_the_run_from_starting_and_charges_nothing(
     assert "did not start" in result.decision.reason
     assert "step 1" in result.decision.reason and "Nothing was charged" in result.decision.reason
     assert ledger_file(folder).read_bytes() == before  # the step is still open, uncharged
+    assert not (runs(folder) / LOCK_NAME).exists()
+
+
+# --- Clean-up before the ledger is read ------------------------------------------------------
+
+
+def test_cleanup_sees_the_runs_folder_before_any_ledger_is_read(tmp_path: Path,
+                                                               monkeypatch) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)  # run r1, left open
+    seen = []
+
+    def cleanup(runs_folder: Path) -> None:
+        seen.append((runs_folder, load_ledger(ledger_file(folder)).open_step() is not None))
+
+    run(folder, Script(step(ask_the_person)), run_id="r2", caps=MONEY, cleanup=cleanup)
+
+    assert seen == [(runs(folder), True)]  # the folder of every run; r1 still uncharged
+
+
+def test_cleanup_is_called_even_when_the_ledger_then_refuses_the_start(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    calls = []
+    result = run(folder, Script(step()), caps=None, cleanup=calls.append)  # no caps, no ledger
+    assert calls == [runs(folder)]
+    assert result.exit_code == ERROR and "needs caps" in result.decision.reason
+
+
+def test_what_cleanup_says_is_kept_in_the_runs_reason_when_no_step_was_left_open(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, Script(step(ask_the_person)),
+                 cleanup=lambda runs_folder: "run r0 step-0003: stopped the session left running")
+    assert result.exit_code == NEEDS_YOU
+    assert "stopped the session left running" in result.decision.reason
+    assert "stopped the session left running" in load_ledger(ledger_file(folder)).stop_reason
+
+
+def test_what_cleanup_says_goes_on_the_open_step_it_charges(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    resumed = run(folder, Script(step(ask_the_person)), caps=None, allotment_usd=1.0,
+                  cleanup=lambda runs_folder: "run r1 step-0001: stopped it")
+    assert resumed.ledger.records[0].detail == "run r1 step-0001: stopped it"
+    assert "stopped it" not in resumed.decision.reason  # said once, where it belongs
+
+
+@pytest.mark.parametrize("error", [RuntimeError("group 7 still has processes"),
+                                   ValueError("not a pid record")], ids=["runtime", "value"])
+def test_a_cleanup_that_fails_keeps_the_run_from_starting_and_writes_nothing(
+        tmp_path: Path, monkeypatch, error: Exception) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    before = ledger_file(folder).read_bytes()
+
+    def cleanup(runs_folder: Path) -> None:
+        raise error
+
+    agent = Script(step())
+    result = run(folder, agent, caps=None, cleanup=cleanup)
+
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert "did not start" in result.decision.reason and str(error) in result.decision.reason
+    assert ledger_file(folder).read_bytes() == before  # still open, uncharged
     assert not (runs(folder) / LOCK_NAME).exists()
 
 

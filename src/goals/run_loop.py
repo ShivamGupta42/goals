@@ -32,11 +32,14 @@ The order of work:
    start with none uses the saved ones. A `log_start` past the end of the log is
    refused. None of these refusals writes a file, but one may leave an empty `runs/`
    folder behind: taking the lock makes it.
-3. When a crash left a step open: hand it to `recover` first, when one is given (for
-   Claude Code, `run_claude.stop_leftover_session` stops a session the dead run left
-   running), then charge it its whole allotment (`charge_interrupted`). Forget why the
-   run last ended, and save. A `recover` that raises keeps the run from starting, with
-   nothing charged.
+3. Hand the goal's `runs/` folder to `cleanup`, when one is given, before any ledger is
+   read: it sees every run's steps, so it can stop a session that any run that died
+   left running (for Claude Code, `run_claude.stop_leftover_sessions`). When a crash left
+   a step of this run open, hand it to `recover` too, when one is given, then charge it
+   its whole allotment (`charge_interrupted`). Forget why the run last ended, and save.
+   A `cleanup` or `recover` that raises keeps the run from starting, with nothing
+   charged and nothing written. What they say is kept: on the step charged, or, with no
+   step open, in the reason the run ends with.
 4. Before each step: the stop file, then find the goal again and check its workspace,
    read it, and `decide`. A step: `start_step` and save, before the agent runs; run
    the agent; close the step with the figures it reported and save, before the goal
@@ -213,9 +216,14 @@ class StepRequest:
 #: The agent: runs one step and says how it ended. Anything it raises ends the run.
 Agent = Callable[[StepRequest], StepOutcome]
 #: Called with a step a crash left open and that step's log folder, before the step is
-#: charged: for an adapter to stop a session the dead run left running. What it returns
-#: is not used; anything it raises keeps the run from starting.
+#: charged: for an adapter to stop a session the dead run left running. Text it returns
+#: is kept on the step charged; anything it raises keeps the run from starting.
 Recover = Callable[[StepRecord, Path], object]
+#: Called with the goal's `runs/` folder once the lock is held, before any ledger is read:
+#: for an adapter to stop sessions any earlier run of the goal left running, whatever its
+#: run id. Text it returns is kept (see `Recover`); anything it raises keeps the run from
+#: starting.
+Cleanup = Callable[[Path], object]
 
 
 @dataclass(frozen=True)
@@ -243,6 +251,7 @@ def run_loop(
     allotment_usd: float | None = None,
     allotment_tokens: int | None = None,
     recover: Recover | None = None,
+    cleanup: Cleanup | None = None,
 ) -> RunResult:
     """Run the goal in `folder` step by step until a rule says stop, and say why it stopped.
 
@@ -250,9 +259,10 @@ def run_loop(
     `first_prompt` is the prompt of the first step this call runs, resumed or not;
     whether anything but `/goals:next` serves better there is not known yet. The
     allotments, when given, are each step's share, cut to what the caps leave; by
-    default a step may spend all that is left. `recover`, when given, sees a step a
-    crash left open before it is charged. See the module notes for the order of work,
-    the files, and what each failure does.
+    default a step may spend all that is left. `cleanup`, when given, sees the goal's
+    `runs/` folder before any ledger is read, and `recover` a step a crash left open
+    before it is charged. See the module notes for the order of work, the files, and
+    what each failure does.
     """
     folder = Path(os.path.abspath(folder))  # the agent and its log folder get absolute paths
     try:
@@ -275,7 +285,7 @@ def run_loop(
     run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
                new_session_id=new_session_id, first_prompt=first_prompt,
                allotment_usd=allotment_usd, allotment_tokens=allotment_tokens,
-               recover=recover)
+               recover=recover, cleanup=cleanup)
     result: RunResult | None = None
     try:
         with hold_lock(run.runs, started_at=started_at) as mine:
@@ -302,7 +312,9 @@ class _Run:
     allotment_usd: float | None
     allotment_tokens: int | None
     recover: Recover | None
+    cleanup: Cleanup | None
     ledger: Ledger | None = None  # what the run knows; saved after each change
+    notes: list[str] = field(default_factory=list)  # what cleanup and recover said, not yet kept
     where: str = "starting"  # what the run was doing, for the reason of a failure
     mine: LockOwner | None = None  # the lock record this run wrote
     ended_on_stop_file: bool = False
@@ -319,12 +331,13 @@ class _Run:
         """The run, once it holds the lock."""
         self.mine = mine
         try:
+            self._clean_up()
             opened = self._open(caps)
             self._recover(opened)
-            ledger = replace(charge_interrupted(opened), stop_reason=None)
+            ledger = replace(self._charge(opened), stop_reason=None)
             self._save(ledger)
         except (*_FAILURES, _LockLost) as exc:
-            return RunResult(_not_started(exc), None, self.path)
+            return RunResult(_with_notes(_not_started(exc), self.notes), None, self.path)
         self.ledger = ledger
         try:
             decision = self._steps()
@@ -361,6 +374,20 @@ class _Run:
                              "belong to this goal's log")
         return ledger
 
+    def _clean_up(self) -> None:
+        """Hand the goal's runs folder to `cleanup`, before any ledger is read. GoalsError
+        when it fails: the run must not start a session while an old one may still run."""
+        if self.cleanup is None:
+            return
+        try:
+            said = self.cleanup(self.runs)
+        except Exception as exc:  # noqa: BLE001 - any failure of cleanup keeps the run from starting
+            raise GoalsError(
+                f"looking for sessions earlier runs of this goal left running failed "
+                f"({type(exc).__name__}: {exc}). Nothing was charged. Deal with what it names, "
+                "then start again") from exc
+        self._note(said)
+
     def _recover(self, ledger: Ledger) -> None:
         """Hand a step a crash left open to `recover`, before it is charged. GoalsError when
         recover fails: the run must not start a session while the old one may still run."""
@@ -368,12 +395,25 @@ class _Run:
         if step is None or self.recover is None:
             return
         try:
-            self.recover(step, self._step_folder(step.number))
+            said = self.recover(step, self._step_folder(step.number))
         except Exception as exc:  # noqa: BLE001 - any failure of recover keeps the run from starting
             raise GoalsError(
                 f"step {step.number} was left open by a run that ended early, and looking for "
                 f"a session it left running failed ({type(exc).__name__}: {exc}). Nothing was "
                 "charged. Stop that session by hand if it still runs, then start again") from exc
+        self._note(said)
+
+    def _note(self, said: object) -> None:
+        if isinstance(said, str) and said.strip():
+            self.notes.append(said.strip())
+
+    def _charge(self, ledger: Ledger) -> Ledger:
+        """Charge a step a crash left open, keeping what cleanup and recover said on it."""
+        if ledger.open_step() is None:
+            return ledger
+        detail = "; ".join(self.notes) or None
+        self.notes = []
+        return charge_interrupted(ledger, detail=detail)
 
     def _step_folder(self, number: int) -> Path:
         return self.runs / self.run_id / f"step-{number:04d}"
@@ -488,6 +528,7 @@ class _Run:
 
     def _end(self, decision: Decision) -> RunResult:
         """Save why the run ended; then, only if that worked, remove a stop file it ended on."""
+        decision = _with_notes(decision, self.notes)  # what cleanup said, with no step to keep it
         reason = decision.reason
         self.ledger = replace(self.ledger, stop_reason=decision.reason)
         try:
@@ -630,3 +671,11 @@ def _error(reason: str) -> Decision:
 
 def _not_started(exc: Exception) -> Decision:
     return _error(f"the run did not start: {exc}")
+
+
+def _with_notes(decision: Decision, notes: list[str]) -> Decision:
+    """The decision with what cleanup and recover said added to its reason, when any."""
+    if not notes:
+        return decision
+    return replace(decision, reason=f"{decision.reason}; before the first step: "
+                                    f"{'; '.join(notes)}")

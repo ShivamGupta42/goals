@@ -20,7 +20,12 @@ from pathlib import Path
 import pytest
 
 from goals import run_claude
-from goals.run_claude import claude_agent, step_outcome, stop_leftover_session
+from goals.run_claude import (
+    claude_agent,
+    step_outcome,
+    stop_leftover_session,
+    stop_leftover_sessions,
+)
 from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, StepRequest, run_loop
 from goals.runner import claude
 from goals.runner.decide import StepOutcome
@@ -578,3 +583,62 @@ def test_a_session_left_running_by_a_killed_loop_is_stopped_before_its_step_is_c
 
 def test_stop_leftover_session_with_no_pid_file_does_nothing(tmp_path: Path) -> None:
     assert stop_leftover_session(tmp_path) is None
+    assert stop_leftover_sessions(tmp_path) is None
+
+
+def test_a_session_left_by_one_run_is_stopped_before_another_runs_first_step(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    fake_claude(tmp_path, [*hook("SessionStart"), init(tmp_path / "plugin")], hang=True)
+    child = subprocess.Popen([sys.executable, "-c", CHILD, str(folder), str(tmp_path)],
+                             env={**os.environ, "PYTHONPATH": str(SRC)})
+    pid_file = runs(folder) / "r1" / "step-0001" / "session.pid"
+    try:
+        deadline = time.monotonic() + 30
+        while not pid_file.exists():
+            assert time.monotonic() < deadline, "the step's pid file never appeared"
+            assert child.poll() is None, "the loop ended before its step started"
+            time.sleep(0.05)
+        session = json.loads(pid_file.read_text())["pid"]
+        child.kill()  # run r1 dies at once; its session runs on
+        child.wait(timeout=30)
+        os.kill(session, 0)
+        old_session_running = []
+
+        def first_step_of_r2(request: StepRequest) -> StepOutcome:
+            try:
+                os.kill(session, 0)
+                old_session_running.append(True)
+            except ProcessLookupError:
+                old_session_running.append(False)
+            return StepOutcome(state="error", cost_usd=0.0, tokens=0, seconds=0.0,
+                               detail="the test ends here")
+
+        r2 = run_loop(folder, first_step_of_r2, run_id="r2", caps=Caps(money_usd=5.0),
+                      clock=ticks(), new_session_id=new_ids(), cleanup=stop_leftover_sessions)
+    finally:
+        child.kill()
+        if pid_file.exists():
+            kill_group(json.loads(pid_file.read_text())["pid"])
+
+    assert old_session_running == [False]  # stopped before r2's first step
+    assert not pid_file.exists()
+    assert "r1 step-0001" in r2.decision.reason and str(session) in r2.decision.reason
+    assert "r1 step-0001" in r2.ledger.stop_reason  # kept in r2's own ledger
+
+
+def test_stop_leftover_sessions_stops_what_it_can_and_then_refuses(tmp_path: Path) -> None:
+    ended = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    ended.wait()
+    good = tmp_path / "r1" / "step-0001" / "session.pid"
+    bad = tmp_path / "r2" / "step-0004" / "session.pid"
+    for path in (good, bad):
+        path.parent.mkdir(parents=True)
+    good.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x"}))
+    bad.write_text("not a pid record")
+
+    with pytest.raises(RuntimeError) as raised:
+        stop_leftover_sessions(tmp_path)
+
+    assert "r2 step-0004" in str(raised.value) and "r1 step-0001" in str(raised.value)
+    assert not good.exists() and bad.exists()  # dealt with; kept for a person
