@@ -300,7 +300,7 @@ the run's own reason.
 | 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
 | 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first, which with the default allotment reaches the cap. |
 | 130, stopped by the stop file | Goes on: the run that stopped saved its ledger with nothing left open and removed the stop file. |
-| 130, a step stopped at your request | Goes on when the stopped step's cost was known. When it was not, the step was charged its whole allotment, which with no per-step share is everything that was left, so the next start ends at the cap (exit 3), as after Ctrl-C. |
+| 130, a step stopped at your request | The stopped step was charged its whole allotment: the Claude Code agent never counts a stopped session's cost as known. With no per-step share that is everything that was left, so the next start ends at the cap (exit 3), as after Ctrl-C. An agent that reports a stopped step's cost lets the next start go on. |
 | 130, stopped by Ctrl-C | Ends at the cap (exit 3). Ctrl-C left a step open, and the next start charges it its whole allotment, which with no per-step share is everything that was left. |
 | 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
@@ -372,7 +372,9 @@ prompts.
 **A step.**
 
 1. Refused, as `did_not_start` with cost 0.0 and tokens 0, when the session would
-   have no budget, no clock or an id the tool does not take: no money allotment;
+   have no budget, no clock or an id the tool does not take, or could not be found
+   again after a crash: no usable `ps` to read a process's start time; no money
+   allotment;
    less than one cent once rounded down to whole cents (`--max-budget-usd` takes two
    decimals, so the allotment is rounded down, never up past it); no step clock;
    a session id that is not a UUID (`claude --help` says `--session-id` takes only
@@ -397,7 +399,7 @@ unless the record settles them:
 
 | The session | Cost and tokens |
 |---|---|
-| was cut off by its clock or by a stop | unknown, always: a result record may be its last line, but the process ran on after it until it was stopped |
+| was cut off by its clock or by a stop, ended by a signal from outside (a negative exit code), or could not be run to its end by the session starter | unknown, always: a result record may be its last line, but the process ran on after it until it was stopped |
 | never started, and its log holds no `system`, `assistant`, `user` or `result` record | 0.0 and 0: the program failed before a session began |
 | ended with a result record as its log's last line | that record's figures |
 | anything else (no result record, or a later turn began after it) | unknown |
@@ -477,8 +479,9 @@ only):
   reports.
 - What `--max-budget-usd 0.00` does (the agent never sends it), and how far past its
   budget a session goes: no saved session reached its budget.
-- Whether a session sent SIGINT writes a result record, so that a stopped step's
-  cost is known; until then it is charged its allotment.
+- Whether a session sent SIGINT writes a result record that covers all it spent. The
+  agent does not rely on one: a stopped step is charged its allotment even when a
+  result record ends its log.
 - What a start record shows for a plugin that fails to load, what a hook response
   shows for a hook that fails, and how to tell the goals plugin's SessionStart hook
   from another plugin's or the project's.
@@ -542,9 +545,9 @@ its session, but nothing starts the loop with that agent yet.
   session left running by a runner killed hard.
 - `tests/test_run_claude.py` tests the Claude Code agent: the session it starts,
   the budget rounding, the steps it refuses, a table of how a session's end becomes
-  a step's outcome, and three runs of the real loop with stand-in `claude` scripts
-  (a stop asked for mid-step, a missing plugin, a loop killed hard and started
-  again).
+  a step's outcome, and four runs of the real loop with stand-in `claude` scripts
+  (a stop asked for mid-step, a missing plugin, and a loop killed hard, then
+  started again under the same run id and under another).
 - `tests/test_run_decision_core.py` tests the ledger and the decision rules
   with no process and no model; its only files are ledgers in a temp folder.
 - `tests/test_run_goal_state.py` tests the goal reader on real goals in temp
