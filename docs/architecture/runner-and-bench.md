@@ -636,7 +636,11 @@ would not hand to a stranger; the work stays on the goal's branch and you merge 
 and how to reach the run from another terminal. It sets `GOALS_UNATTENDED=1` in its own
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
-`recover` to the loop. A signal between steps also ends the run with exit 130.
+`recover` to the loop. Only the first signal acts; later ones are remembered and
+ignored, so they cannot cut short the stopping of a session (one that ignores SIGTERM
+gets SIGKILL after a wait), which would leave it running. The report names the signal
+(the loop's saved reason says Ctrl-C whichever it was). A signal between steps also
+ends the run with exit 130.
 
 **Inside an agent step.** Every step's session has `GOALS_RUNNER_STEP` set, and so does
 everything it starts. Two separate guards apply there:

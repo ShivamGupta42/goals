@@ -43,7 +43,7 @@ import subprocess
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from importlib import metadata
@@ -526,26 +526,48 @@ def check_secrets(folder: Path) -> None:
 # --- Signals -----------------------------------------------------------------------------
 
 
-def _interrupt(signum, frame) -> None:  # noqa: ARG001 - the signal handler's signature
-    raise KeyboardInterrupt
+class Signals:
+    """The signals a run received while `signals_as_ctrl_c` was open, by name, in order."""
+
+    def __init__(self) -> None:
+        self.received: list[str] = []
+
+    def handle(self, signum, frame) -> None:  # noqa: ARG002 - a signal handler's signature
+        self.received.append(signal.Signals(signum).name)
+        if len(self.received) == 1:
+            raise KeyboardInterrupt  # the first one stops the run; the rest wait for it
+
+    @property
+    def first(self) -> str | None:
+        return self.received[0] if self.received else None
 
 
 @contextmanager
-def signals_as_ctrl_c(names: Sequence[str] = ("SIGINT", "SIGTERM", "SIGHUP")) -> Iterator[None]:
-    """While it is open, SIGINT, SIGTERM and SIGHUP all raise KeyboardInterrupt, the path
-    Ctrl-C takes: the loop stops the running session, saves the step as left open and
-    ends with exit 130. The handlers there before are put back afterwards. A signal this
-    system lacks (SIGHUP on Windows) is skipped."""
+def signals_as_ctrl_c(names: Sequence[str] = ("SIGINT", "SIGTERM", "SIGHUP")) -> Iterator[Signals]:
+    """While it is open, the first SIGINT, SIGTERM or SIGHUP raises KeyboardInterrupt, the
+    path Ctrl-C takes: the loop stops the running session, saves the step as left open and
+    ends with exit 130. Every later one is only remembered: a second signal must not cut
+    short the stopping of a session (one that ignores SIGTERM takes a wait, then SIGKILL),
+    or the session would be left running. The handlers there before are put back
+    afterwards. A signal this system lacks (SIGHUP on Windows) is skipped."""
+    seen = Signals()
     before = {}
     for name in names:
         number = getattr(signal, name, None)
         if number is not None:
-            before[number] = signal.signal(number, _interrupt)
+            before[number] = signal.signal(number, seen.handle)
     try:
-        yield
+        yield seen
     finally:
         for number, handler in before.items():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+
+def _named(reason: str, seen: Signals) -> str:
+    """The loop's reason, naming the signal the run got when it was not Ctrl-C (SIGINT)."""
+    if seen.first is None or seen.first == "SIGINT":
+        return reason
+    return reason.replace("interrupted by you (Ctrl-C)", f"interrupted by {seen.first}")
 
 
 # --- Run ids, the clock, session ids -----------------------------------------------------
@@ -762,20 +784,27 @@ def start_run(
         return EXIT_REFUSED
     out(_header(plan, options))
     os.environ[UNATTENDED_ENV] = "1"  # the loop reads the goal as its sessions do
+    seen = Signals()
     try:
-        with signals_as_ctrl_c():
+        with signals_as_ctrl_c() as seen:
             result = loop(plan.folder, agent, run_id=plan.run_id, caps=plan.caps, clock=clock,
                           new_session_id=new_session_id, goal_id=plan.goal_dir.name,
                           allotment_usd=plan.shares[0], allotment_tokens=plan.shares[1],
                           cleanup=stop_leftover_sessions, recover=recover_session)
     except KeyboardInterrupt:
-        err("Stopped by a signal between steps. The lock was given back; "
+        err(f"Stopped by {seen.first or 'a signal'} between steps. The lock was given back; "
             f"`goals run --status` from {plan.folder} shows where the run stands.")
         return EXIT_STOPPED
     except Exception as exc:  # noqa: BLE001 - a plain message, never a traceback
         err(f"The run failed: an unexpected error ({type(exc).__name__}: {exc}). The lock was "
             f"given back; `goals run --status` from {plan.folder} shows where it stands.")
         return EXIT_AGENT_ERROR
+    if seen.first is not None:
+        result = replace(result, decision=replace(
+            result.decision, reason=_named(result.decision.reason, seen)))
+        if len(seen.received) > 1:
+            err(f"Signals received: {', '.join(seen.received)}. The first stopped the run; the "
+                "rest were ignored while it stopped its session.")
     out(end_report(result, plan.goal_dir, plan.folder, plan.run_id))
     return result.exit_code
 

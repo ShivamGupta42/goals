@@ -793,6 +793,89 @@ def test_a_run_told_to_end_leaves_its_step_open_and_exits_130(tmp_path, name) ->
     assert ledger.open_step().number == 1
     assert "step 1 is left open" in ledger.stop_reason
     assert not (runs(folder) / "runner.lock").exists()
+    assert f"interrupted by {name}" in output and "Ctrl-C" not in output
+
+
+def test_a_second_signal_while_the_run_stops_is_ignored() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    with signals_as_ctrl_c() as seen:
+        with pytest.raises(KeyboardInterrupt):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+        try:  # while stopping: remembered, nothing raised
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.1)
+        except KeyboardInterrupt:
+            pytest.fail("a second signal interrupted the stop")
+    assert seen.received == ["SIGTERM", "SIGTERM", "SIGINT"]
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+DEAF_CLAUDE = '''#!{python}
+import os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({marker!r}).write_text(str(os.getpid()))
+time.sleep(60)
+'''
+
+REAL_AGENT_CHILD = '''
+import os, sys
+from pathlib import Path
+from goals.run_command import Limits, RunOptions, start_run
+sys.exit(start_run(RunOptions(run_id="r1", limits=Limits(max_usd=5.0), claude_bin={claude!r}),
+                   cwd=Path({folder!r}), environ=dict(os.environ), out=print, err=print,
+                   plugin_dir=Path({plugin!r})))
+'''
+
+
+def gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def test_a_second_sigterm_does_not_leave_a_deaf_session_running(tmp_path) -> None:
+    # The session ignores SIGINT and SIGTERM, so stopping it takes SIGKILL after a wait. A
+    # second SIGTERM in that wait must not cut the stop short.
+    folder = goal_repo(tmp_path)
+    marker = tmp_path / "session-pid"
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(DEAF_CLAUDE.format(python=sys.executable, marker=str(marker)))
+    claude.chmod(0o755)
+    script = tmp_path / "child.py"
+    script.write_text(REAL_AGENT_CHILD.format(claude=str(claude), folder=str(folder),
+                                              plugin=str(REPO)))
+    child = subprocess.Popen([sys.executable, str(script)], cwd=folder,
+                             env={**os.environ, "PYTHONPATH": str(SRC)},
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pid = None
+    try:
+        deadline = time.monotonic() + 60
+        while not marker.exists() or not marker.read_text():
+            assert child.poll() is None, child.communicate()[0]
+            assert time.monotonic() < deadline, "the session never started"
+            time.sleep(0.05)
+        pid = int(marker.read_text())
+        time.sleep(0.5)  # the pid file is written once the session has started
+        child.send_signal(signal.SIGTERM)
+        time.sleep(0.5)
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+        if pid is not None and not gone(pid):
+            os.killpg(pid, signal.SIGKILL)
+            pytest.fail("the session was left running")
+    assert child.returncode == STOPPED, output
+    assert gone(pid)
+    assert list(runs(folder).glob("r1/step-*/session.pid")) == []
 
 
 # --- The command line ------------------------------------------------------------------------
