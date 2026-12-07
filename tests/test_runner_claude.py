@@ -615,9 +615,13 @@ def gone(pid: int, seconds: float = 10) -> bool:
     return False
 
 
+#: The real one, for clean-up while a test's recorder stands in for os.killpg.
+REAL_KILLPG = os.killpg
+
+
 def kill_group(pid: int) -> None:
     try:
-        os.killpg(pid, signal.SIGKILL)
+        REAL_KILLPG(pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -689,25 +693,66 @@ while not (folder / "go").exists():
 """
 
 
-def test_processes_a_dead_session_started_are_stopped_with_its_group(tmp_path: Path) -> None:
+def start_leader(tmp_path: Path) -> tuple[subprocess.Popen, Path, int]:
+    """A session's own process, named in a pid file while it runs, with a helper in its group;
+    it ends once told to, and nothing reaps it yet."""
     leader = subprocess.Popen([sys.executable, "-c", LEADER, str(tmp_path)],
                               start_new_session=True)
+    pid_file = tmp_path / "session.pid"
+    starter.write_pid_file(pid_file, leader.pid)  # while it runs, as run_session does
+    wait_for(tmp_path / "helper.pid")
+    helper = int((tmp_path / "helper.pid").read_text())
+    (tmp_path / "go").write_text("")
+    deadline = time.monotonic() + 30
+    while not starter._zombie(leader.pid):  # ended, and this test has not reaped it
+        assert time.monotonic() < deadline, "the leader never ended"
+        time.sleep(0.02)
+    return leader, pid_file, helper
+
+
+def test_a_session_whose_own_process_is_gone_but_whose_group_lives_needs_a_person(
+        tmp_path: Path, signals_sent) -> None:
+    # With its own process gone, nothing ties the group to the session any more: a pid
+    # file the session could have edited might name another group with no leader.
+    leader, pid_file, helper = start_leader(tmp_path)
     try:
-        pid_file = tmp_path / "session.pid"
-        starter.write_pid_file(pid_file, leader.pid)  # while it runs, as run_session does
-        wait_for(tmp_path / "helper.pid")
-        helper = int((tmp_path / "helper.pid").read_text())
-        (tmp_path / "go").write_text("")
-        leader.wait(timeout=30)
-        os.kill(helper, 0)  # its own process ended; the helper in its group did not
+        leader.wait(timeout=30)  # reaped: its pid is gone, its helper runs on in its group
+        with pytest.raises(RuntimeError) as raised:
+            stop_leftover(pid_file)
+        assert str(leader.pid) in str(raised.value)
+        assert [sent for sent in signals_sent if sent[1] != 0] == []  # nothing signalled
+        assert pid_file.exists()  # kept for the person
+        os.kill(helper, 0)
+    finally:
+        kill_group(leader.pid)
 
+
+def test_a_session_whose_own_process_is_unreaped_has_its_group_stopped(tmp_path: Path) -> None:
+    # Ended but not reaped (a zombie): ps still gives its start time, which must match.
+    leader, pid_file, helper = start_leader(tmp_path)
+    try:
         said = stop_leftover(pid_file)
-
-        assert said is not None and "stopped" in said
+        assert said is not None and str(leader.pid) in said
         assert gone(helper)
         assert not pid_file.exists()
     finally:
         kill_group(leader.pid)
+        leader.wait(timeout=30)
+
+
+def test_an_unreaped_process_with_another_start_time_is_left_alone(tmp_path: Path,
+                                                                   signals_sent) -> None:
+    leader, pid_file, helper = start_leader(tmp_path)
+    try:
+        record = json.loads(pid_file.read_text())
+        pid_file.write_text(json.dumps({**record, "started": "Thu Jan  1 00:00:00 1970"}))
+        said = stop_leftover(pid_file)
+        assert said is not None and "left alone" in said
+        assert [sent for sent in signals_sent if sent[1] != 0] == []
+        os.kill(helper, 0)
+    finally:
+        kill_group(leader.pid)
+        leader.wait(timeout=30)
 
 
 @pytest.fixture

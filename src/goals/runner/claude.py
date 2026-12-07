@@ -357,17 +357,17 @@ def stop_leftover(pid_path: Path) -> str | None:
     above 1 (a session leads a group of its own), whose group is not this process's
     own, and which holds the start time `ps` gave when it was written. Then:
 
-    - The pid is alive (and not a zombie) in that same group, and `ps` gives it the
-      recorded start time: it is the session, and its whole group gets SIGTERM, then
-      SIGKILL. In another group, or with another start time, it is a later process
-      given the same pid, and it is left alone.
-    - The pid has ended but its group still has processes: they are what the session
-      started, and they are stopped the same way. A live group cannot belong to
-      anything else: no new process gets a pid that is still a group's id.
-    - Otherwise the session had ended.
+    - The pid exists, running or ended but not yet reaped (a zombie), in that same
+      group, and `ps` gives it the recorded start time: it is the session, and its
+      whole group gets SIGTERM, then SIGKILL. In another group, or with another start
+      time, it is a later process given the same pid, and it is left alone.
+    - The pid is gone and so is its group: the session had ended.
+    - The pid is gone but its group still has processes: nothing ties them to the
+      session any more (the pid file sits where a session could have edited it), so
+      nothing is signalled. RuntimeError, and the file is kept: a person must look
+      at that group, stop what belongs to the session, then remove the file.
 
-    A zombie (ended, not yet reaped) counts as ended. RuntimeError when the session may
-    still run but cannot be checked or stopped; the file is then kept too.
+    RuntimeError too when the session may still run but cannot be checked or stopped.
     """
     try:
         text = pid_path.read_text(encoding="utf-8")
@@ -382,7 +382,10 @@ def stop_leftover(pid_path: Path) -> str | None:
         raise RuntimeError(f"pid {pid} from {pid_path} cannot be looked at, so this run cannot "
                            "tell whether it is the session left running; check it by hand, "
                            "then remove the file") from exc
-    if group is not None and not _zombie(pid):
+    zombie = _zombie(pid)
+    if group is None and zombie:
+        group = _ps_group(pid)  # macOS gives no group for a zombie, but ps does
+    if group is not None:
         if group != pgid:
             said = (f"pid {pid} is now another process (in group {group}, not {pgid}); it was "
                     "left alone")
@@ -398,13 +401,18 @@ def stop_leftover(pid_path: Path) -> str | None:
                         f"{started}); it was left alone")
             else:
                 _stop_group_id(pgid)
-                said = f"stopped the session left running (pid {pid}, process group {pgid})"
+                said = (f"stopped the session left running (pid {pid}, process group {pgid})"
+                        if not zombie else
+                        f"the session's own process (pid {pid}) had ended but was not reaped; "
+                        f"its process group {pgid} was stopped")
     elif _group_gone(pgid):
         said = f"the session it names (pid {pid}) had already ended"
     else:
-        _stop_group_id(pgid)
-        said = (f"the session (pid {pid}) had ended, but processes it started still ran in its "
-                f"process group {pgid}; they were stopped")
+        raise RuntimeError(
+            f"the session's own process (pid {pid}) has ended, but its process group {pgid} "
+            "still has processes. Nothing ties them to the session any more, so none was "
+            f"signalled: look at process group {pgid} by hand, stop what belongs to the "
+            f"session, then remove {pid_path}")
     pid_path.unlink(missing_ok=True)
     return said
 
@@ -447,6 +455,17 @@ def _zombie(pid: int) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0 and done.stdout.strip().startswith("Z")
+
+
+def _ps_group(pid: int) -> int | None:
+    """The process group `ps` gives for a pid, or None."""
+    try:
+        done = subprocess.run(["ps", "-o", "pgid=", "-p", str(pid)], capture_output=True,
+                              text=True, env=_PS_ENV, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = done.stdout.strip()
+    return int(text) if done.returncode == 0 and text.isdigit() else None
 
 
 def _live_members(pgid: int) -> bool:
