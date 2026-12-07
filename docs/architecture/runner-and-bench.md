@@ -506,8 +506,8 @@ only):
   *Done; the old handlers are put back after the run.*
 - The capped session denied any write under the goal's `runs/` folder: its ledgers, the
   lock, the stop file and the pid files are what the run charges, stops and trusts.
-  *Done with `Edit` and `Write` deny rules naming that folder by its absolute path; the
-  clean-up's checks above stay as defence in depth. It is not a sandbox: a session that
+  *Done with `Edit` and `Write` deny rules naming that folder in each spelling, and the
+  goal's event store too; the clean-up's checks above stay as defence in depth. It is not a sandbox: a session that
   runs Python can still write there.*
 - A step that resumes a session (to deliver your reply) charged what the session's
   totals grew by, not the totals, which include the earlier runs. *Not built: no step
@@ -546,33 +546,37 @@ goals run --status [--run-id ID]                             # read-only
 
 **Before any session** (each refusal is a plain message, exit 1, nothing spent):
 
-1. The options: the limits above; a share of the money cap under one cent, or of a
+1. Not from inside a run: with `GOALS_RUNNER_STEP` set (the loop sets it on every step,
+   and everything a step starts inherits it, a check `goals phase verify` runs
+   included), starting or resuming a run is refused, since it would spend past the
+   outer run's cap. `--stop` and `--status` still work there.
+2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused. Options that only mean something with
    `--unattended` are refused without it, so `goals run` alone still only prints the
    instruction.
-2. `--pass-env` names must be set here.
-3. The goals plugin folder, which sessions load with `--plugin-dir`: the checkout this
+3. `--pass-env` names must be set here.
+4. The goals plugin folder, which sessions load with `--plugin-dir`: the checkout this
    `goals` package runs from (a source checkout or an editable install), else the
    folder the installed package was built from, as its `direct_url.json` says. A
    folder counts only with `.claude-plugin/plugin.json` naming `goals` and
    `hooks/hooks.json`. A package installed some other way has no plugin folder to
    find, and the run is refused.
-4. The `claude` program, on the PATH sessions get (`--claude-bin` is a hidden option
+5. The `claude` program, on the PATH sessions get (`--claude-bin` is a hidden option
    for tests).
-5. The goal. With an objective, the goal is created first with the engine's own start
+6. The goal. With an objective, the goal is created first with the engine's own start
    (`start_workflow`, the workspace rules of `goals start`, never a question even at a
    terminal), and the run works in the worktree the engine made, else in this folder.
    Before creating it, the folder must be in a git repository, and for a goal worked
    in place it must pass the secrets check below. Without an objective, `find_goal`
    picks the goal (`--goal ID` to name one), refusing when two unfinished goals make
    the choice unclear.
-6. The goal's folder must be in a git repository and hold no untracked secret file:
+7. The goal's folder must be in a git repository and hold no untracked secret file:
    `git status --porcelain -z --untracked-files=all` (with optional locks off, so not
    even git's index is refreshed) must list no file git neither tracks nor ignores
    whose name matches `SECRET_FILE_PATTERNS` (`.env`, `.env.*`, `*.pem`, `*.key`,
    `id_rsa*`, `id_ecdsa*`, `id_ed25519*`). The message names each file and says to
    ignore it or move it. A refusal after the goal was created says so and how to start it.
-7. The run id: `--run-id`, or the time and a random part. A new run under an id that
+8. The run id: `--run-id`, or the time and a random part. A new run under an id that
    exists is refused; `--resume` without `--run-id` takes the goal's only run, and
    refuses when there are several.
 
@@ -584,11 +588,19 @@ goals run --status [--run-id ID]                             # read-only
   `python` and `python3`, `pytest`, `ls`, `cat`, and the Skill tool. Editing files
   needs no rule: every session runs with `acceptEdits`. `--allow "<rule>"` adds a rule.
 - Tools always refused (`DENIED_TOOLS`): `git push` (also as `git -C <goal folder>
-  push`), `gh`, `curl`, `wget`, `ssh`, `sudo`, `rm -rf`, and any edit under the goal's
-  `runs/` folder: `Edit(//<runs folder>/**)` and `Write(//<runs folder>/**)`, by its
-  absolute path and its resolved path when they differ. Claude Code's permission docs
-  say an `Edit` rule covers every tool that edits files, and a deny rule wins over an
-  allow rule.
+  push`), `gh`, `curl`, `wget`, `ssh`, `sudo`, `rm -rf`, and `goals run`, the one goals
+  command that can start agent sessions (the others start none: `goals adapter check`
+  runs only `claude --version` and `codex features list`).
+- Edits refused in the goal's own folder (`.agent-workflow/goals/<goal id>/`), as
+  `Edit(//<path>)` and `Write(//<path>)` rules: everything under `runs/` (the ledgers,
+  the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
+  (`events.jsonl`, where your recorded replies live, its lock, and `goal.json`), so a
+  session cannot forge your yes with a file tool. Each path is named as given, resolved,
+  and on macOS in its short form (`/var/...` for `/private/var/...`). The rest of the
+  goal's folder is not denied, because the handoff tells sessions to write there: the
+  evidence draft (`evidence-p1.json`, also `evidence_file` in `goals next --json`) and
+  `architecture.md`. Claude Code's permission docs say an `Edit` rule covers every tool
+  that edits files, and a deny rule wins over an allow rule.
 - The environment: `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SHELL`, `TMPDIR`, Claude
   Code's own login variables (`CLAUDE_LOGIN_ENV`: the API key and tokens, the base URL
   and custom headers, profiles and federation, `CLAUDE_CONFIG_DIR`, and the Bedrock,
@@ -633,9 +645,11 @@ nothing (`is_empty_check`). The exit code is the loop's.
 | 5 | An agent or tool error. |
 | 130 | Stopped: the stop file, Ctrl-C, SIGTERM or SIGHUP. |
 
-**Not a sandbox.** A deny rule matches the command as it is written: Claude Code's
-docs say `git -C . push` (other than the goal folder's own spelling), `/usr/bin/curl`
-and `sh -c` get past one, and a session that may run Python may run anything.
+**Not a sandbox.** The deny rules and the refusal inside a step are defence in depth.
+A deny rule matches the command as it is written: Claude Code's docs say `git -C . push`
+(other than the goal folder's own spellings), `/usr/bin/curl` and `sh -c` get past one,
+and a session that may run Python, or a check command `goals phase verify` runs, may run
+anything and write anywhere, the event store and `runs/` included.
 
 ## `goals run`, both ways
 
@@ -717,6 +731,6 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
 | Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |
 | Run loop | `src/goals/run_loop.py` | `run_loop`, `StepRequest`, `RunResult` |
 | `goals run` | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
-| The command | `src/goals/run_command.py` | `start_run`, `stop_or_status`, `DEFAULT_LIMITS`, `ALLOWED_TOOLS`, `DENIED_TOOLS`, `CLAUDE_LOGIN_ENV`, `untracked_secrets`, `signals_as_ctrl_c` |
+| The command | `src/goals/run_command.py` | `start_run`, `stop_or_status`, `DEFAULT_LIMITS`, `ALLOWED_TOOLS`, `DENIED_TOOLS`, `EVENT_STORE_FILES`, `CLAUDE_LOGIN_ENV`, `untracked_secrets`, `signals_as_ctrl_c` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |

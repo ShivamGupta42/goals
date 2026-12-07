@@ -53,7 +53,15 @@ from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
 from goals.run_claude import claude_agent, stop_leftover_session, stop_leftover_sessions
-from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, Agent, RunResult, check_run_id, run_loop
+from goals.run_loop import (
+    LEDGER_NAME,
+    RUNNER_STEP_ENV,
+    RUNS_FOLDER,
+    Agent,
+    RunResult,
+    check_run_id,
+    run_loop,
+)
 from goals.run_state import find_goal
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
@@ -99,11 +107,21 @@ ALLOWED_TOOLS = (
 )
 #: Always refused, whatever `--allow` adds: a deny rule wins over an allow rule. A rule
 #: only matches the command as it is written (`/usr/bin/curl` or `python -c` get past it),
-#: which is one reason an unattended run is not a sandbox.
+#: which is one reason an unattended run is not a sandbox. The owner's list, and
+#: `goals run`, the one goals command that can start agent sessions: a session that
+#: started a run of its own would spend past this run's cap. The real guard against that
+#: is `start_run` refusing wherever `GOALS_RUNNER_STEP` is set, as it is in every step and
+#: everything a step starts; this rule is defence in depth.
 DENIED_TOOLS = (
     "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
-    "Bash(sudo:*)", "Bash(rm -rf:*)",
+    "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(goals run:*)",
 )
+#: The goal's event store, in its own folder: the log of everything recorded, the
+#: person's replies included, its lock, and the snapshot built from it. Sessions may not
+#: edit them with a file tool, so they cannot forge a reply. The rest of the goal's folder
+#: stays writable: the handoff tells sessions to write their evidence draft
+#: (`evidence-p1.json`) and keep `architecture.md` there.
+EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "goal.json")
 #: Passed from this process's environment to every session, when set.
 BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
 #: Claude Code's own login variables, also passed when set: what picks the account or
@@ -308,16 +326,19 @@ def _shown(value: object) -> str:
 # --- Tools, environment, plugin folder ---------------------------------------------------
 
 
-def tool_rules(goal_folder: Path, runs_folder: Path,
+def tool_rules(goal_folder: Path, goal_dir: Path,
                extra: Sequence[str] = ()) -> tuple[list[str], list[str]]:
     """The allowed and denied tool rules for every session of a run.
 
     Allowed: `ALLOWED_TOOLS`, the approved git commands in the `git -C <goal folder>` form
     the goal's handoff tells sessions to use (a rule for `git add` does not match
     `git -C <folder> add`), and `extra` (`--allow`). Denied: `DENIED_TOOLS`, `git push` in
-    that same form, and any write under the goal's `runs/` folder, which holds what the
-    run charges, stops and trusts: its ledgers, the lock, the stop file, the pid files.
-    An `Edit` rule covers every tool that edits files; the `Write` rule is there too.
+    that same form, and any edit of what the run trusts in the goal's own folder
+    (`goal_dir`): everything under `runs/` (its ledgers, the lock, the stop file, the pid
+    files) and the event store (`EVENT_STORE_FILES`). An `Edit` rule covers every tool
+    that edits files; the `Write` rule is there too. Each folder is named in every
+    spelling `_spellings` gives. Defence in depth, not a sandbox: a session that may run
+    Python can still write anywhere.
     GoalsError when a folder's path holds a character a rule cannot name plainly.
     """
     allowed, denied = list(ALLOWED_TOOLS), list(DENIED_TOOLS)
@@ -325,23 +346,32 @@ def tool_rules(goal_folder: Path, runs_folder: Path,
         prefix = git_in(folder)
         allowed += [f"Bash({prefix} {command}:*)" for command in GIT_ALLOWED]
         denied.append(f"Bash({prefix} push:*)")
-    for folder in _spellings(runs_folder):
+    for folder in _spellings(goal_dir):
         if _PATTERN_CHARS & set(str(folder)) or any(not ch.isprintable() for ch in str(folder)):
             raise GoalsError(
-                f"the goal's runs folder {folder} has a character (one of "
+                f"the goal's folder {folder} has a character (one of "
                 f"{''.join(sorted(_PATTERN_CHARS))} or a control character) that a deny rule "
-                "cannot name plainly, so sessions could not be kept from writing there. Move "
-                "the repository to a plainer path.")
-        denied += [f"Edit(/{folder}/**)", f"Write(/{folder}/**)"]
+                "cannot name plainly, so sessions could not be kept from editing its records. "
+                "Move the repository to a plainer path.")
+        targets = [f"{folder}/{RUNS_FOLDER}/**", *(f"{folder}/{name}" for name in
+                                                   EVENT_STORE_FILES)]
+        denied += [f"{tool}(/{target})" for target in targets for tool in ("Edit", "Write")]
     allowed += list(extra)
     return allowed, denied
 
 
 def _spellings(folder: Path) -> list[Path]:
-    """A folder as given (made absolute) and its resolved path, when they differ."""
-    given = Path(os.path.abspath(folder))
-    real = Path(os.path.realpath(folder))
-    return [given] if given == real else [given, real]
+    """Every spelling of a folder a session may use: as given (made absolute), resolved,
+    and on macOS the short form of a folder under /private (/var for /private/var, /tmp for
+    /private/tmp), when it leads to the same place."""
+    found = [Path(os.path.abspath(folder)), Path(os.path.realpath(folder))]
+    for path in list(found):
+        text = str(path)
+        if text.startswith("/private/"):
+            short = text[len("/private"):]
+            if os.path.realpath(short) == os.path.realpath(text):
+                found.append(Path(short))
+    return list(dict.fromkeys(found))
 
 
 def session_env(environ: Mapping[str, str], pass_env: Sequence[str] = ()) -> dict[str, str]:
@@ -695,8 +725,8 @@ def start_run(
         claude_bin = find_claude(options.claude_bin, session)
         plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token)
         snapshot = EventStore(plan.goal_dir).snapshot()
-        allowed, denied = tool_rules(Path(snapshot.topology.worktree_path),
-                                     runs_folder(plan.goal_dir), options.allow)
+        allowed, denied = tool_rules(Path(snapshot.topology.worktree_path), plan.goal_dir,
+                                     options.allow)
         agent = make_agent(model=options.model, allowed_tools=allowed, denied_tools=denied,
                            base_env=session, plugin_dir=plugin, add_dir=plan.folder,
                            claude_bin=claude_bin, poll_seconds=POLL_SECONDS)
@@ -732,6 +762,11 @@ def start_run(
 
 def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
     """The checks that need no goal; the sessions' environment."""
+    if environ.get(RUNNER_STEP_ENV):
+        raise GoalsError(
+            f"{RUNNER_STEP_ENV} is set, so this is inside a run's session (or something it "
+            "started). A session may not start or resume a run of its own: it would spend "
+            "past the run's cap. --status and --stop still work here.")
     if options.resume and options.objective:
         raise GoalsError("--resume continues a run of an existing goal; it takes no objective")
     if options.objective is not None and options.goal_id is not None:

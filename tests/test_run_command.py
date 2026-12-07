@@ -297,12 +297,12 @@ def test_a_pass_env_name_that_cannot_be_passed_is_refused(names, says) -> None:
         session_env({"PATH": "/bin"}, names)
 
 
-def test_the_tool_lists_hold_the_approved_rules_and_deny_writes_under_runs(tmp_path) -> None:
+def test_the_tool_lists_hold_the_approved_rules_and_deny_what_the_run_trusts(tmp_path) -> None:
     goal = tmp_path / "wt"
-    runs_folder = goal / ".agent-workflow" / "goals" / "g" / "runs"
-    runs_folder.mkdir(parents=True)
+    state = goal / ".agent-workflow" / "goals" / "g"
+    (state / "runs").mkdir(parents=True)
 
-    allowed, denied = tool_rules(goal, runs_folder, ["Bash(npm test:*)"])
+    allowed, denied = tool_rules(goal, state, ["Bash(npm test:*)"])
 
     assert list(ALLOWED_TOOLS) == [
         "Bash(goals:*)", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git status:*)",
@@ -310,30 +310,65 @@ def test_the_tool_lists_hold_the_approved_rules_and_deny_writes_under_runs(tmp_p
         "Bash(python3:*)", "Bash(pytest:*)", "Bash(ls:*)", "Bash(cat:*)", "Skill"]
     assert list(DENIED_TOOLS) == [
         "Bash(git push:*)", "Bash(gh:*)", "Bash(curl:*)", "Bash(wget:*)", "Bash(ssh:*)",
-        "Bash(sudo:*)", "Bash(rm -rf:*)"]
+        "Bash(sudo:*)", "Bash(rm -rf:*)", "Bash(goals run:*)"]
     assert allowed[:len(ALLOWED_TOOLS)] == list(ALLOWED_TOOLS)
     assert allowed[-1] == "Bash(npm test:*)"
     assert f"Bash(git -C {goal} commit:*)" in allowed
     assert f"Bash(git -C {goal} push:*)" in denied
     assert denied[:len(DENIED_TOOLS)] == list(DENIED_TOOLS)
     # An Edit rule covers every tool that edits files; `//` starts an absolute path.
-    assert f"Edit(/{runs_folder}/**)" in denied and f"Write(/{runs_folder}/**)" in denied
-    assert f"Edit(/{runs_folder}/**)".startswith("Edit(//")
+    for tool in ("Edit", "Write"):
+        assert f"{tool}(/{state / 'runs'}/**)" in denied
+        for name in ("events.jsonl", "events.jsonl.lock", "goal.json"):
+            assert f"{tool}(/{state / name})" in denied
+    assert f"Edit(/{state}/runs/**)".startswith("Edit(//")
     assert not [rule for rule in allowed if rule in ("Edit", "Write") or "push" in rule]
+
+
+def test_the_files_sessions_are_told_to_write_in_the_goal_folder_stay_writable(tmp_path) -> None:
+    # The handoff tells a session to write its evidence draft and keep architecture.md
+    # current, both in the goal's own folder, so the whole folder is not denied.
+    folder = goal_repo(tmp_path)
+    state = goal_dir(folder)
+    plan = build_mode_a_plan(load_active_snapshot(folder), "claude")
+    told = [Path(plan.evidence_file), Path(plan.architecture_file)]
+    assert all(path.parent == state for path in told)
+
+    _, denied = tool_rules(folder, state)
+
+    edit_rules = [rule for rule in denied if rule.startswith(("Edit(", "Write("))]
+    for path in told:
+        assert not [rule for rule in edit_rules if rule[rule.index("(") + 2:-1] == str(path)]
+    assert not [rule for rule in edit_rules if rule.endswith(f"{state}/**)")]
 
 
 def test_a_folder_reached_through_a_symlink_is_denied_both_ways(tmp_path) -> None:
     real = tmp_path / "real"
-    (real / "runs").mkdir(parents=True)
+    (real / "g" / "runs").mkdir(parents=True)
     (tmp_path / "link").symlink_to(real)
-    _, denied = tool_rules(tmp_path / "link", tmp_path / "link" / "runs")
-    resolved = Path(os.path.realpath(real / "runs"))
-    assert f"Edit(/{tmp_path / 'link' / 'runs'}/**)" in denied
-    assert f"Edit(/{resolved}/**)" in denied
+    _, denied = tool_rules(tmp_path / "link", tmp_path / "link" / "g")
+    resolved = Path(os.path.realpath(real / "g"))
+    for state in (tmp_path / "link" / "g", resolved):
+        assert f"Edit(/{state}/runs/**)" in denied
+        assert f"Edit(/{state}/events.jsonl)" in denied
 
 
-def test_a_runs_folder_a_rule_cannot_name_is_refused(tmp_path) -> None:
-    odd = tmp_path / "a[1]" / "runs"
+def test_the_short_macos_spelling_of_a_private_folder_is_denied_too(tmp_path) -> None:
+    # On macOS /var and /tmp lead to /private/var and /private/tmp; a session may name
+    # either. Elsewhere there is no such pair, and only the given spelling is denied.
+    state = Path(os.path.realpath(tmp_path)) / "g"
+    (state / "runs").mkdir(parents=True)
+    _, denied = tool_rules(tmp_path, state)
+    text = str(state)
+    short = text[len("/private"):] if text.startswith("/private/") else None
+    if short and os.path.realpath(short) == text:
+        assert f"Edit(/{short}/events.jsonl)" in denied and f"Edit(/{text}/events.jsonl)" in denied
+    else:
+        assert not [rule for rule in denied if "(//private/" not in rule and "private" in rule]
+
+
+def test_a_goal_folder_a_rule_cannot_name_is_refused(tmp_path) -> None:
+    odd = tmp_path / "a[1]" / "g"
     with pytest.raises(run_command.GoalsError, match="cannot name plainly"):
         tool_rules(tmp_path, odd)
 
@@ -459,6 +494,8 @@ def test_the_agent_gets_the_policy_the_command_settles(tmp_path) -> None:
     assert options["poll_seconds"] == run_command.POLL_SECONDS
     assert "Bash(npm test:*)" in options["allowed_tools"]
     assert f"Edit(/{runs(folder)}/**)" in options["denied_tools"]
+    assert f"Edit(/{goal_dir(folder) / 'events.jsonl'})" in options["denied_tools"]
+    assert "Bash(goals run:*)" in options["denied_tools"]
     assert agent.environ_seen == ["1"]
 
 
@@ -614,6 +651,56 @@ def test_resume_never_guesses_which_run(tmp_path) -> None:
     out = Output()
     assert start(folder, out=out, resume=True) == REFUSED
     assert "2 runs: r1, r2" in out.text and "--run-id" in out.text
+
+
+# --- A session cannot start a run of its own ---------------------------------------------
+
+
+def test_a_start_from_inside_a_runs_step_is_refused(tmp_path) -> None:
+    # Every step's session has GOALS_RUNNER_STEP set, and so does everything it starts
+    # (a check `goals phase verify` runs included): a run started there would spend past
+    # the outer run's cap.
+    folder = goal_repo(tmp_path)
+    agent, out = StandIn(), Output()
+    inside = {"PATH": os.environ["PATH"], "GOALS_RUNNER_STEP": "1"}
+
+    assert start(folder, agent, out=out, environ=inside) == REFUSED
+    assert "GOALS_RUNNER_STEP" in out.text and "inside a run's session" in out.text
+    assert agent.requests == [] and not runs(folder).exists()
+
+    out = Output()
+    assert start(folder, out=out, environ=inside, objective="another goal") == REFUSED
+    assert "inside a run's session" in out.text
+
+
+def test_a_resume_from_inside_a_runs_step_is_refused(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
+    before = files(folder)
+    agent, out = StandIn(), Output()
+
+    code = start(folder, agent, out=out, resume=True,
+                 environ={"PATH": os.environ["PATH"], "GOALS_RUNNER_STEP": "1"})
+
+    assert code == REFUSED and agent.requests == [] and files(folder) == before
+    assert "inside a run's session" in out.text
+
+
+def test_stop_and_status_still_work_from_inside_a_step(tmp_path, monkeypatch) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_steps=1))
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("GOALS_RUNNER_STEP", "1")
+
+    started = cli.invoke(app, ["run", "--unattended", "--max-usd", "5",
+                               "--claude-bin", sys.executable])
+    assert started.exit_code == REFUSED and "inside a run's session" in started.output
+    resumed = cli.invoke(app, ["run", "--unattended", "--resume"])
+    assert resumed.exit_code == REFUSED and "inside a run's session" in resumed.output
+    shown = cli.invoke(app, ["run", "--status"])
+    assert shown.exit_code == 0 and "Run r1" in shown.output
+    stopped = cli.invoke(app, ["run", "--stop"])
+    assert stopped.exit_code == 0 and (runs(folder) / STOP_NAME).exists()
 
 
 # --- Signals ---------------------------------------------------------------------------------
