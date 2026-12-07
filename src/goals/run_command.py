@@ -952,10 +952,14 @@ def _inside(environ: Mapping[str, str]) -> list[str]:
     return [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
 
 
+#: What Claude Code sets in its sessions' shells: the session's id (`HOST_SESSION_ENV_VARS`)
+#: and `CLAUDECODE`.
+AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
+
+
 def _in_agent_shell(environ: Mapping[str, str]) -> list[str]:
-    """The variables a host sets in its agent's shell (`CLAUDE_CODE_SESSION_ID`) set in
-    `environ`, if any."""
-    return [name for name in HOST_SESSION_ENV_VARS if environ.get(name)]
+    """The variables of `AGENT_SHELL_ENV` set in `environ`, if any."""
+    return [name for name in AGENT_SHELL_ENV if environ.get(name)]
 
 
 def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> dict[str, str]:
@@ -967,6 +971,9 @@ def _check_before_the_goal(options: RunOptions, environ: Mapping[str, str]) -> d
             "inside a run's session (or something it started). A session may not start or "
             "resume a run of its own: it would spend past the run's cap. --status and --stop "
             "still work here.")
+    # A convenience check against an agent typing the command by accident: the caller
+    # controls its environment, so a session that clears the variable passes it. The checks
+    # that hold are the tripwire after each step and the goal's lock.
     host = _in_agent_shell(environ)
     if host:
         raise GoalsError(

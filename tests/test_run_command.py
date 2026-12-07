@@ -1911,24 +1911,27 @@ def test_a_signal_while_the_notify_command_runs_stops_it_and_keeps_the_exit_code
         time.sleep(0.05)
 
 
+@pytest.mark.parametrize("name, value", [
+    ("CLAUDE_CODE_SESSION_ID", "5d0c7e1a-1111-4222-8333-444455556666"), ("CLAUDECODE", "1")])
 @pytest.mark.parametrize("options", [{"run_id": "r2"}, {"resume": True}, {"reply": "yes"}],
                          ids=["start", "resume", "reply"])
-def test_a_run_is_refused_in_an_agents_shell(tmp_path, monkeypatch, options) -> None:
-    # Claude Code sets CLAUDE_CODE_SESSION_ID in its sessions' shells: an agent in an attended
-    # session could otherwise start a run, or answer one for the person.
+def test_a_run_is_refused_in_an_agents_shell(tmp_path, monkeypatch, options, name,
+                                             value) -> None:
+    # Claude Code sets these in its sessions' shells: an agent in an attended session could
+    # otherwise start a run, or answer one for the person, by typing the command. Only a
+    # convenience: a session that clears them passes.
     folder = goal_repo(tmp_path)
     waits_on_you(folder, monkeypatch)
     command, seen = notify_cmd(tmp_path)
     before, agent, out = files(folder), StandIn(), Output()
-    environ = {"PATH": os.environ["PATH"],
-               "CLAUDE_CODE_SESSION_ID": "5d0c7e1a-1111-4222-8333-444455556666"}
+    environ = {"PATH": os.environ["PATH"], name: value}
 
     code = start(folder, agent, out=out, environ=environ, notify_cmd=command,
                  **({"run_id": "r1"} | options))
 
     assert code == REFUSED and agent.requests == [] and files(folder) == before
-    assert "CLAUDE_CODE_SESSION_ID is set" in out.text and "a terminal of your own" in out.text
+    assert f"{name} is set" in out.text and "a terminal of your own" in out.text
     assert not seen.exists()  # nor is the notify command run there
     monkeypatch.chdir(folder)
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "5d0c7e1a-1111-4222-8333-444455556666")
+    monkeypatch.setenv(name, value)
     assert cli.invoke(app, ["run", "--status"]).exit_code == 0

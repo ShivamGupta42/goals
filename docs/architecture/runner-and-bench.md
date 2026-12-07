@@ -571,8 +571,9 @@ run ends (see [Your reply](#your-reply)).
    one or both on every step, and everything a step starts inherits them, a check
    `goals phase verify` runs included), starting, resuming or answering a run
    (`--reply`) is refused, since it would spend past the outer run's cap. The same goes
-   where `CLAUDE_CODE_SESSION_ID` is set: that is an agent's shell in a Claude Code
-   session, where an agent could start a run or answer one as if it were you. `--stop` and `--status` are not refused there
+   where `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set: an agent's shell in a Claude
+   Code session, where an agent could start a run or answer one as if it were you. A
+   convenience only: a session that clears them passes (see [Your reply](#your-reply)). `--stop` and `--status` are not refused there
    (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--max-usd` too large to count in
@@ -899,8 +900,11 @@ rules say. The code decides this, not a model.
 Both variables are only environment variables: a session that runs Python can clear them,
 and the goal's lock refuses a second run on the same goal at the same time, not a run on
 another goal. `goals run` also refuses to start, resume or answer a run where
-`CLAUDE_CODE_SESSION_ID` is set, the variable Claude Code exports to its sessions' shells,
-so an agent in an attended session cannot answer for you that way. Not a sandbox.
+`CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
+sessions' shells. That is a convenience check against an agent typing the command by
+accident, not proof: the caller controls its environment, and a session that clears the
+variables passes it. The checks that hold are the tripwire after each step and the goal's
+lock. Not a sandbox.
 
 ### `--notify-cmd`
 
@@ -920,6 +924,22 @@ refused at once included), never inside a run's session.
 - Never saved: not in the goal's folder, the ledger or `waiting.md`, and not in the
   printed resume command: a session can write in the goal's folder, and the command
   runs as you, outside every tool rule. `--resume` and `--reply` take it again.
+
+### Left for the owner
+
+Choices made here that the owner has not been asked about:
+
+- A `--reply` that is not sent exits 1, and the notify command runs after exit-1 refusals
+  too (but never in a run's session or an agent's shell).
+- The notify command gets `BASE_ENV` and `GOALS_ENV` only, and `NOTIFY_SECONDS` is 30.
+- Open questions asked from more than one session are refused, not sent to one of them.
+- A step after an answered, unclosed question gets a note quoting the reply; whether a
+  real session acts on it is unproven.
+- `--reply` refuses a reply that reads like a host notice or holds a NUL, and works
+  without `--unattended`.
+- A charge equal to a step's allotment counts as unknown when a resumed step is charged.
+- Checking that `--reply` is typed at a terminal (stdin is a TTY) would be stronger than
+  the agent-shell check, but would block replies sent by a script. Not done.
 
 ### What saved runs show, and what needs a paid probe
 
