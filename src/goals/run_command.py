@@ -24,7 +24,8 @@ before a session starts, with a plain message (exit 1, nothing spent). In order:
 6. A short report, and the loop's exit code.
 
 Every number the owner approved is in `DEFAULT_LIMITS`; the tools and environment a
-session gets are in `ALLOWED_TOOLS`, `DENIED_TOOLS`, `BASE_ENV` and `CLAUDE_LOGIN_ENV`.
+session gets are in `ALLOWED_TOOLS`, `DENIED_TOOLS`, `BASE_ENV`, `GOALS_ENV` and
+`CLAUDE_LOGIN_ENV`.
 """
 
 from __future__ import annotations
@@ -124,6 +125,9 @@ DENIED_TOOLS = (
 EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "goal.json")
 #: Passed from this process's environment to every session, when set.
 BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
+#: Goals' own folder setting, also passed when set: not a secret, and without it a
+#: session's `goals` commands and hooks would use ~/.goals while the run uses another.
+GOALS_ENV = ("GOALS_HOME",)
 #: Claude Code's own login variables, also passed when set: what picks the account or
 #: provider a session bills and how it reaches it. Each is a row of the Claude Code
 #: environment variable reference (code.claude.com/docs/en/env-vars), except
@@ -388,8 +392,9 @@ def _spellings(folder: Path, *, via: Path | None = None) -> list[Path]:
 
 
 def session_env(environ: Mapping[str, str], pass_env: Sequence[str] = ()) -> dict[str, str]:
-    """The environment every session starts from: `BASE_ENV`, `CLAUDE_LOGIN_ENV` and the
-    names given with `--pass-env`, each only when set here. Nothing else.
+    """The environment every session starts from: `BASE_ENV`, `GOALS_ENV`,
+    `CLAUDE_LOGIN_ENV` and the names given with `--pass-env`, each only when set here.
+    Nothing else.
 
     GoalsError for a `--pass-env` name that is not a variable name or is not set here.
     """
@@ -399,7 +404,7 @@ def session_env(environ: Mapping[str, str], pass_env: Sequence[str] = ()) -> dic
         if name not in environ:
             raise GoalsError(f"--pass-env {name}: {name} is not set here, so it cannot be passed "
                              "on. Set it, or leave the option out.")
-    names = (*BASE_ENV, *CLAUDE_LOGIN_ENV, *pass_env)
+    names = (*BASE_ENV, *GOALS_ENV, *CLAUDE_LOGIN_ENV, *pass_env)
     return {name: environ[name] for name in names if name in environ}
 
 

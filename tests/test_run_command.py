@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from goals import run_command
@@ -41,6 +42,7 @@ from goals.run_command import (
     CLAUDE_LOGIN_ENV,
     DEFAULT_LIMITS,
     DENIED_TOOLS,
+    GOALS_ENV,
     Limits,
     RunOptions,
     ask_to_stop,
@@ -280,12 +282,30 @@ def test_sessions_get_only_the_allowlist_and_what_is_named() -> None:
 
 def test_the_allowlist_holds_the_approved_names_once() -> None:
     assert BASE_ENV == ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
-    names = (*BASE_ENV, *CLAUDE_LOGIN_ENV)
+    assert GOALS_ENV == ("GOALS_HOME",)
+    names = (*BASE_ENV, *GOALS_ENV, *CLAUDE_LOGIN_ENV)
     assert len(names) == len(set(names))
     assert {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
             "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CONFIG_DIR"} <= set(CLAUDE_LOGIN_ENV)
-    assert not [name for name in names if name.startswith(("GOALS_", "GITHUB", "GH_"))]
+    assert [name for name in names if name.startswith("GOALS_")] == ["GOALS_HOME"]
+    assert not [name for name in names if name.startswith(("GITHUB", "GH_"))]
+
+
+def test_goals_home_reaches_the_session_when_it_is_set_here() -> None:
+    # The session's own `goals` commands and hooks must use the folder the runner uses.
+    assert session_env({"PATH": "/bin", "GOALS_HOME": "/tmp/gh"}) == {
+        "PATH": "/bin", "GOALS_HOME": "/tmp/gh"}
+    assert "GOALS_HOME" not in session_env({"PATH": "/bin"})
+
+
+def test_the_session_gets_the_runners_goals_home(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    agent = StandIn()
+    home = os.environ["GOALS_HOME"]  # a temp folder (conftest.py)
+    start(folder, agent, environ={"PATH": os.environ["PATH"], "GOALS_HOME": home},
+          limits=Limits(max_usd=5.0, max_steps=1))
+    assert agent.options["base_env"]["GOALS_HOME"] == home
 
 
 @pytest.mark.parametrize(("names", "says"), [
@@ -606,6 +626,9 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(folder)
     stopped = cli.invoke(app, ["run", "--stop"])
     assert stopped.exit_code == 0 and "Left the stop file" in stopped.output
+    run_command_line = get_command(app).commands["run"]
+    stop_help = next(param.help for param in run_command_line.params if param.name == "stop")
+    assert stop_help == "Ask the goal's run to stop (from a second terminal)."
     shown = cli.invoke(app, ["run", "--status"])
     assert shown.exit_code == 0 and "Stop file: yes" in shown.output
     assert cli.invoke(app, ["run", "--unattended", "--status"]).exit_code == 0

@@ -528,7 +528,7 @@ starts.
 goals run --unattended "add tags to posts" --max-usd 5      # create the goal, then run it
 goals run --unattended --max-usd 5                          # run the goal in this folder
 goals run --unattended --resume [--run-id ID]                # go on with a run
-goals run --stop                                             # from any terminal
+goals run --stop                                             # from a second terminal
 goals run --status [--run-id ID]                             # read-only
 ```
 
@@ -553,7 +553,8 @@ goals run --status [--run-id ID]                             # read-only
 1. Not from inside a run: with `GOALS_RUNNER_STEP` set (the loop sets it on every step,
    and everything a step starts inherits it, a check `goals phase verify` runs
    included), starting or resuming a run is refused, since it would spend past the
-   outer run's cap. `--stop` and `--status` still work there.
+   outer run's cap. `--stop` and `--status` are not refused there (see
+   [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--run-id` that cannot name a
    folder, an empty `--model`, and an `--allow` rule that is empty or starts with `-`.
@@ -614,13 +615,15 @@ goals run --status [--run-id ID]                             # read-only
   `goals run` deny also refuses step 15 of the full handoff (`goals run --adapter`) and
   a `goals run --stop` or `--status` typed by a session; `goals next` gives the same
   instruction.
-- The environment: `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SHELL`, `TMPDIR`, Claude
-  Code's own login variables (`CLAUDE_LOGIN_ENV`: the API key and tokens, the base URL
-  and custom headers, profiles and federation, `CLAUDE_CONFIG_DIR`, and the Bedrock,
-  Google Cloud, Foundry and client-certificate ones, each a row of Claude Code's
-  environment variable reference), and each `--pass-env NAME`. Nothing else: not
-  `GOALS_HOME`, not `GOALS_ENFORCE`, not general cloud credentials or regions. The
-  loop adds `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
+- The environment: `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SHELL`, `TMPDIR`;
+  `GOALS_HOME` (`GOALS_ENV`: Goals' own folder setting, not a secret, so the session's
+  `goals` commands and hooks use the folder the run uses, not `~/.goals`); Claude Code's
+  own login variables (`CLAUDE_LOGIN_ENV`: the API key and tokens, the base URL and
+  custom headers, profiles and federation, `CLAUDE_CONFIG_DIR`, and the Bedrock, Google
+  Cloud, Foundry and client-certificate ones, each a row of Claude Code's environment
+  variable reference); and each `--pass-env NAME`. Each only when set here. Nothing
+  else: not `GOALS_ENFORCE`, not general cloud credentials or regions. The loop adds
+  `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
 - The working folder as its `--add-dir`, so it grants no other folder, and a stop
   check every `POLL_SECONDS` (2): a number the owner has not been asked about.
 
@@ -631,6 +634,21 @@ and how to reach the run from another terminal. It sets `GOALS_UNATTENDED=1` in 
 process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
 (the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
 `recover` to the loop. A signal between steps also ends the run with exit 130.
+
+**Inside an agent step.** Every step's session has `GOALS_RUNNER_STEP` set, and so does
+everything it starts. Two separate guards apply there:
+
+| Typed in a step | The command | The session's Bash tool |
+|---|---|---|
+| `goals run --status` | Works: it only reads. | Refused by the `goals run` deny rule. |
+| `goals run --stop` | Works: it leaves the stop file. | Refused by the `goals run` deny rule. |
+| `goals run --unattended` (start) | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended --resume` | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+
+So a session's own Bash tool runs none of them. The command's refusal is what holds
+where the deny rule does not: a check command `goals phase verify` runs, a script the
+session starts with `python`, or a rule written another way. There, `--status` and
+`--stop` still work, and starting or resuming a run never does.
 
 **A small remainder.** When less than one cent is left under the money cap, the money
 cap is not reached, but the Claude Code agent refuses the next step (a budget under one

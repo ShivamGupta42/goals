@@ -977,7 +977,7 @@ def run(
     ),
     stop: bool = typer.Option(
         False, "--stop", rich_help_panel=_UNATTENDED_PANEL,
-        help="Ask the goal's run to stop (from any terminal).",
+        help="Ask the goal's run to stop (from a second terminal).",
     ),
     status: bool = typer.Option(
         False, "--status", rich_help_panel=_UNATTENDED_PANEL,
