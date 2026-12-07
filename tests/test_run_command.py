@@ -590,7 +590,7 @@ def test_the_agent_gets_the_policy_the_command_settles(tmp_path) -> None:
     assert options["base_env"] == {"PATH": os.environ["PATH"], "HOME": "/home/x", "EXTRA": "yes"}
     assert options["plugin_dir"] == REPO and options["add_dir"] == folder
     assert options["claude_bin"] == sys.executable
-    assert options["poll_seconds"] == run_command.POLL_SECONDS
+    assert options["poll_seconds"] == run_command.POLL_SECONDS == 2.0  # an engineering value
     assert "Bash(npm test:*)" in options["allowed_tools"]
     assert f"Edit(/{runs(folder)}/**)" in options["denied_tools"]
     assert f"Edit(/{goal_dir(folder) / 'events.jsonl'})" in options["denied_tools"]
@@ -827,6 +827,23 @@ def test_resume_goes_on_under_the_saved_limits_and_share(tmp_path) -> None:
     allotments = [request.allotment_usd for request in agent.requests]
     assert allotments[0] == 0.5 and max(allotments) == 0.5  # the last is cut to what is left
     assert ledger.caps.max_stalled_steps == 50 and code == CAP_HIT
+
+
+def test_resume_hands_the_loop_no_caps_so_it_uses_the_saved_ones(tmp_path) -> None:
+    folder = goal_repo(tmp_path)
+    start(folder, run_id="r1", limits=Limits(max_usd=5.0, max_tokens=1000, max_steps=1))
+    seen = {}
+
+    def spy(folder_given, agent, **kwargs):
+        seen.update(kwargs)
+        raise SystemExit("spy")
+
+    with pytest.raises(SystemExit, match="spy"):
+        start_run(RunOptions(resume=True, claude_bin=sys.executable), cwd=folder,
+                  environ={"PATH": os.environ["PATH"]}, out=print, err=print,
+                  make_agent=StandIn(), loop=spy)
+    assert seen["caps"] is None and seen["run_id"] == "r1"
+    assert (seen["allotment_usd"], seen["allotment_tokens"]) == (0.5, 100)
 
 
 def test_resume_refuses_a_limit_that_differs_from_the_saved_one(tmp_path) -> None:
