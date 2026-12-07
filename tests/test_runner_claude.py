@@ -127,7 +127,7 @@ _BENCH_COMMAND = [
 def test_a_bench_style_request_gives_the_same_command_byte_for_byte(changes, expected) -> None:
     command = build_command(SessionRequest(**_BENCH_STYLE, **changes))
     assert command == expected
-    assert "\0".join(command).encode() == "\0".join(expected).encode()
+    assert [type(part) for part in command] == [str] * len(expected)  # text, not paths
 
 
 def test_build_command_leaves_out_resume_and_note_when_unset() -> None:
@@ -419,14 +419,14 @@ def stoppable_claude(tmp_path: Path, *, ignored: tuple[str, ...] = (),
 
 
 class StopWhenReady:
-    """`should_stop` that says yes once the stand-in session is ready, and counts the questions."""
+    """`should_stop` that says yes once the stand-in session is ready, and keeps its answers."""
 
     def __init__(self, folder: Path) -> None:
-        self.ready, self.asked = folder / "ready", 0
+        self.ready, self.answers = folder / "ready", []
 
     def __call__(self) -> bool:
-        self.asked += 1
-        return self.ready.exists()
+        self.answers.append(self.ready.exists())
+        return self.answers[-1]
 
 
 def ended_by(tmp_path: Path) -> str:
@@ -444,9 +444,20 @@ def test_a_stop_request_sends_sigint_first_then_sigterm(tmp_path: Path, ignored,
                                  poll_seconds=0.1))
     assert result.state == "stopped"
     assert result.session_id == "S-1"
-    assert should_stop.asked >= 1
+    assert should_stop.answers[-1] is True and should_stop.answers.count(True) == 1  # first yes
     assert ended_by(tmp_path) == signal_seen
     assert time.monotonic() - started < 20
+
+
+def test_a_stop_request_ends_a_session_deaf_to_sigint_and_sigterm_with_sigkill(
+        tmp_path: Path) -> None:
+    claude = stoppable_claude(tmp_path, ignored=("SIGINT", "SIGTERM"))
+    started = time.monotonic()
+    result = run_session(request(tmp_path, claude, timeout_seconds=120,
+                                 should_stop=StopWhenReady(tmp_path), poll_seconds=0.1))
+    assert result.state == "stopped"
+    assert result.exit_code == -signal.SIGKILL
+    assert time.monotonic() - started < 30  # not the stand-in's own 60 s
 
 
 def test_a_session_stopped_after_writing_its_result_keeps_that_result(tmp_path: Path) -> None:
@@ -457,12 +468,24 @@ def test_a_session_stopped_after_writing_its_result_keeps_that_result(tmp_path: 
     assert result.ending["result_last"] is True
 
 
+#: A stand-in with no signal handler of its own: the signal that ends it shows in its exit
+#: code however soon it comes, so the test does not wait on a handler being in place.
+SLEEPER = """#!{python}
+import json, time
+print(json.dumps({init!r}), flush=True)
+time.sleep(60)
+"""
+
+
 def test_with_should_stop_the_clock_still_ends_it_with_the_clocks_signals(tmp_path: Path) -> None:
-    claude = stoppable_claude(tmp_path)
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(SLEEPER.format(python=sys.executable, init=INIT))
+    claude.chmod(0o755)
     result = run_session(request(tmp_path, claude, timeout_seconds=1,
                                  should_stop=lambda: False, poll_seconds=0.2))
     assert result.state == "timed_out"
-    assert ended_by(tmp_path) == "SIGTERM"  # never the gentler SIGINT
+    assert result.exit_code == -signal.SIGTERM  # never the gentler SIGINT
 
 
 def test_a_session_that_ends_before_any_stop_is_not_stopped(tmp_path: Path) -> None:
@@ -517,6 +540,44 @@ def test_the_pid_file_names_the_session_while_it_runs_and_is_removed_after(
     assert isinstance(peek["seen"]["started"], str) and peek["seen"]["started"]
     assert peek["leftovers"] == []  # written through a temp file that is gone once renamed
     assert not pid_file.exists()  # removed once the session was over
+
+
+def test_the_pid_file_is_whole_before_it_takes_its_name(tmp_path: Path, monkeypatch) -> None:
+    # Written to a temp file beside it, then renamed: a reader sees all of it or nothing.
+    real, renamed = os.replace, []
+
+    def replace(source, destination) -> None:
+        renamed.append((Path(destination), Path(destination).exists(),
+                        json.loads(Path(source).read_text())))
+        real(source, destination)
+
+    monkeypatch.setattr(starter.os, "replace", replace)
+    pid_file = tmp_path / "session.pid"
+    starter.write_pid_file(pid_file, os.getpid())
+    ((destination, existed, record),) = renamed
+    assert (destination, existed) == (pid_file, False)
+    assert record == json.loads(pid_file.read_text())
+    assert [p.name for p in tmp_path.iterdir()] == ["session.pid"]  # no temp file left
+
+
+def test_a_session_whose_pid_file_cannot_be_written_is_stopped(tmp_path: Path,
+                                                               monkeypatch) -> None:
+    claude = stoppable_claude(tmp_path)
+    named = []
+
+    def cannot_write(path: Path, pid: int) -> None:
+        named.append(pid)
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(starter, "write_pid_file", cannot_write)
+    try:
+        with pytest.raises(OSError):
+            run_session(request(tmp_path, claude, pid_path=tmp_path / "session.pid"))
+        (session,) = named
+        assert gone(session)  # not left running with nothing to find it by
+    finally:
+        for session in named:
+            kill_group(session)
 
 
 #: Runs one session with a pid file in a child process, which the test then kills hard,
