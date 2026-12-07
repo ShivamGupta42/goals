@@ -84,6 +84,18 @@ def _restore_unattended(monkeypatch) -> None:
     monkeypatch.delenv(UNATTENDED)
 
 
+@pytest.fixture(autouse=True)
+def _goals_on_path(tmp_path_factory, monkeypatch) -> Path:
+    """A stand-in `goals` first on PATH: the command refuses to start sessions that could
+    not find one, and the tests must not depend on where this machine has it."""
+    folder = tmp_path_factory.mktemp("goals-bin")
+    program = folder / "goals"
+    program.write_text("#!/bin/sh\nexit 0\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    return program
+
+
 # --- Temp repositories and goals ------------------------------------------------------------
 
 
@@ -643,6 +655,26 @@ def test_a_new_run_under_a_run_id_that_exists_is_refused(tmp_path) -> None:
     assert "already has a run r1" in out.text and "--resume --run-id r1" in out.text
 
 
+def test_the_goals_program_must_be_on_the_sessions_path(tmp_path) -> None:
+    # The plugin's hooks and the handoff call `goals`; PYTHONPATH and VIRTUAL_ENV are not
+    # passed on, so a session runs whichever `goals` its PATH finds.
+    folder = goal_repo(tmp_path)
+    out = Output()
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    assert start(folder, out=out, environ={"PATH": str(empty)}) == REFUSED
+    assert "cannot find 'goals'" in out.text and not runs(folder).exists()
+
+
+def test_the_header_says_which_goals_sessions_run_and_how_to_stop(tmp_path, _goals_on_path):
+    folder = goal_repo(tmp_path)
+    out = Output()
+    start(folder, out=out, limits=Limits(max_usd=5.0, max_steps=1))
+    header = "\n".join(out.out)
+    assert f"Sessions run goals from {_goals_on_path}" in header
+    assert f"From a second terminal: cd {folder} && goals run --stop" in header
+
+
 def test_the_claude_program_must_be_there(tmp_path) -> None:
     folder = goal_repo(tmp_path)
     out = Output()
@@ -1009,6 +1041,8 @@ def test_unattended_options_without_unattended_are_refused(tmp_path, monkeypatch
     (["--max-usd", "5", "--run-id", "../x"], "a run id is 1 to 64 letters"),
     (["--max-usd", "5", "--allow=-x"], "is not a tool rule"),
     (["--max-usd", "5", "--model", ""], "--model is empty"),
+    (["--max-usd", "1e30"], "too large to count in cents"),
+    (["--max-usd", "inf"], "--max-usd must be a number above zero"),
 ])
 def test_the_command_refuses_before_making_anything(tmp_path, monkeypatch, args, says) -> None:
     folder = repo(tmp_path)
@@ -1021,16 +1055,19 @@ def test_the_command_refuses_before_making_anything(tmp_path, monkeypatch, args,
     assert files(folder) == before and not (folder / ".agent-workflow").exists()
 
 
-def test_a_refusal_after_the_goal_was_made_says_so_and_how_to_start_it(tmp_path) -> None:
-    # A path a deny rule cannot name is only found once the goal's folders exist.
-    folder = repo(tmp_path / "odd[1]", branch="main")
+@pytest.mark.parametrize("branch", ["main", "feature"])
+def test_a_folder_a_rule_cannot_name_is_refused_before_a_goal_is_made(tmp_path, branch) -> None:
+    # On main the goal would get a worktree beside the repository, named after it; on a
+    # feature branch it would live in the repository. Either way the path is known first.
+    folder = repo(tmp_path / "My Project (copy)", branch=branch)
     agent, out = StandIn(), Output()
 
     assert start(folder, agent, out=out, objective="ship it") == REFUSED
 
     assert "cannot name plainly" in out.text and agent.requests == []
-    assert "The goal ship-it was created in" in out.text
-    assert "goals run --unattended --goal ship-it" in out.text
+    assert "was created" not in out.text
+    assert not (folder / ".agent-workflow").exists()
+    assert [path.name for path in folder.parent.iterdir()] == [folder.name]
 
 
 def test_a_session_in_a_folder_reached_through_a_symlink_is_denied_in_that_spelling(

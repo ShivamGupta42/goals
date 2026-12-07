@@ -199,6 +199,8 @@ _CAP_OPTIONS = {
     "max_stalled_steps": ("max_stalled_steps", "--max-stalled-steps"),
 }
 _WHOLE = {"max_tokens", "max_steps", "max_failed_reviews", "max_stalled_steps"}
+#: The most cents a float holds exactly (2**53): above it, a sum of cents loses some.
+_MOST_CENTS = 2**53
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 #: The failures a check before the run can meet: the engine's, a bad value, the file
 #: system, a git command.
@@ -262,6 +264,9 @@ def check_limits(limits: Limits) -> None:
             ok, kind = False, "a fraction above zero and at most 1"
         if not ok:
             raise GoalsError(f"{option} must be {kind}; got {value!r}")
+        if name == "max_usd" and value * 100 > _MOST_CENTS:
+            raise GoalsError(f"--max-usd {value:g} is too large to count in cents exactly (a "
+                             "session's budget is given in whole cents); give a smaller cap")
 
 
 def new_caps(limits: Limits) -> Caps:
@@ -359,17 +364,24 @@ def tool_rules(goal_folder: Path, goal_dir: Path, extra: Sequence[str] = (), *,
         allowed += [f"Bash({prefix} {command}:*)" for command in GIT_ALLOWED]
         denied.append(f"Bash({prefix} push:*)")
     for folder in _spellings(goal_dir, via=work_folder):
-        if _PATTERN_CHARS & set(str(folder)) or any(not ch.isprintable() for ch in str(folder)):
-            raise GoalsError(
-                f"the goal's folder {folder} has a character (one of "
-                f"{''.join(sorted(_PATTERN_CHARS))} or a control character) that a deny rule "
-                "cannot name plainly, so sessions could not be kept from editing its records. "
-                "Move the repository to a plainer path.")
+        check_nameable(folder)
         targets = [f"{folder}/{RUNS_FOLDER}/**", *(f"{folder}/{name}" for name in
                                                    EVENT_STORE_FILES)]
         denied += [f"{tool}(/{target})" for target in targets for tool in ("Edit", "Write")]
     allowed += list(extra)
     return allowed, denied
+
+
+def check_nameable(folder: Path) -> None:
+    """GoalsError when a folder's path holds a character a deny rule cannot name plainly:
+    its path is a gitignore pattern inside the parentheses of `Edit(...)`."""
+    text = str(folder)
+    if _PATTERN_CHARS & set(text) or any(not ch.isprintable() for ch in text):
+        raise GoalsError(
+            f"the folder {folder} has a character (one of {''.join(sorted(_PATTERN_CHARS))} "
+            "or a control character) that a deny rule cannot name plainly, so sessions could "
+            "not be kept from editing the goal's records. Move the repository to a plainer "
+            "path.")
 
 
 def _spellings(folder: Path, *, via: Path | None = None) -> list[Path]:
@@ -455,6 +467,17 @@ def _is_goals_plugin(folder: Path) -> bool:
         return False
     return (isinstance(manifest, dict) and manifest.get("name") == "goals"
             and (Path(folder) / "hooks" / "hooks.json").is_file())
+
+
+def find_goals(env: Mapping[str, str]) -> str:
+    """Where the `goals` the sessions will run is, on the PATH they get, or GoalsError. The
+    plugin's hooks and the handoff call it; PYTHONPATH and VIRTUAL_ENV are not passed on."""
+    found = shutil.which("goals", path=env.get("PATH", ""))
+    if found is None:
+        raise GoalsError("cannot find 'goals' on the PATH sessions get, and the plugin's hooks "
+                         "and every step's instructions call it. Install goals, or put it on "
+                         "your PATH.")
+    return found
 
 
 def find_claude(claude_bin: str, env: Mapping[str, str]) -> str:
@@ -776,6 +799,7 @@ def start_run(
         err(NOT_A_SANDBOX)
         plugin = plugin_dir or find_plugin_dir()
         claude_bin = find_claude(options.claude_bin, session)
+        goals_bin = find_goals(session)
         plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token, created=created)
         snapshot = EventStore(plan.goal_dir).snapshot()
         allowed, denied = tool_rules(Path(snapshot.topology.worktree_path), plan.goal_dir,
@@ -793,7 +817,7 @@ def start_run(
         err(f"Refused: an unexpected error before any session started ({type(exc).__name__}: "
             f"{exc}){_created_note(created)}")
         return EXIT_REFUSED
-    out(_header(plan, options))
+    out(_header(plan, options, goals_bin))
     os.environ[UNATTENDED_ENV] = "1"  # the loop reads the goal as its sessions do
     seen = Signals()
     try:
@@ -886,7 +910,9 @@ def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
     Refuses first, creating nothing, where the run could not go on: outside git, or (for a
     goal worked in place) a folder holding a secret file.
     """
-    require_git(cwd)
+    root = require_git(cwd)
+    for folder in _spellings(root, via=cwd):  # the goal's folders will be here, or beside it
+        check_nameable(folder)
     plan = resolve_workspace(cwd, requested="auto")
     if plan.mode == "in_place":
         check_secrets(cwd)
@@ -921,7 +947,7 @@ def _created_note(created: list[tuple[str, Path]]) -> str:
             f"--unattended --goal {goal_id} and your limits.")
 
 
-def _header(plan: _Plan, options: RunOptions) -> str:
+def _header(plan: _Plan, options: RunOptions, goals_bin: str) -> str:
     caps = plan.caps
     lines = [f"Run {plan.run_id} on goal {plan.goal_dir.name}, in {plan.folder}"
              + (" (resumed, with the limits it started with)" if caps is None else "")]
@@ -936,7 +962,8 @@ def _header(plan: _Plan, options: RunOptions) -> str:
                  + (f" and {tokens} tokens" if tokens is not None else "")
                  + f"; model: {options.model or 'Claude Code picks'}")
     where = shlex.quote(str(plan.folder))
-    lines.append(f"From another terminal: cd {where} && goals run --stop  (or --status)")
+    lines.append(f"Sessions run goals from {goals_bin}")
+    lines.append(f"From a second terminal: cd {where} && goals run --stop  (or --status)")
     return "\n".join(lines)
 
 

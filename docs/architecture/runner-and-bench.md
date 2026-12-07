@@ -556,8 +556,10 @@ goals run --status [--run-id ID]                             # read-only
    outer run's cap. `--stop` and `--status` are not refused there (see
    [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
-   token cap under one token, is refused, and so is a `--run-id` that cannot name a
-   folder, an empty `--model`, and an `--allow` rule that is empty or starts with `-`.
+   token cap under one token, is refused, and so is a `--max-usd` too large to count in
+   cents exactly (above 2^53 cents, where a float loses cents), a `--run-id` that cannot
+   name a folder, an empty `--model`, and an `--allow` rule that is empty or starts with
+   `-`.
    Options that only mean something with `--unattended` are refused without it, so
    `goals run` alone still only prints the instruction.
 3. `--pass-env` names must be set here.
@@ -568,15 +570,20 @@ goals run --status [--run-id ID]                             # read-only
    `hooks/hooks.json`. A package installed some other way has no plugin folder to
    find, and the run is refused.
 5. The `claude` program, on the PATH sessions get (`--claude-bin` is a hidden option
-   for tests).
+   for tests), and `goals` on that same PATH: the plugin's hooks and every step's
+   instructions call it. `PYTHONPATH` and `VIRTUAL_ENV` are not passed to sessions, so
+   they run the `goals` that PATH finds, not necessarily the copy running the command;
+   that matters when you run it from a source checkout. The header says which one.
 6. The goal. With an objective, the goal is created first with the engine's own start
    (`start_workflow`, the workspace rules of `goals start`, never a question even at a
    terminal). Either way the run works in the goal's own folder (`goal_folder`: the
    worktree the engine made, or the repository's root for a goal worked in place),
    whatever folder the command was started in: sessions work there, it is their
    `--add-dir`, and the git rules name it, as the handoff and the evidence file do.
-   Before creating it, the folder must be in a git repository, and for a goal worked
-   in place it must pass the secrets check below. Without an objective, `find_goal`
+   Before creating it, the folder must be in a git repository whose path a deny rule
+   can name (no parentheses, brackets, `*`, `?`, `\`, `!`, `#` or control characters:
+   the goal's folders will be in it or beside it), and for a goal worked in place it
+   must pass the secrets check below. Without an objective, `find_goal`
    picks the goal (`--goal ID` to name one), refusing when two unfinished goals make
    the choice unclear. A refusal found after an objective created its goal says the
    goal exists and how to start it (`--goal <id>`), since the objective would now make
