@@ -21,6 +21,7 @@ git index (git's own cache of file times); nothing of the goal's changes.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -239,7 +240,8 @@ def reply_route(goal_dir: Path, sessions: Collection[str]) -> ReplyRoute:
       reply in it, tied to the question.
     - Otherwise "attended", saying why: no asking session was recorded, the questions came
       from several sessions, the session is not one of this run's (an id that is not ours
-      could be any conversation on this machine), or the hook would record nothing.
+      could be any conversation on this machine), or the hook would record nothing. Its
+      `session_id` and `why` name an asking session only when its id is a UUID.
     """
     snapshot = EventStore(goal_dir).snapshot()
     open_ = [checkpoint for phase in snapshot.phases for checkpoint in phase.checkpoints
@@ -248,20 +250,45 @@ def reply_route(goal_dir: Path, sessions: Collection[str]) -> ReplyRoute:
         return ReplyRoute("fresh", None)
     asked = sorted({checkpoint.asked_session for checkpoint in open_})
     if len(asked) > 1:
+        named = ", ".join(_shown_id(name) or ("one whose id is not a UUID" if name else "unknown")
+                          for name in asked)
         return ReplyRoute("attended", None, "the open questions were asked in more than one "
-                          f"session ({', '.join(name or 'unknown' for name in asked)})")
+                          f"session ({named})")
     (session,) = asked
     if not session:
         return ReplyRoute("attended", None, "no session was recorded when the question was "
                           "asked, so the run cannot tell which conversation to answer in")
     if session not in sessions:
-        return ReplyRoute("attended", session, f"the question was asked in session {session}, "
+        shown = _shown_id(session)
+        if shown is None:
+            return ReplyRoute("attended", None, "the question was asked in a session whose "
+                              "recorded id is not a UUID, so it is not one of this run's and "
+                              "is not named here")
+        return ReplyRoute("attended", shown, f"the question was asked in session {shown}, "
                           "which is not one of this run's sessions: it could be any "
                           "conversation on this machine")
     if snapshot.status not in _HOOK_RECORDS:
-        return ReplyRoute("attended", session, f"the goal is {snapshot.status}, and the reply "
-                          "hook records no reply for it")
+        return ReplyRoute("attended", _shown_id(session), f"the goal is {snapshot.status}, and "
+                          "the reply hook records no reply for it")
     return ReplyRoute("resume", session)
+
+
+def _shown_id(text: str) -> str | None:
+    """A recorded session id, when it is a UUID in its usual form; None otherwise. A session
+    may stamp a question with any id it likes (it sets the variable the engine reads), so
+    only a UUID is ever named in text a person is told to copy."""
+    try:
+        return text if str(uuid.UUID(text)) == text.lower() else None
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+def one_line(text: object) -> str:
+    """Text the goal holds, as one line of plain text for a message a person reads: no
+    backticks, no control characters, blank space collapsed, so it cannot pose as a
+    command."""
+    kept = "".join(ch for ch in str(text).replace("`", "") if ch.isprintable() or ch.isspace())
+    return " ".join(kept.split())
 
 
 def event_offset(goal_dir: Path) -> int:

@@ -569,8 +569,8 @@ run ends (see [Your reply](#your-reply)).
 
 1. Not from inside a run: with `GOALS_IN_RUN` or `GOALS_RUNNER_STEP` set (the loop sets
    one or both on every step, and everything a step starts inherits them, a check
-   `goals phase verify` runs included), starting or resuming a run is refused, since it
-   would spend past the outer run's cap. `--stop` and `--status` are not refused there
+   `goals phase verify` runs included), starting, resuming or answering a run
+   (`--reply`) is refused, since it would spend past the outer run's cap. `--stop` and `--status` are not refused there
    (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--max-usd` too large to count in
@@ -715,6 +715,7 @@ Everything a step starts inherits them. Two separate guards apply there:
 | `goals run --stop` | Works: it leaves the stop file. | Refused by the `goals run` deny rule. |
 | `goals run --unattended` (start) | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
 | `goals run --unattended --resume` | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
+| `goals run --reply "..."` | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
 
 So a session's own Bash tool runs none of them. The command's refusal is what holds
 where the deny rule does not: a check command `goals phase verify` runs, a script the
@@ -796,7 +797,8 @@ delivery is unproven live until a paid run** (see the probes at the end).
   is saved and while the lock is held. Sessions may not edit anything under `runs/`
   (the deny rules), and nothing secret goes in it: never the `--notify-cmd` command.
 - The goal's own text is flattened to one line each with no backticks, so nothing in it
-  can pose as a command.
+  can pose as a command. An asking session is named (`claude --resume <id>`) only when
+  its id is a UUID: a session can stamp a question with any id it likes.
 - Removed before the first step a later start runs, replaced by a start that ends waiting
   again, removed by one that ends any other way, and left as it was by a start that
   never read the goal (refused first, or a `--reply` refused because of a stop file).
@@ -885,7 +887,7 @@ refused at once included), never inside a run's session.
   (the `waiting.md` path, only when the run wrote one). Anything else it needs, put in
   the command or a script it runs.
 - After `NOTIFY_SECONDS` (30: an engineering value, not a limit the owner approved), or on
-  Ctrl-C, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
+  Ctrl-C, SIGTERM or SIGHUP, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
   start, fails or is stopped is said on stderr; the run's exit code does not change.
 - Never saved: not in the goal's folder, the ledger or `waiting.md`, and not in the
   printed resume command: a session can write in the goal's folder, and the command
@@ -907,7 +909,7 @@ first started without `--session-id`, under the bench's own flags:
 - The asking checkpoint's `asked_session` was that session's id. Each reply was recorded as
   a `user_message_recorded` event from `user-prompt-hook`, whose `message` holds
   `message_id`, `recorded_at`, `session_id` (the asking session), `source` and `text`;
-  the `text` equalled the words sent every time (21 replies in 15 runs).
+  the `text` equalled the words sent, every time.
 - Several runs ended with a reply recorded and its question still open: the "answered,
   not yet closed" case above.
 

@@ -33,6 +33,9 @@ def _not_a_runner_step(monkeypatch) -> None:
     is set the hook records nothing. Tests of that rule set it explicitly.
     """
     monkeypatch.delenv("GOALS_RUNNER_STEP", raising=False)
+    # Every step (a reply step too) also carries GOALS_IN_RUN, and `goals run` refuses to
+    # start a run where it is set; the tests that check that set it themselves.
+    monkeypatch.delenv("GOALS_IN_RUN", raising=False)
 
 
 @pytest.fixture(autouse=True)

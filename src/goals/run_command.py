@@ -70,7 +70,7 @@ from goals.run_loop import (
     check_run_id,
     run_loop,
 )
-from goals.run_state import find_goal, reply_route
+from goals.run_state import find_goal, one_line, reply_route
 from goals.runner.claude import stop_group
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
@@ -852,8 +852,13 @@ def start_run(
                       make_agent=make_agent, loop=loop, now=now, token=token, clock=clock,
                       new_session_id=new_session_id, plugin_dir=plugin_dir, ended=ended)
     if options.notify_cmd is not None and options.notify_cmd.strip() and not _inside(environ):
-        run_notify(options.notify_cmd, code=code, message=ended.message or f"exit {code}",
-                   waiting=ended.waiting, environ=environ, err=err)
+        try:  # SIGTERM and SIGHUP take the Ctrl-C path here too, so the command is stopped
+            with signals_as_ctrl_c():
+                run_notify(options.notify_cmd, code=code, message=ended.message or f"exit {code}",
+                           waiting=ended.waiting, environ=environ, err=err)
+        except KeyboardInterrupt:
+            err("Interrupted before the notify command started; it was not run, and the run's "
+                "exit code is unchanged.")
     return code
 
 
@@ -1178,14 +1183,14 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
     sessions = {record.session_id for record in ledger.records if record.session_id}
     route = reply_route(goal_dir, sessions)
     lines = [f"# Run {run_id} waits on you", "",
-             f"Goal {snapshot.goal_id}: {_flat(snapshot.objective)}", f"Folder: {folder}", "",
+             f"Goal {snapshot.goal_id}: {one_line(snapshot.objective)}", f"Folder: {folder}", "",
              "## What is asked", ""]
     for action in build_goal_brief(snapshot).user_actions:
-        lines.append(f"- {_flat(action.title)}: {_flat(action.plain_summary)}")
+        lines.append(f"- {one_line(action.title)}: {one_line(action.plain_summary)}")
         if action.why_it_matters:
-            lines.append(f"  Why it matters: {_flat(action.why_it_matters)}")
+            lines.append(f"  Why it matters: {one_line(action.why_it_matters)}")
         if action.suggested_reply:
-            lines.append(f"  Suggested reply or command: {_flat(action.suggested_reply)}")
+            lines.append(f"  Suggested reply or command: {one_line(action.suggested_reply)}")
     lines += ["", "## How to answer", ""]
     if route.kind == "attended":
         where = (f"claude --resume {route.session_id} in {folder}" if route.session_id
@@ -1208,12 +1213,6 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
               "--allow, --pass-env). --notify-cmd is never saved anywhere: give it again if you "
               "want it.", ""]
     return "\n".join(lines)
-
-
-def _flat(text: object) -> str:
-    """One line of plain text: no backticks, no control characters, spaces collapsed."""
-    kept = "".join(ch for ch in str(text).replace("`", "") if ch.isprintable() or ch.isspace())
-    return " ".join(kept.split())
 
 
 def run_notify(command: str, *, code: int, message: str, waiting: Path | None,

@@ -166,6 +166,7 @@ from goals.run_state import (
     answered_in,
     event_offset,
     find_goal,
+    one_line,
     read_run_state,
     reply_route,
 )
@@ -523,6 +524,7 @@ class _Run:
             self.where = f"starting step {number}"
             self._clear_waiting()
             request = self._start(number, before, prompt, plan)
+            self.waits_on_you = None  # unknown until the goal is read after the step
             prompt = NEXT_PROMPT
             try:
                 outcome = self.agent(request)
@@ -643,8 +645,9 @@ class _Run:
                 "recorded in the goal's log (a user_message_recorded event in events.jsonl "
                 "with that message id). Do not ask them again. Record their answer with the "
                 "matching goals command (for a yes: `goals checkpoint record "
-                f"{first.phase_id} {first.checkpoint_id} --status passed --user-message "
-                f"{first.reply_id}`), then continue as `/goals:next` describes.")
+                f"{one_line(first.phase_id)} {one_line(first.checkpoint_id)} --status passed "
+                f"--user-message {one_line(first.reply_id)}`), then continue as `/goals:next` "
+                "describes.")
 
     def _clear_waiting(self) -> None:
         """Before the first step this start runs: an old `waiting.md` no longer holds."""
@@ -731,8 +734,8 @@ class _Reply:
 
 
 def _named_questions(answered: list[AnsweredQuestion]) -> str:
-    return ", ".join(f"checkpoint {item.checkpoint_id} of {item.phase_id} (reply "
-                     f"{item.reply_id})" for item in answered)
+    return ", ".join(f"checkpoint {one_line(item.checkpoint_id)} of {one_line(item.phase_id)} "
+                     f"(reply {one_line(item.reply_id)})" for item in answered)
 
 
 def _write_private(path: Path, text: str) -> None:

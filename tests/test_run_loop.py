@@ -826,6 +826,10 @@ def test_with_no_question_open_a_reply_goes_to_a_fresh_session_with_a_note(
     assert (request.prior_usd, request.prior_tokens) == (None, None)
 
 
+#: A session id that is no step's of the run: it could be any conversation on the machine.
+ELSEWHERE = "9f1e2d3c-0000-4000-8000-00000000beef"
+
+
 def stop_requested_now(folder: Path) -> None:
     request_stop(runs(folder))
 
@@ -846,9 +850,9 @@ REFUSED_REPLIES = [
     ("a stop was asked for", "asks", MONEY, lambda folder, mp: stop_requested_now(folder),
      "stop"),
     ("asked in a session that is not this run's", step(lambda f: request_stop(runs(f))), MONEY,
-     lambda folder, mp: (mp.setenv("CLAUDE_CODE_SESSION_ID", "S-elsewhere"),
+     lambda folder, mp: (mp.setenv("CLAUDE_CODE_SESSION_ID", ELSEWHERE),
                          ask_the_person(folder), mp.delenv("CLAUDE_CODE_SESSION_ID")),
-     "claude --resume S-elsewhere"),
+     f"claude --resume {ELSEWHERE}"),
     ("the reply is already recorded", "asks", MONEY,
      lambda folder, mp: record_user_prompt(folder, "yes", session_id="S-1"),
      "already recorded"),
@@ -922,6 +926,24 @@ def test_a_reply_step_cut_off_is_charged_in_full_and_the_next_reply_pays_its_who
     assert recovered == ["S-1"]  # the open reply step names the session it resumed
     reply = agent.requests[0]
     assert (reply.resume_session_id, reply.prior_usd, reply.prior_tokens) == ("S-1", None, None)
+
+
+def test_a_reply_step_cut_off_leaves_no_waiting_md_from_before_it(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    # Before the step the goal waited on you; what it waits on after is not known, so the
+    # file is not written again from the state before the step.
+    folder = project(tmp_path)
+    run(folder, Script(asks(monkeypatch)), waiting=waiting_text)
+    path = runs(folder) / "r1" / WAITING_NAME
+    assert path.exists()
+
+    def recorded_then_cut_off(request: StepRequest) -> StepOutcome:
+        the_hook_records(request)
+        raise KeyboardInterrupt
+
+    cut = run(folder, Script(recorded_then_cut_off), caps=None, session_ids="T", reply="yes",
+              allotment_usd=1.0, waiting=waiting_text)
+    assert (cut.exit_code, cut.waiting_path) == (STOPPED, None) and not path.exists()
 
 
 REPLIES = [

