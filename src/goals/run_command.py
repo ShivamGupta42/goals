@@ -13,9 +13,10 @@ before a session starts, with a plain message (exit 1, nothing spent). In order:
 2. The goals plugin folder (`find_plugin_dir`), the `claude` program on the PATH the
    sessions get, and every `--pass-env` name set here.
 3. The goal. An objective creates it first, with the engine's own start (`start_workflow`,
-   the workspace rules of `goals start`, never a question), and the run works in the
-   worktree it made, else in this folder. Otherwise `run_state.find_goal` picks it, and
-   refuses when two unfinished goals make the choice unclear.
+   the workspace rules of `goals start`, never a question). Otherwise
+   `run_state.find_goal` picks it, and refuses when two unfinished goals make the choice
+   unclear. Either way the run works in the goal's own folder (`goal_folder`), whatever
+   folder the command was started in.
 4. The goal's folder must be in a git repository, and hold no untracked secret file
    that git does not ignore (`untracked_secrets`).
 5. The run: `GOALS_UNATTENDED=1` is set in this process (the loop refuses to start
@@ -745,7 +746,7 @@ def start_run(
         plan = _plan(options, cwd=Path(cwd), out=out, now=now, token=token, created=created)
         snapshot = EventStore(plan.goal_dir).snapshot()
         allowed, denied = tool_rules(Path(snapshot.topology.worktree_path), plan.goal_dir,
-                                     options.allow, work_folder=plan.folder)
+                                     options.allow, work_folder=Path(cwd))
         agent = make_agent(model=options.model, allowed_tools=allowed, denied_tools=denied,
                            base_env=session, plugin_dir=plugin, add_dir=plan.folder,
                            claude_bin=claude_bin, poll_seconds=POLL_SECONDS)
@@ -817,7 +818,8 @@ def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], date
         created.append((goal_dir.name, folder))
         check_secrets(folder)
     else:
-        folder, goal_dir = cwd, find_goal(cwd, options.goal_id)
+        goal_dir = find_goal(cwd, options.goal_id)
+        folder = goal_folder(goal_dir)
         check_secrets(folder)
     if options.resume:
         run_id = pick_run(goal_dir, options.run_id, doing="resume")
@@ -850,14 +852,22 @@ def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
         check_secrets(cwd)
     report = start_workflow(objective, cwd, workspace="auto")
     topology = report.snapshot.topology
-    worktree = Path(topology.worktree_path)
-    folder = worktree if worktree != Path(topology.base_repo) else cwd
+    goal_dir = find_goal(Path(topology.worktree_path), report.snapshot.goal_id)
+    folder = goal_folder(goal_dir)
     out(f"Created goal {report.snapshot.goal_id} in {folder}"
         + (f" (branch {topology.branch})" if topology.branch else ""))
     if report.left_behind:
         out("Not copied into the new worktree (untracked here): "
             + ", ".join(report.left_behind[:5]) + (" ..." if len(report.left_behind) > 5 else ""))
-    return folder, find_goal(folder, report.snapshot.goal_id)
+    return folder, goal_dir
+
+
+def goal_folder(goal_dir: Path) -> Path:
+    """The goal's own working folder: the one holding `.agent-workflow/goals/<goal id>/`, as
+    the engine's lookup found it (the repository's root for a goal worked in place, the
+    worktree the engine made otherwise). Every session works there, whatever folder the
+    command was started in: the handoff, the evidence file and the git rules all name it."""
+    return Path(goal_dir).parents[2]
 
 
 def _created_note(created: list[tuple[str, Path]]) -> str:

@@ -936,7 +936,8 @@ import json, os, sys
 from pathlib import Path
 
 argv = sys.argv[1:]
-Path({called!r}).write_text(json.dumps({{"argv": argv, "env": dict(os.environ)}}))
+Path({called!r}).write_text(json.dumps({{"argv": argv, "env": dict(os.environ),
+                                        "cwd": os.getcwd()}}))
 plugin = argv[argv.index("--plugin-dir") + 1]
 session = argv[argv.index("--session-id") + 1]
 for record in (
@@ -979,3 +980,37 @@ def test_a_run_through_the_claude_code_agent_passes_the_policy_to_claude(
     assert env["GOALS_UNATTENDED"] == "1" and env["GOALS_RUNNER_STEP"] == "1"
     ledger = load_ledger(next(runs(folder).glob(f"*/{LEDGER_NAME}")))
     assert ledger.records[0].result == "ok" and ledger.spent_usd == 0.03
+
+
+def fake_claude(tmp_path: Path) -> Path:
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir(exist_ok=True)
+    claude.write_text(FAKE_CLAUDE.format(python=sys.executable, called=str(tmp_path / "called")))
+    claude.chmod(0o755)
+    return claude
+
+
+@pytest.mark.parametrize("how", ["objective", "goal"])
+def test_a_run_started_in_a_subfolder_works_in_the_goals_own_folder(
+        tmp_path, monkeypatch, how) -> None:
+    # The handoff, the evidence file and the git rules all name the goal's own folder (the
+    # repository's root for a goal worked in place), so the session must work there.
+    folder = repo(tmp_path) if how == "objective" else goal_repo(tmp_path)
+    sub = folder / "sub"
+    sub.mkdir()
+    claude = fake_claude(tmp_path)
+    monkeypatch.chdir(sub)
+    args = ["ship it"] if how == "objective" else ["--goal", "ship-it"]
+
+    result = cli.invoke(app, ["run", "--unattended", *args, "--max-usd", "2", "--max-steps",
+                              "1", "--claude-bin", str(claude)])
+
+    assert result.exit_code == CAP_HIT, result.output
+    called = json.loads((tmp_path / "called").read_text())
+    argv, root = called["argv"], os.path.realpath(folder)
+    assert os.path.realpath(called["cwd"]) == root
+    assert os.path.realpath(argv[argv.index("--add-dir") + 1]) == root
+    allowed = argv[argv.index("--allowedTools") + 1:argv.index("--disallowedTools")]
+    assert f"Bash(git -C {root} commit:*)" in allowed
+    assert not [rule for rule in allowed if str(sub) in rule]
+    assert f"in {root}" in result.output and f"in {sub}" not in result.output

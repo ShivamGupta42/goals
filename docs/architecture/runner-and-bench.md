@@ -571,7 +571,10 @@ goals run --status [--run-id ID]                             # read-only
    for tests).
 6. The goal. With an objective, the goal is created first with the engine's own start
    (`start_workflow`, the workspace rules of `goals start`, never a question even at a
-   terminal), and the run works in the worktree the engine made, else in this folder.
+   terminal). Either way the run works in the goal's own folder (`goal_folder`: the
+   worktree the engine made, or the repository's root for a goal worked in place),
+   whatever folder the command was started in: sessions work there, it is their
+   `--add-dir`, and the git rules name it, as the handoff and the evidence file do.
    Before creating it, the folder must be in a git repository, and for a goal worked
    in place it must pass the secrets check below. Without an objective, `find_goal`
    picks the goal (`--goal ID` to name one), refusing when two unfinished goals make
