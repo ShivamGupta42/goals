@@ -87,6 +87,42 @@ def test_build_command_matches_the_bench_list() -> None:
     ]
 
 
+#: A request built the way the bench builds one (`bench/run.py` `session_request`), and the
+#: argument list it gave before the adapter's fields were added, copied out by hand. A
+#: change to the session starter must not change one byte of what the bench runs.
+_BENCH_STYLE = dict(
+    prompt="/goals:create Add a thing", cwd=Path("/tmp/run/app"), model="haiku",
+    plugin_dir=Path("/plugin"), add_dir=Path("/tmp/run"), allowed_tools=["Read", "Bash(git:*)"],
+    budget_usd=0.555, timeout_seconds=600, log_path=Path("/tmp/run/step1/session.jsonl"),
+    env={"PATH": "/bin", "CLAUDE_CODE_SUBAGENT_MODEL": "haiku"},
+    claude_bin="/usr/local/bin/claude",
+)
+_BENCH_COMMAND = [
+    "/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku",
+    "--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir", "/tmp/run",
+    "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+    "--max-budget-usd", "0.56", "--allowedTools", "Read", "Bash(git:*)",
+    "--output-format", "stream-json", "--verbose", "--include-hook-events",
+]
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({"resume_id": None, "note": None}, _BENCH_COMMAND),
+    ({"resume_id": "S-1", "note": "stop after phase 2"}, [
+        "/usr/local/bin/claude", "-p", "/goals:create Add a thing", "--model", "haiku",
+        "--setting-sources", "project,local", "--plugin-dir", "/plugin", "--add-dir", "/tmp/run",
+        "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+        "--max-budget-usd", "0.56", "--resume", "S-1",
+        "--append-system-prompt", "stop after phase 2", "--allowedTools", "Read", "Bash(git:*)",
+        "--output-format", "stream-json", "--verbose", "--include-hook-events",
+    ]),
+], ids=["fresh", "resumed-with-note"])
+def test_a_bench_style_request_gives_the_same_command_byte_for_byte(changes, expected) -> None:
+    command = build_command(SessionRequest(**_BENCH_STYLE, **changes))
+    assert command == expected
+    assert "\0".join(command).encode() == "\0".join(expected).encode()
+
+
 def test_build_command_leaves_out_resume_and_note_when_unset() -> None:
     req = SessionRequest(
         prompt="p", cwd=Path("/w"), model="haiku", plugin_dir=Path("/plugin"),
