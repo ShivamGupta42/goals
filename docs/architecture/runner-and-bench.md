@@ -473,11 +473,25 @@ only):
   from another plugin's or the project's.
 - That `--disallowedTools` after `--allowedTools` works as meant: no saved session
   used it.
+- Whether helper agents still running when the result record is written go on
+  billing after it, and whether anything ever follows the result record in a session
+  that ends by itself. The agent counts a cost as known only when the result record
+  is the last line.
 
-**For the command that will build it.** The loop's session id source must give UUIDs,
-or every step is refused. A step that resumes a session (to deliver your reply) must
-charge what the session's totals grew by, not the totals, which include the earlier
-runs.
+**The command must** (the slice that builds the agent and starts the loop):
+
+- Give a money cap (or a per-step share) and `step_minutes`, and a session id source
+  that gives UUIDs, or every step is refused.
+- Pass `cleanup=stop_leftover_sessions` to `run_loop`, so a session a dead run left
+  running is stopped before the next start does anything. A test in that slice should
+  pin it.
+- Install SIGTERM and SIGHUP handlers that take the Ctrl-C path (raise
+  `KeyboardInterrupt`), so a loop told to end stops its session on the way out instead
+  of leaving it running.
+- Deny the capped session writes under the goal's `runs/` folder: its ledger, the
+  lock, the stop file and the pid files are what the run charges, stops and trusts.
+- Charge a step that resumes a session (to deliver your reply) what the session's
+  totals grew by, not the totals, which include the earlier runs.
 
 ## Today's `goals run` and the planned autopilot
 
