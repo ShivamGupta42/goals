@@ -286,6 +286,57 @@ def test_a_step_without_a_budget_a_clock_or_a_usable_id_never_starts(
     assert words in outcome.detail
 
 
+# --- A reply: a step that resumes the session that asked -------------------------------------
+
+
+def test_a_reply_step_resumes_the_asking_session_under_its_own_id(tmp_path: Path) -> None:
+    # No --session-id beside --resume (that pair is unproven), and no GOALS_RUNNER_STEP, so
+    # the reply hook records the words as the person's answer. Even one in the base
+    # environment is taken out.
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    agent = agent_for(tmp_path, claude_bin,
+                      base_env={"PATH": "/usr/bin:/bin", "GOALS_RUNNER_STEP": "1"})
+    request = step_request(tmp_path, prompt="yes, that is it", resume_session_id=SESSION,
+                           env={"GOALS_UNATTENDED": "1"}, prior_usd=0.01, prior_tokens=40)
+
+    outcome = agent(request)
+
+    seen = called(tmp_path)
+    assert seen["argv"] == [
+        "-p", "yes, that is it", "--model", "m-small", "--setting-sources", "project,local",
+        "--plugin-dir", str(tmp_path / "plugin"), "--add-dir", str(tmp_path / "extra"),
+        "--permission-mode", "acceptEdits", "--permission-prompts", "none",
+        "--max-budget-usd", "1.00", "--resume", SESSION,
+        "--allowedTools", "Read", "Bash(goals:*)",
+        "--output-format", "stream-json", "--verbose", "--include-hook-events",
+    ]
+    assert "GOALS_RUNNER_STEP" not in seen["env"] and seen["env"]["GOALS_UNATTENDED"] == "1"
+    # The record gives the whole conversation's totals; the step is charged the growth.
+    assert (outcome.state, outcome.session_id) == ("ok", SESSION)
+    assert outcome.cost_usd == pytest.approx(0.03) and outcome.tokens == 60
+
+
+def test_a_fresh_reply_step_carries_its_note_and_its_own_new_id(tmp_path: Path) -> None:
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    agent_for(tmp_path, claude_bin)(step_request(tmp_path, prompt="use sqlite",
+                                                 note="Record it, then go on."))
+    argv = called(tmp_path)["argv"]
+    assert argv[argv.index("--session-id") + 1] == SESSION and "--resume" not in argv
+    assert argv[argv.index("--append-system-prompt") + 1] == "Record it, then go on."
+    assert called(tmp_path)["env"]["GOALS_RUNNER_STEP"] == "1"
+
+
+def test_a_reply_step_whose_resume_id_is_not_a_uuid_never_starts(tmp_path: Path) -> None:
+    # The id comes from the goal's log; --resume also takes a name or a search term.
+    claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    outcome = agent_for(tmp_path, claude_bin)(step_request(
+        tmp_path, session_id="latest", resume_session_id="latest", prior_usd=0.0,
+        prior_tokens=0))
+    assert called(tmp_path) is None
+    assert (outcome.state, outcome.cost_usd, outcome.tokens) == ("did_not_start", 0.0, 0)
+    assert "UUID" in outcome.detail
+
+
 def test_a_claude_program_that_cannot_be_started_did_not_start_and_cost_nothing(
         tmp_path: Path) -> None:
     agent = agent_for(tmp_path, tmp_path / "no-such-claude")
@@ -504,6 +555,59 @@ def test_a_missing_plugin_or_hook_says_what_was_missing() -> None:
     assert "goals plugin" in outcome.detail and str(PLUGIN) in outcome.detail
     outcome = step_outcome(session_result([init(PLUGIN), result()], "finished"), PLUGIN)
     assert "SessionStart" in outcome.detail
+
+
+# --- What a resumed session is charged ---------------------------------------------------
+
+GROWTH = [
+    # name, records, session state, the earlier totals (money, tokens), expected (cost, tokens)
+    ("the growth since the earlier totals", [*STARTED, result()], "finished", (0.01, 40),
+     (0.03, 60)),
+    ("equal totals: nothing more", [*STARTED, result()], "finished", (0.04, 100), (0.0, 0)),
+    ("earlier money unknown: the whole allotment", [*STARTED, result()], "finished",
+     (None, 40), (None, 60)),
+    ("earlier tokens unknown: the whole allotment", [*STARTED, result()], "finished",
+     (0.01, None), (0.03, None)),
+    ("a lower total than before: the whole allotment", [*STARTED, result()], "finished",
+     (0.05, 150), (None, None)),
+    ("tokens from modelUsage only, which covers the conversation; usage covers one turn",
+     [*STARTED, result(usage={"input_tokens": 500},
+                       modelUsage={"m": {"inputTokens": 90}, "n": {"outputTokens": 10}})],
+     "finished", (0.01, 40), (0.03, 60)),
+    ("no modelUsage: tokens unknown, even with usage",
+     [*STARTED, result(modelUsage=None)], "finished", (0.01, 40), (0.03, None)),
+    ("another session id reported: neither figure can be tied to the earlier ones",
+     [*hook("SessionStart"), init(PLUGIN, session_id="4a1b2c3d-0000-4000-8000-000000000001"),
+      result()], "finished", (0.01, 40), (None, None)),
+    ("timed out: unknown, as for any step", [*STARTED, result()], "timed_out", (0.01, 40),
+     (None, None)),
+    ("nothing began: nothing spent", [], "didnt_start", (0.01, 40), (0.0, 0)),
+]
+
+
+@pytest.mark.parametrize("name, records, session_state, prior, expected", GROWTH,
+                         ids=[row[0] for row in GROWTH])
+def test_a_resumed_session_is_charged_what_its_totals_grew_by(
+        tmp_path: Path, monkeypatch, name: str, records: list[dict], session_state: str,
+        prior: tuple, expected: tuple) -> None:
+    monkeypatch.setattr(claude, "run_session",
+                        lambda session: session_result(records, session_state))
+    request = step_request(tmp_path, resume_session_id=SESSION, prior_usd=prior[0],
+                           prior_tokens=prior[1])
+    outcome = agent_for(tmp_path, tmp_path / "bin" / "claude", plugin_dir=PLUGIN)(request)
+    cost, tokens = expected
+    assert outcome.cost_usd == (cost if cost is None else pytest.approx(cost))
+    assert outcome.tokens == tokens
+
+
+def test_a_fresh_step_is_charged_the_totals_as_reported(tmp_path: Path, monkeypatch) -> None:
+    # Only a resumed step subtracts anything: a new session's totals are its own.
+    records = [*STARTED, result(usage={"input_tokens": 500}, modelUsage={"m": {"inputTokens": 90}})]
+    monkeypatch.setattr(claude, "run_session", lambda session: session_result(records, "finished"))
+    outcome = agent_for(tmp_path, tmp_path / "bin" / "claude", plugin_dir=PLUGIN)(
+        step_request(tmp_path, prior_usd=0.01, prior_tokens=40))
+    assert (outcome.cost_usd, outcome.tokens) == (0.04, 500)
+
 
 
 # --- With the real loop ----------------------------------------------------------------------

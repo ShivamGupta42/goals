@@ -552,6 +552,29 @@ def test_the_pid_file_names_the_session_while_it_runs_and_is_removed_after(
     assert not pid_file.exists()  # removed once the session was over
 
 
+@pytest.mark.parametrize("ids, named", [
+    ({"session_id": LEFT}, LEFT),
+    ({"resume_id": "S-asked"}, "S-asked"),  # a resumed session goes on under the id it had
+    ({"session_id": LEFT, "resume_id": "S-asked"}, LEFT),
+    ({}, None),
+], ids=["new-id", "resumed", "both", "neither"])
+def test_the_pid_file_names_the_session_id_it_runs_under(tmp_path: Path, ids: dict,
+                                                         named: str | None) -> None:
+    # A pid file naming no session could never be trusted later: a resumed step's must
+    # name the session it resumed, the one its ledger step records.
+    pid_file = tmp_path / "logs" / "session.pid"
+    pid_file.parent.mkdir()
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(PEEK.format(python=sys.executable, pid_file=str(pid_file),
+                                  out=str(tmp_path / "peek.json"), init=INIT))
+    claude.chmod(0o755)
+
+    run_session(request(tmp_path, claude, pid_path=pid_file, **ids))
+
+    assert json.loads((tmp_path / "peek.json").read_text())["seen"]["session_id"] == named
+
+
 def test_the_pid_file_is_whole_before_it_takes_its_name(tmp_path: Path, monkeypatch) -> None:
     # Written to a temp file beside it, then renamed: a reader sees all of it or nothing.
     real, renamed = os.replace, []

@@ -211,6 +211,15 @@ class StepRequest:
     # True once you have asked the run to stop (the stop file is there). An agent may ask
     # it while its session runs, stop the session, and report the step as "stopped".
     should_stop: Callable[[], bool] = field(default=_never_stop, compare=False, repr=False)
+    # A step that delivers your reply to the session that asked resumes it: this is that
+    # session's id (then also `session_id`), and `prompt` is your reply. None: a new session.
+    resume_session_id: str | None = None
+    note: str | None = None  # added to the session's system prompt; None: nothing added
+    # For a resumed session, what the ledger charged for it so far (`ledger.session_spend`):
+    # its report covers the whole conversation, so the step is charged only what that grew
+    # by. None: not known, so the step is charged its whole allotment of that kind.
+    prior_usd: float | None = None
+    prior_tokens: int | None = None
 
 
 #: The agent: runs one step and says how it ended. Anything it raises ends the run.
