@@ -791,11 +791,15 @@ delivery is unproven live until a paid run** (see the probes at the end).
 ### `waiting.md`
 
 - Written in the run's own folder, beside its ledger (`runs/<run id>/waiting.md`), when
-  the run ends waiting on you. It says what is asked, in the engine's own brief
-  (`build_goal_brief(...).user_actions`: title, plain summary, why it matters, suggested
-  reply or command), the exact `--reply` command when the run would take it, otherwise
-  where to answer instead and why, and the `--resume` command with the options that are
-  not saved with the run.
+  the run ends waiting on you. It says what is asked: each question put to you that no
+  reply answers yet, in the words it was put to you (`open_questions` in
+  `src/goals/run_state.py`), then the brief's other items for you, such as a decision
+  (`other_asks`: title, plain summary, why it matters, and for a decision the brief's
+  suggested reply). It leaves out questions you already answered and the brief's notes to
+  the agent ("Ask the user to answer ..."). Then the exact `--reply` command when the run
+  would take it, otherwise that it cannot, why, and where to answer instead, and the
+  `--resume` command with the options that are not saved with the run. When the run cannot
+  take a reply, the report says so too, instead of pointing to `--reply`.
 - Written through a temp file and a rename, private to you (mode 0600), after the ledger
   is saved and while the lock is held. Sessions may not edit anything under `runs/`
   (the deny rules), and nothing secret goes in it: never the `--notify-cmd` command.

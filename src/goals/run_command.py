@@ -54,7 +54,6 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import goals
-from goals.brief import build_goal_brief
 from goals.checkpoint_workflows import HOST_SESSION_ENV_VARS
 from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
@@ -71,7 +70,7 @@ from goals.run_loop import (
     check_run_id,
     run_loop,
 )
-from goals.run_state import find_goal, one_line, reply_route
+from goals.run_state import find_goal, one_line, open_questions, other_asks, reply_route
 from goals.runner.claude import stop_group
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
@@ -1138,7 +1137,14 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
                      "run (a new --run-id) with a new cap.")
     elif can_go_on:
         command = resume_command(folder, goal_dir.name, run_id, options or RunOptions())
-        if code == EXIT_NEEDS_YOU:
+        route = _route(goal_dir, result.ledger) if code == EXIT_NEEDS_YOU else None
+        if route is not None and route.kind == "attended":
+            where = (f"claude --resume {route.session_id} in that folder" if route.session_id
+                     else "a session in that folder")
+            lines.append(f"The goal waits on you, but the run cannot take a reply: {route.why}. "
+                         f"Answer in an attended session ({where}, or in the project), then go "
+                         f"on with: {command}")
+        elif code == EXIT_NEEDS_YOU:
             lines.append("The goal waits on you. Answer with --reply as the file above says, or "
                          "answer it in an attended session in that folder (`goals check` shows "
                          f"the question), then go on with: {command}")
@@ -1154,6 +1160,15 @@ def end_report(result: RunResult, goal_dir: Path, folder: Path, run_id: str,
         lines.append("A run's limits are fixed when it starts: to go on, start a new run with "
                      "new limits.")
     return "\n".join(lines)
+
+
+def _route(goal_dir: Path, ledger: Ledger):
+    """Where a reply to the goal would go (`reply_route`), or None when that cannot be read:
+    the report must not fail on a read."""
+    try:
+        return reply_route(goal_dir, {r.session_id for r in ledger.records if r.session_id})
+    except Exception:  # noqa: BLE001 - the report must not fail on a read
+        return None
 
 
 def _under_a_cent_left(ledger: Ledger) -> bool:
@@ -1191,8 +1206,10 @@ def _command(folder: Path, how: list[str], goal_id: str, run_id: str,
 
 def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
                  options: RunOptions) -> str:
-    """What `waiting.md` says when a run ends waiting on you: what is asked, in the engine's
-    own words (`build_goal_brief(...).user_actions`), how to answer it, and how to go on.
+    """What `waiting.md` says when a run ends waiting on you: what is asked (each question in
+    the words it was put to you, then the brief's other items for you, leaving out the
+    questions you already answered and the brief's notes to the agent), how to answer it,
+    and how to go on.
 
     `--reply` is offered only where the run would take it (`run_state.reply_route`);
     otherwise it says why not and to answer in an attended session. The text the goal
@@ -1206,12 +1223,16 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
     lines = [f"# Run {run_id} waits on you", "",
              f"Goal {snapshot.goal_id}: {one_line(snapshot.objective)}", f"Folder: {folder}", "",
              "## What is asked", ""]
-    for action in build_goal_brief(snapshot).user_actions:
+    for question in open_questions(snapshot):  # in the words it was put to you
+        lines.append(f"- {one_line(question.question)}")
+        if question.detail:
+            lines.append(f"  {one_line(question.detail)}")
+    for action in other_asks(snapshot):
         lines.append(f"- {one_line(action.title)}: {one_line(action.plain_summary)}")
         if action.why_it_matters:
             lines.append(f"  Why it matters: {one_line(action.why_it_matters)}")
-        if action.suggested_reply:
-            lines.append(f"  Suggested reply or command: {one_line(action.suggested_reply)}")
+        if action.source == "decision" and action.suggested_reply:  # the brief's own advice
+            lines.append(f"  Suggested reply: {one_line(action.suggested_reply)}")
     lines += ["", "## How to answer", ""]
     if route.kind == "attended":
         where = (f"claude --resume {route.session_id} in {folder}" if route.session_id

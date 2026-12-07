@@ -34,6 +34,7 @@ from goals.models import (
     CheckpointStatus,
     Event,
     EventType,
+    GoalBriefAction,
     GoalSnapshot,
     GoalStatus,
     PhaseCheckpoint,
@@ -209,6 +210,36 @@ def answered_in(goal_dir: Path) -> list[AnsweredQuestion]:
     return answered_questions(EventStore(goal_dir).snapshot())
 
 
+@dataclass(frozen=True)
+class OpenQuestion:
+    """A question put to the person that no recorded reply answers yet."""
+
+    phase_id: str
+    checkpoint_id: str
+    question: str  # its title, as put to the person
+    detail: str  # what was put to them with it, when anything was
+    asked_session: str  # the session that asked, as the engine stamped it ("" when unknown)
+
+
+def open_questions(snapshot: GoalSnapshot) -> list[OpenQuestion]:
+    """The checkpoints put to the person (`checkpoint_is_asked`), in any phase, that no reply
+    recorded since answers (`replies_since_asked`), as the reply hook sees them."""
+    return [OpenQuestion(phase.phase_id, checkpoint.checkpoint_id,
+                         checkpoint.title or checkpoint.checkpoint_id,
+                         checkpoint.asked_summary or checkpoint.summary,
+                         checkpoint.asked_session)
+            for phase in snapshot.phases for checkpoint in phase.checkpoints
+            if checkpoint_is_asked(checkpoint) and not replies_since_asked(snapshot, checkpoint)]
+
+
+def other_asks(snapshot: GoalSnapshot) -> list[GoalBriefAction]:
+    """The brief's items for the person that are not questions put to them (a decision, a
+    review that needs them), with the questions they already answered left out."""
+    answered = answered_questions(snapshot)
+    brief = build_goal_brief(_as_if_closed(snapshot, answered) if answered else snapshot)
+    return [action for action in brief.user_actions if action.source != "checkpoint"]
+
+
 def _as_if_closed(snapshot: GoalSnapshot, answered: list[AnsweredQuestion]) -> GoalSnapshot:
     """A copy of the goal with the answered questions no longer put to the person: still
     open and required as they were, so their phase still waits on the agent to close them."""
@@ -256,11 +287,10 @@ def reply_route(goal_dir: Path, sessions: Collection[str]) -> ReplyRoute:
       `session_id` and `why` name an asking session only when its id is a UUID.
     """
     snapshot = EventStore(goal_dir).snapshot()
-    open_ = [checkpoint for phase in snapshot.phases for checkpoint in phase.checkpoints
-             if checkpoint_is_asked(checkpoint) and not replies_since_asked(snapshot, checkpoint)]
+    open_ = open_questions(snapshot)
     if not open_:
         return ReplyRoute("fresh", None)
-    asked = sorted({checkpoint.asked_session for checkpoint in open_})
+    asked = sorted({question.asked_session for question in open_})
     if len(asked) > 1:
         named = ", ".join(_shown_id(name) or ("one whose id is not a UUID" if name else "unknown")
                           for name in asked)
