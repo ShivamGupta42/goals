@@ -26,6 +26,8 @@ from goals.runner.claude import (
 
 #: The folder holding the `goals` package, for a child process.
 SRC = Path(starter.__file__).resolve().parents[2]
+#: The session id the sessions these tests leave running were started with.
+LEFT = "S-left"
 
 INIT = {"type": "system", "subtype": "init", "session_id": "S-1", "model": "claude-haiku-5-5",
         "claude_code_version": "2.1.331"}
@@ -537,10 +539,11 @@ def test_the_pid_file_names_the_session_while_it_runs_and_is_removed_after(
                                   out=str(tmp_path / "peek.json"), init=INIT))
     claude.chmod(0o755)
 
-    run_session(request(tmp_path, claude, pid_path=pid_file))
+    run_session(request(tmp_path, claude, pid_path=pid_file, session_id=LEFT))
 
     peek = json.loads((tmp_path / "peek.json").read_text())
-    assert set(peek["seen"]) == {"pid", "pgid", "started"}
+    assert set(peek["seen"]) == {"pid", "pgid", "started", "session_id"}
+    assert peek["seen"]["session_id"] == LEFT
     assert peek["seen"]["pid"] == peek["seen"]["pgid"] == peek["me"] == peek["group"]
     assert isinstance(peek["seen"]["started"], str) and peek["seen"]["started"]
     assert peek["leftovers"] == []  # written through a temp file that is gone once renamed
@@ -558,7 +561,7 @@ def test_the_pid_file_is_whole_before_it_takes_its_name(tmp_path: Path, monkeypa
 
     monkeypatch.setattr(starter.os, "replace", replace)
     pid_file = tmp_path / "session.pid"
-    starter.write_pid_file(pid_file, os.getpid())
+    starter.write_pid_file(pid_file, os.getpid(), LEFT)
     ((destination, existed, record),) = renamed
     assert (destination, existed) == (pid_file, False)
     assert record == json.loads(pid_file.read_text())
@@ -570,7 +573,7 @@ def test_a_session_whose_pid_file_cannot_be_written_is_stopped(tmp_path: Path,
     claude = stoppable_claude(tmp_path)
     named = []
 
-    def cannot_write(path: Path, pid: int) -> None:
+    def cannot_write(path: Path, pid: int, session_id: str | None) -> None:
         named.append(pid)
         raise OSError("no space left on device")
 
@@ -597,7 +600,8 @@ folder = Path(sys.argv[1])
 run_session(SessionRequest(
     prompt="p", cwd=folder, model=None, plugin_dir=folder, add_dir=folder, allowed_tools=["Read"],
     budget_usd=1.0, timeout_seconds=120, log_path=folder / "session.jsonl",
-    claude_bin=str(folder / "bin" / "claude"), pid_path=folder / "session.pid"))
+    claude_bin=str(folder / "bin" / "claude"), pid_path=folder / "session.pid",
+    session_id="S-left"))
 """
 
 
@@ -663,7 +667,7 @@ def test_a_session_left_by_a_killed_runner_is_stopped_from_its_pid_file(leave_ru
     pid_file, session = leave_running(ignored)
     os.kill(session, 0)  # still running after its runner died
 
-    said = stop_leftover(pid_file)
+    said = stop_leftover(pid_file, LEFT)
 
     assert said is not None and str(session) in said and "stopped" in said
     assert gone(session)
@@ -671,15 +675,16 @@ def test_a_session_left_by_a_killed_runner_is_stopped_from_its_pid_file(leave_ru
 
 
 def test_no_pid_file_means_nothing_to_stop(tmp_path: Path) -> None:
-    assert stop_leftover(tmp_path / "session.pid") is None
+    assert stop_leftover(tmp_path / "session.pid", LEFT) is None
 
 
 def test_a_pid_file_whose_session_already_ended_is_cleared(tmp_path: Path) -> None:
     ended = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     ended.wait()
     pid_file = tmp_path / "session.pid"
-    pid_file.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x"}))
-    said = stop_leftover(pid_file)
+    pid_file.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x",
+                                    "session_id": LEFT}))
+    said = stop_leftover(pid_file, LEFT)
     assert said is not None and str(ended.pid) in said and "ended" in said
     assert not pid_file.exists()
 
@@ -704,7 +709,7 @@ def start_leader(tmp_path: Path) -> tuple[subprocess.Popen, Path, int]:
     leader = subprocess.Popen([sys.executable, "-c", LEADER, str(tmp_path)],
                               start_new_session=True)
     pid_file = tmp_path / "session.pid"
-    starter.write_pid_file(pid_file, leader.pid)  # while it runs, as run_session does
+    starter.write_pid_file(pid_file, leader.pid, LEFT)  # while it runs, as run_session does
     wait_for(tmp_path / "helper.pid")
     helper = int((tmp_path / "helper.pid").read_text())
     (tmp_path / "go").write_text("")
@@ -723,7 +728,7 @@ def test_a_session_whose_own_process_is_gone_but_whose_group_lives_needs_a_perso
     try:
         leader.wait(timeout=30)  # reaped: its pid is gone, its helper runs on in its group
         with pytest.raises(RuntimeError) as raised:
-            stop_leftover(pid_file)
+            stop_leftover(pid_file, LEFT)
         assert str(leader.pid) in str(raised.value)
         assert [sent for sent in signals_sent if sent[1] != 0] == []  # nothing signalled
         assert pid_file.exists()  # kept for the person
@@ -736,7 +741,7 @@ def test_a_session_whose_own_process_is_unreaped_has_its_group_stopped(tmp_path:
     # Ended but not reaped (a zombie): ps still gives its start time, which must match.
     leader, pid_file, helper = start_leader(tmp_path)
     try:
-        said = stop_leftover(pid_file)
+        said = stop_leftover(pid_file, LEFT)
         assert said is not None and str(leader.pid) in said
         assert gone(helper)
         assert not pid_file.exists()
@@ -751,7 +756,7 @@ def test_an_unreaped_process_with_another_start_time_is_left_alone(tmp_path: Pat
     try:
         record = json.loads(pid_file.read_text())
         pid_file.write_text(json.dumps({**record, "started": "Thu Jan  1 00:00:00 1970"}))
-        said = stop_leftover(pid_file)
+        said = stop_leftover(pid_file, LEFT)
         assert said is not None and "left alone" in said
         assert [sent for sent in signals_sent if sent[1] != 0] == []
         os.kill(helper, 0)
@@ -775,10 +780,10 @@ def test_a_session_ended_but_not_yet_reaped_counts_as_gone(tmp_path: Path,
     # Its parent (this test) is alive and does not reap it, as a container's first
     # process may never do: after the signal it stays as a zombie.
     pid_file = tmp_path / "session.pid"
-    starter.write_pid_file(pid_file, other_process.pid)
+    starter.write_pid_file(pid_file, other_process.pid, LEFT)
     started = time.monotonic()
 
-    said = stop_leftover(pid_file)
+    said = stop_leftover(pid_file, LEFT)
 
     assert said is not None and "stopped" in said
     assert time.monotonic() - started < 3  # not the wait for SIGKILL
@@ -807,16 +812,22 @@ def refused_records(live: int, in_my_group: int) -> list[tuple[str, dict]]:
     started = starter.process_start(live)
     mine = os.getpgrp()
     return [
-        ("pid 1", {"pid": 1, "pgid": 1, "started": started}),
-        ("pid not leading the group", {"pid": live, "pgid": in_my_group, "started": started}),
+        ("pid 1", {"pid": 1, "pgid": 1, "started": started, "session_id": LEFT}),
+        ("pid not leading the group", {"pid": live, "pgid": in_my_group, "started": started,
+                                       "session_id": LEFT}),
         ("this runner's own group", {"pid": mine, "pgid": mine,
-                                     "started": starter.process_start(mine)}),
-        ("no start time", {"pid": live, "pgid": live, "started": None}),
+                                     "started": starter.process_start(mine),
+                                     "session_id": LEFT}),
+        ("no start time", {"pid": live, "pgid": live, "started": None, "session_id": LEFT}),
+        ("another session's id", {"pid": live, "pgid": live, "started": started,
+                                  "session_id": "S-other"}),
+        ("no session id", {"pid": live, "pgid": live, "started": started, "session_id": None}),
     ]
 
 
-@pytest.mark.parametrize("case", range(4),
-                         ids=["pid-1", "pid-not-pgid", "own-group", "no-start-time"])
+@pytest.mark.parametrize("case", range(6),
+                         ids=["pid-1", "pid-not-pgid", "own-group", "no-start-time",
+                              "another-session-id", "no-session-id"])
 def test_a_pid_file_that_could_name_the_wrong_group_is_refused_and_nothing_is_signalled(
         tmp_path: Path, other_process, signals_sent, case: int) -> None:
     helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -825,7 +836,7 @@ def test_a_pid_file_that_could_name_the_wrong_group_is_refused_and_nothing_is_si
         pid_file = tmp_path / "session.pid"
         pid_file.write_text(json.dumps(record))
         with pytest.raises(ValueError):
-            stop_leftover(pid_file)
+            stop_leftover(pid_file, LEFT)
         assert signals_sent == []
         assert pid_file.exists()  # kept for the person to look at
         assert other_process.poll() is None and helper.poll() is None
@@ -839,9 +850,9 @@ def test_a_pid_now_used_by_a_process_with_another_start_time_is_left_alone(
     pid = other_process.pid
     pid_file = tmp_path / "session.pid"
     pid_file.write_text(json.dumps({"pid": pid, "pgid": pid,
-                                    "started": "Thu Jan  1 00:00:00 1970"}))
+                                    "started": "Thu Jan  1 00:00:00 1970", "session_id": LEFT}))
 
-    said = stop_leftover(pid_file)
+    said = stop_leftover(pid_file, LEFT)
 
     assert said is not None and "left alone" in said
     assert signals_sent == []
@@ -856,9 +867,10 @@ def test_a_pid_now_used_by_a_process_in_another_group_is_left_alone(tmp_path: Pa
     try:
         pid_file = tmp_path / "session.pid"
         pid_file.write_text(json.dumps({"pid": helper.pid, "pgid": helper.pid,
-                                        "started": starter.process_start(helper.pid)}))
+                                        "started": starter.process_start(helper.pid),
+                                        "session_id": LEFT}))
 
-        said = stop_leftover(pid_file)
+        said = stop_leftover(pid_file, LEFT)
 
         assert said is not None and "left alone" in said
         assert signals_sent == []
@@ -873,27 +885,34 @@ def test_a_start_time_that_cannot_be_read_again_leaves_the_session_and_the_file(
         tmp_path: Path, other_process, monkeypatch, signals_sent) -> None:
     pid = other_process.pid
     pid_file = tmp_path / "session.pid"
-    pid_file.write_text(json.dumps({"pid": pid, "pgid": pid, "started": "recorded"}))
+    pid_file.write_text(json.dumps({"pid": pid, "pgid": pid, "started": "recorded",
+                                    "session_id": LEFT}))
     monkeypatch.setattr(starter, "process_start", lambda pid: None)
     with pytest.raises(RuntimeError):
-        stop_leftover(pid_file)
+        stop_leftover(pid_file, LEFT)
     assert signals_sent == []
     assert other_process.poll() is None
     assert pid_file.exists()  # kept for the person to look at
 
 
 @pytest.mark.parametrize("text", [
-    "", "not json", "[]", '{"pid": 5}', '{"pid": "5", "pgid": 5, "started": null}',
-    '{"pid": true, "pgid": 5, "started": null}', '{"pid": 0, "pgid": 5, "started": null}',
-    '{"pid": 5, "pgid": 5, "started": 7}', '{"pid": 5, "pgid": 5, "started": null, "x": 1}',
-    '{"pid": 2147483648, "pgid": 2147483648, "started": "x"}',
+    "", "not json", "[]", '{"pid": 5}',
+    '{"pid": "5", "pgid": 5, "started": "x", "session_id": "S-left"}',
+    '{"pid": true, "pgid": 5, "started": "x", "session_id": "S-left"}',
+    '{"pid": 0, "pgid": 5, "started": "x", "session_id": "S-left"}',
+    '{"pid": 5, "pgid": 5, "started": 7, "session_id": "S-left"}',
+    '{"pid": 5, "pgid": 5, "started": "x", "session_id": 7}',
+    '{"pid": 5, "pgid": 5, "started": "x", "session_id": "S-left", "x": 1}',
+    '{"pid": 2147483648, "pgid": 2147483648, "started": "x", "session_id": "S-left"}',
+    '{"pid": 5, "pgid": 5, "started": "x"}',
 ], ids=["empty", "not-json", "a-list", "keys-missing", "pid-text", "pid-bool", "pid-0",
-        "start-not-text", "a-key-too-many", "pid-past-the-largest"])
+        "start-not-text", "session-id-not-text", "a-key-too-many", "pid-past-the-largest",
+        "no-session-id-key"])
 def test_a_pid_file_that_is_not_a_pid_record_is_refused_and_kept(tmp_path: Path, signals_sent,
                                                                  text: str) -> None:
     pid_file = tmp_path / "session.pid"
     pid_file.write_text(text)
     with pytest.raises(ValueError):
-        stop_leftover(pid_file)
+        stop_leftover(pid_file, LEFT)
     assert signals_sent == []
     assert pid_file.exists()

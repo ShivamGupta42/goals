@@ -29,7 +29,14 @@ from goals.run_claude import (
 from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, StepRequest, run_loop
 from goals.runner import claude
 from goals.runner.decide import StepOutcome
-from goals.runner.ledger import Caps, load_ledger
+from goals.runner.ledger import (
+    Caps,
+    Ledger,
+    close_step,
+    load_ledger,
+    save_ledger,
+    start_step,
+)
 from goals.runner.stop import STOP_NAME
 from goals.runtime import create_goal
 
@@ -557,7 +564,7 @@ def test_a_session_left_running_by_a_killed_loop_is_stopped_before_its_step_is_c
         stopped_before_charging = []
 
         def recover(step, log_folder: Path) -> str | None:
-            said = stop_leftover_session(log_folder)
+            said = stop_leftover_session(log_folder, step.session_id)
             stopped_before_charging.append(
                 (gone(session, 0.5), load_ledger(runs(folder) / "r1" / LEDGER_NAME)
                  .open_step() is not None))
@@ -582,7 +589,7 @@ def test_a_session_left_running_by_a_killed_loop_is_stopped_before_its_step_is_c
 
 
 def test_stop_leftover_session_with_no_pid_file_does_nothing(tmp_path: Path) -> None:
-    assert stop_leftover_session(tmp_path) is None
+    assert stop_leftover_session(tmp_path, SESSION) is None
     assert stop_leftover_sessions(tmp_path) is None
 
 
@@ -627,18 +634,191 @@ def test_a_session_left_by_one_run_is_stopped_before_another_runs_first_step(
     assert "r1 step-0001" in r2.ledger.stop_reason  # kept in r2's own ledger
 
 
-def test_stop_leftover_sessions_stops_what_it_can_and_then_refuses(tmp_path: Path) -> None:
+# --- The clean-up trusts a pid file only where a ledger shows a step open ---------------------
+
+LIVE_ID, OTHER_ID = "4a1e0c9b-2d3f-4e5a-8b7c-1f0e9d8c7b6a", "5b2f1d0c-3e4a-4f6b-9c8d-2a1f0e9d8c7b"
+
+
+@pytest.fixture
+def signals_sent():
+    """Every (group, signal) asked for while it is in place; none is sent. It puts the real
+    os.killpg back itself: the autouse fixtures make monkeypatch first, so monkeypatch
+    would undo it only after other fixtures have tried to clean up."""
+    sent: list[tuple[int, int]] = []
+    real = os.killpg
+    os.killpg = lambda pgid, sig: sent.append((pgid, int(sig)))
+    try:
+        yield sent
+    finally:
+        os.killpg = real
+
+
+def real_signals(sent: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    return [item for item in sent if item[1] != 0]
+
+
+@pytest.fixture
+def live_session():
+    """A live process in a group of its own, standing for a session left running."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                            start_new_session=True)
+    yield proc
+    kill_group(proc.pid)
+    proc.wait()
+
+
+def a_run(runs_folder: Path, run_id: str, *, open_step: bool, session_id: str = LIVE_ID) -> Path:
+    """A run whose ledger has one step, open or closed; gives the step's log folder."""
+    ledger = start_step(Ledger(caps=Caps(money_usd=5.0)), session_id=session_id, phase_id=None,
+                        started_at="t", allotment_usd=1.0)
+    if not open_step:
+        ledger = close_step(ledger, result="ok", cost_usd=0.1, tokens=1, seconds=1.0)
+    save_ledger(ledger, runs_folder / run_id / LEDGER_NAME)
+    step = runs_folder / run_id / "step-0001"
+    step.mkdir()
+    return step
+
+
+def name_it(step: Path, proc: subprocess.Popen, session_id: str = LIVE_ID) -> Path:
+    pid_file = step / "session.pid"
+    claude.write_pid_file(pid_file, proc.pid, session_id)
+    return pid_file
+
+
+def test_the_open_steps_session_is_stopped(tmp_path: Path, live_session) -> None:
+    pid_file = name_it(a_run(tmp_path, "r1", open_step=True), live_session)
+    said = stop_leftover_sessions(tmp_path)
+    assert said is not None and "r1 step-0001" in said and "stopped" in said
+    assert live_session.wait(timeout=10) is not None
+    assert not pid_file.exists()
+
+
+IGNORED = [
+    # name, how the pid file comes to be where it is
+    ("a step the ledger shows closed", "closed"),
+    ("a run with no ledger", "no ledger"),
+    ("a run whose ledger cannot be loaded", "damaged ledger"),
+    ("a step other than the open one", "other step"),
+    ("a run folder that is a symlink", "linked run"),
+]
+
+
+@pytest.mark.parametrize("name, how", IGNORED, ids=[row[0] for row in IGNORED])
+def test_a_pid_file_no_open_step_vouches_for_is_ignored_and_named(
+        tmp_path: Path, live_session, signals_sent, name: str, how: str) -> None:
+    runs_folder = tmp_path / "runs"
+    runs_folder.mkdir()
+    if how == "linked run":
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        pid_file = name_it(a_run(elsewhere, "r1", open_step=True), live_session)
+        (runs_folder / "r1").symlink_to(elsewhere / "r1")
+    else:
+        step = a_run(runs_folder, "r1", open_step=how != "closed")
+        if how == "other step":
+            step = step.parent / "step-0007"
+            step.mkdir()
+        pid_file = name_it(step, live_session)
+        if how == "no ledger":
+            (runs_folder / "r1" / LEDGER_NAME).unlink()
+        if how == "damaged ledger":
+            (runs_folder / "r1" / LEDGER_NAME).write_text("not a ledger")
+
+    said = stop_leftover_sessions(runs_folder)
+
+    assert said is not None and "r1" in said
+    assert real_signals(signals_sent) == []
+    assert live_session.poll() is None
+    assert pid_file.exists()  # not touched
+
+
+def test_pid_files_left_in_closed_steps_are_named_but_do_not_stop_a_start(tmp_path: Path,
+                                                                          signals_sent) -> None:
+    step = a_run(tmp_path, "r1", open_step=False)
+    (step / "session.pid").write_text("anything at all")
+    said = stop_leftover_sessions(tmp_path)  # no error: nothing open can be running
+    assert said is not None and "r1 step-0001" in said and "ignored" in said
+    assert signals_sent == []
+
+
+REFUSED = [
+    # name, what is wrong with the open step's pid file
+    ("another session's id", "session id"),
+    ("the pid file a symlink", "linked file"),
+    ("the step folder a symlink", "linked step"),
+    ("the pid file writable by others", "mode"),
+    ("the pid file owned by someone else", "owner"),
+    ("the pid file not a regular file", "a folder"),
+]
+
+
+@pytest.mark.parametrize("name, how", REFUSED, ids=[row[0] for row in REFUSED])
+def test_an_open_steps_pid_file_that_fails_a_check_stops_the_start_and_nothing_is_signalled(
+        tmp_path: Path, live_session, signals_sent, monkeypatch, name: str, how: str) -> None:
+    # The open step is the one whose session may still run: a person must look.
+    runs_folder = tmp_path / "runs"
+    runs_folder.mkdir()
+    step = a_run(runs_folder, "r1", open_step=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if how == "session id":
+        pid_file = name_it(step, live_session, OTHER_ID)
+    elif how == "linked file":
+        pid_file = step / "session.pid"
+        pid_file.symlink_to(name_it(elsewhere, live_session))
+    elif how == "linked step":
+        name_it(elsewhere, live_session)
+        step.rmdir()
+        step.symlink_to(elsewhere)
+        pid_file = step / "session.pid"
+    elif how == "mode":
+        pid_file = name_it(step, live_session)
+        pid_file.chmod(0o666)
+    elif how == "owner":
+        pid_file = name_it(step, live_session)
+        real_uid = os.getuid()
+        monkeypatch.setattr(run_claude.os, "getuid", lambda: real_uid + 1)
+    else:
+        pid_file = step / "session.pid"
+        pid_file.mkdir()
+
+    with pytest.raises(RuntimeError) as raised:
+        stop_leftover_sessions(runs_folder)
+
+    assert "r1 step-0001" in str(raised.value)
+    assert real_signals(signals_sent) == []
+    assert live_session.poll() is None
+    assert os.path.lexists(pid_file)  # kept for the person
+
+
+def test_stop_leftover_sessions_deals_with_what_it_can_then_refuses(tmp_path: Path) -> None:
     ended = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
     ended.wait()
-    good = tmp_path / "r1" / "step-0001" / "session.pid"
-    bad = tmp_path / "r2" / "step-0004" / "session.pid"
-    for path in (good, bad):
-        path.parent.mkdir(parents=True)
-    good.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x"}))
+    good = a_run(tmp_path, "r1", open_step=True) / "session.pid"
+    good.write_text(json.dumps({"pid": ended.pid, "pgid": ended.pid, "started": "x",
+                                "session_id": LIVE_ID}))
+    good.chmod(0o600)
+    bad = a_run(tmp_path, "r2", open_step=True) / "session.pid"
     bad.write_text("not a pid record")
+    bad.chmod(0o600)
 
     with pytest.raises(RuntimeError) as raised:
         stop_leftover_sessions(tmp_path)
 
-    assert "r2 step-0004" in str(raised.value) and "r1 step-0001" in str(raised.value)
+    assert "r2 step-0001" in str(raised.value) and "r1 step-0001" in str(raised.value)
     assert not good.exists() and bad.exists()  # dealt with; kept for a person
+
+
+def test_stop_leftover_session_checks_the_same_things_for_one_step(tmp_path: Path,
+                                                                  live_session,
+                                                                  signals_sent) -> None:
+    step = a_run(tmp_path, "r1", open_step=True)
+    name_it(step, live_session)
+    with pytest.raises(ValueError):
+        stop_leftover_session(step, OTHER_ID)  # not the session the step started
+    linked = tmp_path / "linked-step"
+    linked.symlink_to(step)
+    with pytest.raises(ValueError):
+        stop_leftover_session(linked, LIVE_ID)
+    assert real_signals(signals_sent) == []
+    assert live_session.poll() is None

@@ -33,15 +33,17 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import uuid
 from collections.abc import Mapping, Sequence
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 
-from goals.run_loop import Agent, StepRequest
+from goals.run_loop import LEDGER_NAME, Agent, StepRequest
 from goals.run_state import step_state
 from goals.runner import claude
 from goals.runner.decide import StepOutcome
+from goals.runner.ledger import StepRecord, load_ledger
 
 #: The plugin's name, as `.claude-plugin/plugin.json` gives it and a session's start
 #: record lists it.
@@ -118,45 +120,126 @@ def claude_agent(
     return run_step
 
 
-def stop_leftover_session(log_folder: Path) -> str | None:
+def stop_leftover_session(log_folder: Path, session_id: str) -> str | None:
     """Stop the session a step's pid file names, if a run that died left it running.
 
-    For `run_loop(recover=...)`. None when the step left no pid file (its session had
-    ended, or never started). Otherwise a sentence saying what was found and done. Only
-    a process whose pid is alive, still leads the session's process group and started
-    at the time recorded is stopped (SIGTERM, then SIGKILL, to its whole group). Raises
-    ValueError for a pid file that is not one, and RuntimeError when the session may
-    still run but cannot be checked or stopped; see `runner.claude.stop_leftover`.
+    For `run_loop(recover=lambda step, folder: stop_leftover_session(folder,
+    step.session_id))`; `stop_leftover_sessions` does the same for every run of the goal.
+    None when the step left no pid file. The step's folder and the run's folder above
+    it must not be symlinks, and the pid file must pass `_check_pid_file`; then
+    `runner.claude.stop_leftover` decides, with `session_id` as the session expected
+    there. ValueError for a file or record that is refused, RuntimeError when the
+    session may still run but cannot be checked or stopped; nothing is signalled then.
     """
-    return claude.stop_leftover(Path(log_folder) / PID_FILE)
+    folder = Path(log_folder)
+    for path in (folder.parent, folder):
+        if os.path.islink(path):
+            raise ValueError(f"{path} is a symlink, so a pid file under it is not trusted; "
+                             "nothing was signalled. Check by hand, then remove it")
+    pid_file = folder / PID_FILE
+    if not _check_pid_file(pid_file):
+        return None
+    return claude.stop_leftover(pid_file, session_id)
 
 
 def stop_leftover_sessions(runs_folder: Path) -> str | None:
-    """Stop every session that any run of a goal left running, from all its pid files.
+    """Stop the sessions runs of a goal that died left running, for `run_loop(cleanup=...)`.
 
-    For `run_loop(cleanup=...)`, which calls it with the goal's `runs/` folder before
-    any ledger is read, so a session left by a run that died is stopped whatever run id
-    starts next. Every `<run>/step-*/session.pid` under it is handed to
-    `stop_leftover_session`'s check. None when there is none; otherwise what was found
-    and done for each. When any of them cannot be dealt with (a file refused, a group
-    that needs a person), the others are still dealt with, and then RuntimeError names
-    them all: the run must not start while a session may still run.
+    The loop calls it with the goal's `runs/` folder before any ledger is read, so a
+    session left by a run that died is stopped whatever run id starts next. A pid file
+    sits where a session could edit it, so it is trusted only where a run's ledger shows
+    a step started and never closed, and only for that step's session id:
+
+    - Each run folder (not a symlink) with a ledger that loads: its open step's
+      `session.pid`, if there is one, is checked as in `stop_leftover_session`. When it
+      fails a check, or `runner.claude.stop_leftover` refuses it, the start is refused
+      after the others are dealt with (RuntimeError naming them all): the session it
+      should name may still be running, and a person must look.
+    - Anything else is skipped and named in the returned note, never acted on: a run
+      folder that is a symlink, a ledger that is missing, a symlink or cannot be loaded,
+      and a pid file in a step the ledger does not show open.
+
+    These checks are defence in depth, not a sandbox: the command must deny the session
+    any write under `runs/`. None when there is nothing to say.
     """
+    runs = Path(runs_folder)
+    if os.path.islink(runs):
+        raise RuntimeError(f"{runs} is a symlink, so nothing under it is trusted; check it by "
+                           "hand")
+    try:
+        entries = sorted(runs.iterdir())
+    except FileNotFoundError:
+        return None
     said, refused = [], []
-    for pid_file in sorted(Path(runs_folder).glob(f"*/step-*/{PID_FILE}")):
-        where = f"{pid_file.parent.parent.name} {pid_file.parent.name}"
+    for run_dir in entries:
+        if os.path.islink(run_dir):
+            said.append(f"{run_dir.name}: skipped, its folder is a symlink")
+            continue
+        if not run_dir.is_dir():
+            continue  # the lock, the stop file
+        pid_files = sorted(run_dir.glob(f"step-*/{PID_FILE}"))
+        step, problem = _open_step(run_dir)
+        if problem:
+            ignored = f" ({len(pid_files)} pid files ignored)" if pid_files else ""
+            if pid_files or "no ledger" not in problem:
+                said.append(f"{run_dir.name}: skipped, {problem}{ignored}")
+            continue
+        expected = run_dir / f"step-{step.number:04d}" / PID_FILE if step else None
+        for pid_file in pid_files:
+            if pid_file != expected:
+                said.append(f"{run_dir.name} {pid_file.parent.name}: pid file ignored, the "
+                            "ledger shows no step open there")
+        if expected is None:
+            continue
+        where = f"{run_dir.name} {expected.parent.name}"
         try:
-            note = claude.stop_leftover(pid_file)
+            note = stop_leftover_session(expected.parent, step.session_id)
         except (ValueError, RuntimeError, OSError) as exc:
             refused.append(f"{where}: {exc}")
             continue
         if note:
             said.append(f"{where}: {note}")
     if refused:
-        done = f" (dealt with: {'; '.join(said)})" if said else ""
+        done = f" (also: {'; '.join(said)})" if said else ""
         raise RuntimeError(f"a session an earlier run left may still run, and needs a person: "
                            f"{'; '.join(refused)}{done}")
     return "; ".join(said) or None
+
+
+def _open_step(run_dir: Path) -> tuple[StepRecord | None, str | None]:
+    """The step the run's ledger shows started and never closed (or None), or why the ledger
+    cannot be used. A ledger is never guessed at."""
+    ledger_path = run_dir / LEDGER_NAME
+    if os.path.islink(ledger_path):
+        return None, "its ledger is a symlink"
+    if not ledger_path.exists():
+        return None, "no ledger"
+    try:
+        ledger = load_ledger(ledger_path)
+    except (ValueError, OSError, RecursionError) as exc:
+        return None, f"its ledger cannot be loaded ({type(exc).__name__})"
+    return ledger.open_step(), None
+
+
+def _check_pid_file(pid_file: Path) -> bool:
+    """False when there is no pid file. ValueError unless it is a regular file, not a
+    symlink, owned by this user, and writable by no one else."""
+    try:
+        info = os.lstat(pid_file)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        why = "it is a symlink"
+    elif not stat.S_ISREG(info.st_mode):
+        why = "it is not a regular file"
+    elif info.st_uid != os.getuid():
+        why = "it is owned by another user"
+    elif info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        why = "others may write to it"
+    else:
+        return True
+    raise ValueError(f"{pid_file} is not trusted ({why}); nothing was signalled. Check by hand "
+                     "whether a session from that step still runs, then remove it")
 
 
 def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:

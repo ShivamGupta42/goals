@@ -102,7 +102,7 @@ own checkout even when another `goals` is installed.
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
 | Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two |
-| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record's pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
+| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
@@ -410,10 +410,21 @@ counts).
 **A session left running.** A loop that is killed hard leaves its session running in
 its own process group, and its pid file in place. Pass
 `cleanup=stop_leftover_sessions` to `run_loop`: every start on the goal, whatever its
-run id, then looks at every run's `step-*/session.pid` before it reads a ledger
-(`recover=lambda step, folder: stop_leftover_session(folder)` does the same for this
-run's open step only). A pid file is acted on only when its pid and group are the same
-number above 1, not this process's own group, and it holds a start time:
+run id, then looks for such sessions before it reads its own ledger. A pid file sits
+where a session could edit it, so it is trusted only this far:
+
+- Only the step a run's ledger shows started and never closed is looked at, and only
+  its own `session.pid`. A pid file anywhere else (a closed step, a run with no ledger,
+  a ledger that is a symlink or cannot be loaded, a run folder that is a symlink) is
+  never acted on; it is named in the note the run keeps.
+- The step's folder and the run's folder must not be symlinks; the pid file must be a
+  regular file owned by this user that no one else may write to.
+- The record's session id must be the one the ledger gave that step, its pid and
+  group the same number above 1, not this process's own group, and it must hold the
+  start time `ps` gave when it was written.
+
+(`recover=lambda step, folder: stop_leftover_session(folder, step.session_id)` does the
+same for the open step of the run being resumed only.) Then:
 
 | What the pid file names | What happens |
 |---|---|
@@ -422,9 +433,9 @@ number above 1, not this process's own group, and it holds a start time:
 | a pid that is gone, with no process left in its group | it had ended; the file is removed |
 
 **Needs a person** (exit 5, nothing charged or signalled, the pid file kept for you):
-a pid file that is damaged or fails the checks above; a pid whose start time cannot
-be read again; and a session whose own process is gone while its group still has
-processes. Nothing ties those to the session any more, and the pid file sits where a
+an open step's pid file that is damaged or fails the checks above (the session it
+should name may still be running); a pid whose start time cannot be read again; and a
+session whose own process is gone while its group still has processes. Nothing ties those to the session any more, and the pid file sits where a
 session could have edited it, so the run does not guess: look at the group it names,
 stop what belongs to the session, then remove the file.
 
@@ -488,8 +499,10 @@ only):
 - Install SIGTERM and SIGHUP handlers that take the Ctrl-C path (raise
   `KeyboardInterrupt`), so a loop told to end stops its session on the way out instead
   of leaving it running.
-- Deny the capped session writes under the goal's `runs/` folder: its ledger, the
+- Deny the capped session any write under the goal's `runs/` folder: its ledgers, the
   lock, the stop file and the pid files are what the run charges, stops and trusts.
+  That is the real fix; the clean-up's checks above are defence in depth, not a
+  sandbox.
 - Charge a step that resumes a session (to deliver your reply) what the session's
   totals grew by, not the totals, which include the earlier runs.
 
@@ -561,7 +574,7 @@ its session, but nothing starts the loop with that agent yet.
 | Judge | `bench/run.py` | `judge`, `recheck`, `CHECKS`, `verdict`, `runner_faults` |
 | Report | `bench/report.py` | `main`, `render` |
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending`, `stop_leftover` |
-| Claude Code agent | `src/goals/run_claude.py` | `claude_agent`, `step_outcome`, `stop_leftover_sessions`, `stop_leftover_session` |
+| Claude Code agent | `src/goals/run_claude.py` | `claude_agent`, `step_outcome`, `stop_leftover_sessions`, `stop_leftover_session`, `_check_pid_file` |
 | Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
 | Decision core | `src/goals/runner/decide.py` | `decide`, `after_step` (`close_with_outcome`, `count_progress`), `Decision` |
 | Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |

@@ -12,8 +12,8 @@ Two things only an unattended run asks for (the bench asks for neither):
 - `should_stop`, asked every `poll_seconds` while the session runs. Once it says
   yes, the session's group gets SIGINT first, then SIGTERM, then SIGKILL, and the
   session ends as `stopped`. The clock's path keeps its own two signals.
-- `pid_path`, a small file naming the session: its pid, its process group and its
-  start time as `ps` prints it. It is written (through a temp file and a rename)
+- `pid_path`, a small file naming the session: its pid, its process group, its start
+  time as `ps` prints it, and the session id it was started with. It is written (through a temp file and a rename)
   before the wait, and removed once the session has ended. A runner that is killed
   hard leaves it behind, and `stop_leftover` stops that session from it later.
 
@@ -257,7 +257,7 @@ def run_session(req: SessionRequest) -> SessionResult:
         )
         try:
             if req.pid_path is not None:
-                write_pid_file(req.pid_path, proc.pid)
+                write_pid_file(req.pid_path, proc.pid, req.session_id)
             if req.should_stop is None:
                 proc.wait(timeout=max(req.timeout_seconds, 0.1))
             else:
@@ -314,15 +314,16 @@ def _wait_unless_stopped(proc: subprocess.Popen, req: SessionRequest, deadline: 
 # ---------------------------------------------------------------- the pid file
 
 
-def write_pid_file(path: Path, pid: int) -> None:
-    """Name a running session in `path`: its pid, its process group and its start time.
+def write_pid_file(path: Path, pid: int, session_id: str | None) -> None:
+    """Name a running session in `path`: its pid, its process group, its start time and
+    the session id it was started with.
 
     The session was started with `start_new_session`, so it leads a process group of
-    its own whose id is its pid. The text goes to a temp file beside `path`, then a
-    rename puts it in place, so a reader never sees half of one.
+    its own whose id is its pid. The text goes to a temp file beside `path` (private to
+    its owner), then a rename puts it in place, so a reader never sees half of one.
     """
-    text = json.dumps({"pid": pid, "pgid": pid, "started": process_start(pid)},
-                      sort_keys=True) + "\n"
+    text = json.dumps({"pid": pid, "pgid": pid, "started": process_start(pid),
+                       "session_id": session_id}, sort_keys=True) + "\n"
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(name)
     try:
@@ -351,7 +352,7 @@ def process_start(pid: int) -> str | None:
     return text if done.returncode == 0 and text else None
 
 
-def stop_leftover(pid_path: Path) -> str | None:
+def stop_leftover(pid_path: Path, session_id: str) -> str | None:
     """Stop the session a pid file names, if that session is still running.
 
     For a runner that was killed hard: its session runs on in its own process group.
@@ -361,7 +362,8 @@ def stop_leftover(pid_path: Path) -> str | None:
     The file is refused, nothing is signalled and it is kept for the person to look at
     (ValueError), unless it is a pid record whose pid and group are the same number
     above 1 (a session leads a group of its own), whose group is not this process's
-    own, and which holds the start time `ps` gave when it was written. Then:
+    own, which holds the start time `ps` gave when it was written, and whose session id
+    is `session_id`, the one the caller expects there. Then:
 
     - The pid exists, running or ended but not yet reaped (a zombie), in that same
       group, and `ps` gives it the recorded start time: it is the session, and its
@@ -379,7 +381,7 @@ def stop_leftover(pid_path: Path) -> str | None:
         text = pid_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    pid, pgid, started = _pid_record(text, pid_path)
+    pid, pgid, started = _pid_record(text, pid_path, session_id)
     try:
         group = os.getpgid(pid)
     except ProcessLookupError:
@@ -423,16 +425,17 @@ def stop_leftover(pid_path: Path) -> str | None:
     return said
 
 
-def _pid_record(text: str, path: Path) -> tuple[int, int, str]:
+def _pid_record(text: str, path: Path, session_id: str) -> tuple[int, int, str]:
     """The pid, group and start time of a pid file, or ValueError saying why it is refused."""
     try:
         data = json.loads(text)
     except ValueError:
         data = None
-    if not (isinstance(data, dict) and set(data) == {"pid", "pgid", "started"}
+    if not (isinstance(data, dict) and set(data) == {"pid", "pgid", "started", "session_id"}
             and all(not isinstance(n, bool) and isinstance(n, int) and 0 < n <= _MAX_PID
                     for n in (data["pid"], data["pgid"]))
-            and (data["started"] is None or isinstance(data["started"], str))):
+            and (data["started"] is None or isinstance(data["started"], str))
+            and (data["session_id"] is None or isinstance(data["session_id"], str))):
         raise ValueError(f"{path} is not a session pid record; nothing was signalled. Check by "
                          "hand whether a session from the step it belongs to still runs, then "
                          "remove it")
@@ -447,6 +450,9 @@ def _pid_record(text: str, path: Path) -> tuple[int, int, str]:
     elif not started:
         why = ("it records no start time, so the session cannot be told apart from a later "
                "process given its pid")
+    elif not session_id or data["session_id"] != session_id:
+        why = (f"it names session {data['session_id']!r}, not {session_id!r}, the one expected "
+               "there")
     if why:
         raise ValueError(f"{path} is refused and nothing was signalled: {why}. Check by hand "
                          f"whether pid {pid} is a session left running, then remove the file")
