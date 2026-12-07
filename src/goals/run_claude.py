@@ -36,7 +36,7 @@ import math
 import os
 import uuid
 from collections.abc import Mapping, Sequence
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 
 from goals.run_loop import Agent, StepRequest
@@ -69,9 +69,14 @@ def claude_agent(
     """The agent the loop calls for each step: one headless Claude Code session.
 
     Raises ValueError at once for an input it cannot use: a model that is not None or
-    text, a tool list that is one string or holds anything but text (the allowed list
-    may not be empty), an environment that is not text to text, an empty `claude_bin`,
-    or a `poll_seconds` that is not a number above zero.
+    text, a tool list that is one string or holds anything but tool names (empty, or
+    starting with "-", which the tool would read as a flag; the allowed list may not be
+    empty), an environment that is not text to text, an empty `claude_bin`, or a
+    `poll_seconds` that is not a number above zero.
+
+    The plugin folder, the extra folder and a `claude_bin` that names a folder are made
+    absolute here, from the folder this process is in now; a bare program name is left
+    for the session's PATH to find.
     """
     if model is not None and (not isinstance(model, str) or not model):
         raise ValueError(f"model must be None or a model name; got {model!r}")
@@ -87,7 +92,10 @@ def claude_agent(
     if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float))
             or not math.isfinite(poll_seconds) or poll_seconds <= 0):
         raise ValueError(f"poll_seconds must be a number above zero; got {poll_seconds!r}")
-    env, plugin, extra = dict(base_env), Path(plugin_dir), Path(add_dir)
+    env = dict(base_env)
+    plugin, extra = Path(os.path.abspath(plugin_dir)), Path(os.path.abspath(add_dir))
+    if os.sep in claude_bin or (os.altsep and os.altsep in claude_bin):
+        claude_bin = os.path.abspath(claude_bin)
 
     def run_step(request: StepRequest) -> StepOutcome:
         refusal = _refusal(request)
@@ -184,20 +192,23 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
 
 def _tool_names(name: str, tools: object) -> tuple[str, ...]:
     if isinstance(tools, (str, bytes)) or not isinstance(tools, Sequence) or not all(
-            isinstance(tool, str) and tool for tool in tools):
-        raise ValueError(f"{name} must be a list of tool names, each non-empty text; "
-                         f"got {tools!r}")
+            isinstance(tool, str) and tool and not tool.startswith("-") for tool in tools):
+        raise ValueError(f"{name} must be a list of tool names, each non-empty text that does "
+                         f"not start with '-' (the tool would read that as a flag); got {tools!r}")
     return tuple(tools)
 
 
 def _whole_cents(usd: object) -> Decimal | None:
     """`usd` rounded down to whole cents, or None for anything that is not a finite amount
-    of at least zero. Through its decimal text, so 0.29 stays 0.29 (0.29 * 100 is just
-    under 29 as a float)."""
+    of at least zero, or is too large to hold in cents (1e27 and up). Through its decimal
+    text, so 0.29 stays 0.29 (0.29 * 100 is just under 29 as a float)."""
     if (isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd)
             or usd < 0):
         return None
-    return Decimal(repr(usd)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    try:
+        return Decimal(repr(usd)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    except InvalidOperation:  # more digits than the default precision holds
+        return None
 
 
 def _refusal(request: StepRequest) -> str | None:
@@ -206,9 +217,12 @@ def _refusal(request: StepRequest) -> str | None:
         return ("not started: the step has no money allotment, and a session must not run "
                 "without a budget; give the run a money cap")
     cents = _whole_cents(request.allotment_usd)
-    if cents is None or cents <= 0:
-        return (f"not started: the step's money allotment {request.allotment_usd!r} is not at "
-                "least one cent, the least --max-budget-usd takes in whole cents")
+    if cents is None:
+        return (f"not started: the step's money allotment {request.allotment_usd!r} is not a "
+                "usable amount for --max-budget-usd")
+    if cents <= 0:
+        return (f"not started: the step's money allotment {request.allotment_usd!r} is under "
+                "one cent, the least --max-budget-usd takes in whole cents")
     seconds = request.seconds
     if seconds is None:
         return ("not started: the step has no clock (the run's caps set no step_minutes), "

@@ -173,6 +173,60 @@ def test_a_step_starts_the_session_the_request_describes(tmp_path: Path, monkeyp
                                   session_id=SESSION, detail="success")
 
 
+def test_the_session_gets_every_figure_of_the_step(tmp_path: Path, monkeypatch) -> None:
+    asked = []
+
+    def run_session(session: claude.SessionRequest) -> claude.SessionResult:
+        asked.append(session)
+        return claude.SessionResult(state="didnt_start", session_id=None, cost_usd=None,
+                                    detail="no init record (exit code 1)",
+                                    ending=claude.session_ending([]))
+
+    monkeypatch.setattr(claude, "run_session", run_session)
+    stop = lambda: False  # noqa: E731 - the very function must be handed on
+    request = step_request(tmp_path, seconds=123.5, allotment_usd=2.345, should_stop=stop)
+    agent_for(tmp_path, tmp_path / "bin" / "claude", poll_seconds=0.7,
+              denied_tools=["WebFetch"])(request)
+
+    (session,) = asked
+    assert session.timeout_seconds == 123.5
+    assert session.budget_usd == 2.34
+    assert (session.session_id, session.prompt, session.cwd) == (SESSION, "/goals:next",
+                                                                 request.folder)
+    assert session.should_stop is stop and session.poll_seconds == 0.7
+    assert session.log_path == request.log_folder / "session.jsonl"
+    assert session.pid_path == request.log_folder / "session.pid"
+    assert (list(session.allowed_tools), list(session.disallowed_tools)) == (
+        ["Read", "Bash(goals:*)"], ["WebFetch"])
+
+
+def test_relative_folders_and_program_are_made_absolute_when_the_agent_is_built(
+        tmp_path: Path, monkeypatch) -> None:
+    fake_claude(tmp_path, healthy(tmp_path / "plugin"))
+    monkeypatch.chdir(tmp_path)
+    agent = agent_for(tmp_path, Path("bin") / "claude", plugin_dir=Path("plugin"),
+                      add_dir=Path("extra"))
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")  # the loop may run from another folder
+
+    outcome = agent(step_request(tmp_path))
+
+    argv = called(tmp_path)["argv"]  # the stand-in ran, though the folder changed
+    assert argv[argv.index("--plugin-dir") + 1] == str(tmp_path / "plugin")
+    assert argv[argv.index("--add-dir") + 1] == str(tmp_path / "extra")
+    assert outcome.state == "ok"  # the plugin path it reported matched
+
+
+def test_a_program_name_without_a_folder_is_left_for_the_path_to_find(tmp_path: Path,
+                                                                       monkeypatch) -> None:
+    asked = []
+    monkeypatch.setattr(claude, "run_session", lambda session: asked.append(session) or
+                        claude.SessionResult(state="didnt_start", session_id=None,
+                                             cost_usd=None, ending=claude.session_ending([])))
+    agent_for(tmp_path, "claude")(step_request(tmp_path))
+    assert asked[0].claude_bin == "claude"
+
+
 def test_no_model_means_no_model_flag(tmp_path: Path) -> None:
     claude_bin = fake_claude(tmp_path, healthy(tmp_path / "plugin"))
     agent_for(tmp_path, claude_bin, model=None)(step_request(tmp_path))
@@ -200,7 +254,8 @@ REFUSED = [
     ("no money allotment", {"allotment_usd": None}, "no money allotment"),
     ("under a cent", {"allotment_usd": 0.009}, "one cent"),
     ("zero", {"allotment_usd": 0.0}, "one cent"),
-    ("not a finite number", {"allotment_usd": float("inf")}, "one cent"),
+    ("not a finite number", {"allotment_usd": float("inf")}, "usable"),
+    ("too large to round to cents", {"allotment_usd": 1e27}, "usable"),
     ("no clock", {"seconds": None}, "no clock"),
     ("a clock of zero", {"seconds": 0.0}, "clock"),
     ("a session id that is not a UUID", {"session_id": "S-1"}, "UUID"),
@@ -232,8 +287,12 @@ BAD_INPUTS = [
     ("allowed tools empty", {"allowed_tools": []}),
     ("allowed tools one string", {"allowed_tools": "Read"}),
     ("allowed tool empty", {"allowed_tools": ["Read", ""]}),
+    ("allowed tool a flag", {"allowed_tools": ["Read", "--dangerously-skip-permissions"]}),
+    ("allowed tool a short flag", {"allowed_tools": ["-p"]}),
     ("denied tools one string", {"denied_tools": "WebFetch"}),
     ("denied tool not text", {"denied_tools": [None]}),
+    ("denied tool empty", {"denied_tools": [""]}),
+    ("denied tool a flag", {"denied_tools": ["--model", "other"]}),
     ("environment not a mapping", {"base_env": ["PATH=/bin"]}),
     ("environment value not text", {"base_env": {"PATH": 1}}),
     ("claude program empty", {"claude_bin": ""}),
@@ -259,7 +318,8 @@ OUTCOMES = [
     # name, records, session state, expected (state, cost, tokens)
     ("finished", [*STARTED, result()], "finished", ("ok", 0.04, 100)),
     ("budget hit", [*STARTED, result(subtype="error_max_budget_usd", is_error=True,
-                                     total_cost_usd=1.01)], "budget_hit", ("budget_hit", 1.01, 100)),
+                                     total_cost_usd=1.01)],
+     "budget_hit", ("budget_hit", 1.01, 100)),
     ("an error with a result record", [*STARTED, result(subtype="error_during_execution",
                                                         is_error=True)],
      "error", ("error", 0.04, 100)),
