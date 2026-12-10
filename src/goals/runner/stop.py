@@ -7,7 +7,7 @@
 Only whether something named STOP exists counts, so a person can also make it by
 hand. What the file says (when, and why) is for people to read.
 
-The runner will keep it beside its lock, in the goal's own folder
+The loop (`goals.run_loop`) keeps it beside its lock, in the goal's own folder
 (`.agent-workflow/goals/<goal id>/runs/`), so a stop request is per goal.
 
 Standard library only, and no import from the rest of `goals`, like the session

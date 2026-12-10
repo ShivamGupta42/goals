@@ -200,6 +200,19 @@ def test_a_stop_request_stops() -> None:
     assert (decision.kind, decision.exit_code) == ("stopped", STOPPED)
 
 
+def test_a_step_stopped_at_your_request_stops_the_run_even_with_the_stop_file_gone() -> None:
+    # The agent stopped its session because the stop file was there; it may have been
+    # removed before the loop looked again. The run still ends as stopped, not as an error.
+    stopped = outcome(state="stopped", cost_usd=None, tokens=None, detail="stopped on request")
+    ledger = one_step(replace(Ledger(caps=FAR), stalled_steps=1), state(event_count=10),
+                      state(event_count=10), stopped)
+    assert ledger.stalled_steps == 1  # a step cut short by you is not a stall
+    assert ledger.records[-1].result == "stopped"
+    decision = decide(ledger, state(event_count=10), False, stopped)
+    assert (decision.kind, decision.exit_code) == ("stopped", STOPPED)
+    assert decide(ledger, state(event_count=10), False).kind == "continue"  # once resumed
+
+
 @pytest.mark.parametrize("bad", ERROR_STATES)
 def test_a_step_that_failed_to_run_is_an_agent_error(bad: str) -> None:
     failed = outcome(state=bad, cost_usd=0.0, tokens=0, detail="goals plugin absent")
@@ -438,6 +451,14 @@ def test_an_interrupted_step_is_charged_its_whole_allotment(tmp_path: Path) -> N
     assert (last.result, last.cost_usd, last.tokens) == ("interrupted", 4.0, 30_000)
     assert charged.open_step() is None
     assert decide(charged, state(), False).kind == "continue"
+    assert last.detail is None
+
+
+def test_an_interrupted_step_keeps_a_note_on_what_was_found() -> None:
+    ledger = started(Ledger(caps=Caps(money_usd=5.0)), allotment_usd=1.0)
+    charged = charge_interrupted(ledger, detail="stopped the session left running (pid 7)")
+    assert charged.records[-1].detail == "stopped the session left running (pid 7)"
+    assert charge_interrupted(Ledger(caps=FAR), detail="x") == Ledger(caps=FAR)  # none open
 
 
 def test_an_interrupted_step_is_charged_its_whole_clock_when_one_is_set() -> None:

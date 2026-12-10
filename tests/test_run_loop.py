@@ -781,6 +781,62 @@ def test_a_stop_file_the_run_did_not_end_on_is_left_for_the_next_start(
     assert not (runs(folder) / STOP_NAME).exists()
 
 
+def test_each_step_is_handed_a_check_that_reads_the_stop_file(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    seen = []
+
+    def look(request: StepRequest) -> StepOutcome:
+        seen.append(request.should_stop())
+        request_stop(runs(request.folder), "going out")
+        seen.append(request.should_stop())
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=10, seconds=1.0)
+
+    result = run(folder, Script(look))
+
+    assert (seen, result.exit_code) == ([False, True], STOPPED)
+
+
+def test_a_step_request_left_without_a_stop_check_never_says_stop(tmp_path: Path) -> None:
+    request = StepRequest(number=1, prompt="p", folder=tmp_path, session_id="S", allotment_usd=1.0,
+                          allotment_tokens=None, seconds=60.0, log_folder=tmp_path)
+    assert request.should_stop() is False
+
+
+STOPPED_IN_A_STEP = [
+    # name, what the step also does to the stop file, what it says it spent, then charged
+    ("cost unknown: charged the allotment", None, None, 1.0),
+    ("cost known: charged it", None, 0.3, 0.3),
+    ("the stop file removed before the loop looked: still a stop", "remove", None, 1.0),
+]
+
+
+@pytest.mark.parametrize("name, then, cost, charged", STOPPED_IN_A_STEP,
+                         ids=[row[0] for row in STOPPED_IN_A_STEP])
+def test_a_step_whose_session_was_stopped_ends_the_run_as_stopped(
+        tmp_path: Path, name: str, then: str | None, cost: float | None,
+        charged: float) -> None:
+    folder = project(tmp_path)
+
+    def stopped(request: StepRequest) -> StepOutcome:
+        request_stop(runs(request.folder), "going out")
+        assert request.should_stop()  # the adapter stops its session on this
+        if then == "remove":
+            (runs(request.folder) / STOP_NAME).unlink()
+        return StepOutcome(state="stopped", cost_usd=cost, tokens=None, seconds=5.0,
+                           detail="stopped on request after 5 s")
+
+    agent = Script(stopped, step())
+    result = run(folder, agent, caps=Caps(money_usd=5.0), allotment_usd=1.0)
+
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        STOPPED, "stopped", 1)
+    saved = load_ledger(ledger_file(folder))
+    assert saved.open_step() is None  # closed with what is known
+    assert [r.result for r in saved.records] == ["stopped"]
+    assert saved.records[0].cost_usd == charged == saved.spent_usd
+    assert not (runs(folder) / STOP_NAME).exists()
+
+
 def test_a_stop_file_stays_when_the_ledger_saying_why_could_not_be_saved(
         tmp_path: Path, monkeypatch) -> None:
     folder = project(tmp_path)
@@ -1452,6 +1508,133 @@ def test_a_crash_leaves_the_step_open_and_the_next_start_charges_its_whole_allot
     assert ledger.spent_usd == pytest.approx(1.1)
 
 
+def leave_a_step_open(folder: Path, monkeypatch) -> None:
+    """A run that dies right after it saved its first step as started."""
+    with monkeypatch.context() as patch:
+        crash_after_the_start_is_saved(patch)
+        with pytest.raises(Crash):
+            run(folder, Script(step()), caps=Caps(money_usd=5.0), allotment_usd=1.0)
+    assert load_ledger(ledger_file(folder)).open_step() is not None
+
+
+def test_a_step_left_open_is_handed_to_recover_before_it_is_charged(tmp_path: Path,
+                                                                    monkeypatch) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    calls = []
+
+    def recover(record, log_folder: Path) -> str:
+        calls.append((record, log_folder, load_ledger(ledger_file(folder)).open_step()))
+        return "nothing was left running"
+
+    resumed = run(folder, Script(step(ask_the_person)), caps=None, allotment_usd=1.0,
+                  session_ids="R", recover=recover)
+
+    ((record, log_folder, open_on_disk),) = calls
+    assert (record.number, record.session_id, record.result) == (1, "S-1", None)
+    assert log_folder == runs(folder) / "r1" / "step-0001" and log_folder.is_dir()
+    assert open_on_disk == record  # not yet charged when recover ran
+    ledger = resumed.ledger
+    assert (resumed.exit_code, [r.result for r in ledger.records]) == (
+        NEEDS_YOU, ["interrupted", "ok"])
+    assert ledger.records[0].cost_usd == 1.0
+    assert ledger.records[0].detail == "nothing was left running"  # what recover said, kept
+
+
+def test_recover_is_not_called_when_no_step_was_left_open(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    run(folder, Script(step(ask_the_person)))
+    calls = []
+    run(folder, Script(step()), caps=None, recover=lambda *args: calls.append(args))
+    assert calls == []
+
+
+@pytest.mark.parametrize("error", [RuntimeError("cannot tell"), OSError("not allowed"),
+                                   ValueError("not a pid record")],
+                         ids=["runtime", "os", "value"])
+def test_a_recover_that_fails_keeps_the_run_from_starting_and_charges_nothing(
+        tmp_path: Path, monkeypatch, error: Exception) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    before = ledger_file(folder).read_bytes()
+
+    def recover(record, log_folder: Path) -> None:
+        raise error
+
+    agent = Script(step())
+    result = run(folder, agent, caps=None, allotment_usd=1.0, recover=recover)
+
+    assert (result.exit_code, result.decision.kind, agent.requests) == (ERROR, "agent_error", [])
+    assert "did not start" in result.decision.reason
+    assert "step 1" in result.decision.reason and "Nothing was charged" in result.decision.reason
+    assert ledger_file(folder).read_bytes() == before  # the step is still open, uncharged
+    assert not (runs(folder) / LOCK_NAME).exists()
+
+
+# --- Clean-up before the ledger is read ------------------------------------------------------
+
+
+def test_cleanup_sees_the_runs_folder_before_any_ledger_is_read(tmp_path: Path,
+                                                               monkeypatch) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)  # run r1, left open
+    seen = []
+
+    def cleanup(runs_folder: Path) -> None:
+        seen.append((runs_folder, load_ledger(ledger_file(folder)).open_step() is not None))
+
+    run(folder, Script(step(ask_the_person)), run_id="r2", caps=MONEY, cleanup=cleanup)
+
+    assert seen == [(runs(folder), True)]  # the folder of every run; r1 still uncharged
+
+
+def test_cleanup_is_called_even_when_the_ledger_then_refuses_the_start(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    calls = []
+    result = run(folder, Script(step()), caps=None, cleanup=calls.append)  # no caps, no ledger
+    assert calls == [runs(folder)]
+    assert result.exit_code == ERROR and "needs caps" in result.decision.reason
+
+
+def test_what_cleanup_says_is_kept_in_the_runs_reason_when_no_step_was_left_open(
+        tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, Script(step(ask_the_person)),
+                 cleanup=lambda runs_folder: "run r0 step-0003: stopped the session left running")
+    assert result.exit_code == NEEDS_YOU
+    assert "stopped the session left running" in result.decision.reason
+    assert "stopped the session left running" in load_ledger(ledger_file(folder)).stop_reason
+
+
+def test_what_cleanup_says_goes_on_the_open_step_it_charges(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    resumed = run(folder, Script(step(ask_the_person)), caps=None, allotment_usd=1.0,
+                  cleanup=lambda runs_folder: "run r1 step-0001: stopped it")
+    assert resumed.ledger.records[0].detail == "run r1 step-0001: stopped it"
+    assert "stopped it" not in resumed.decision.reason  # said once, where it belongs
+
+
+@pytest.mark.parametrize("error", [RuntimeError("group 7 still has processes"),
+                                   ValueError("not a pid record")], ids=["runtime", "value"])
+def test_a_cleanup_that_fails_keeps_the_run_from_starting_and_writes_nothing(
+        tmp_path: Path, monkeypatch, error: Exception) -> None:
+    folder = project(tmp_path)
+    leave_a_step_open(folder, monkeypatch)
+    before = ledger_file(folder).read_bytes()
+
+    def cleanup(runs_folder: Path) -> None:
+        raise error
+
+    agent = Script(step())
+    result = run(folder, agent, caps=None, cleanup=cleanup)
+
+    assert (result.exit_code, agent.requests) == (ERROR, [])
+    assert "did not start" in result.decision.reason and str(error) in result.decision.reason
+    assert ledger_file(folder).read_bytes() == before  # still open, uncharged
+    assert not (runs(folder) / LOCK_NAME).exists()
+
+
 CHILD = """
 import os
 import sys
@@ -1510,6 +1693,16 @@ def the_final_save_fails(patch: pytest.MonkeyPatch) -> None:
 
 ask_stop = step(lambda f: request_stop(runs(f)))
 
+
+def stopped_mid_step(cost: float | None) -> Action:
+    """An agent whose session was stopped because the stop file appeared while it ran."""
+
+    def act(request: StepRequest) -> StepOutcome:
+        request_stop(runs(request.folder))
+        return StepOutcome(state="stopped", cost_usd=cost, tokens=None, seconds=5.0)
+
+    return act
+
 RESUMES = [
     # name, first run's step, its caps, what goes wrong in it, what happens between, first
     # exit, then exit, then steps
@@ -1527,6 +1720,10 @@ RESUMES = [
      ERROR, NEEDS_YOU, 1),
     ("stopped by the stop file: goes on, the file was removed", ask_stop, MONEY, None, None,
      STOPPED, NEEDS_YOU, 1),
+    ("a step stopped at your request, its cost known: goes on", stopped_mid_step(0.25),
+     MONEY, None, None, STOPPED, NEEDS_YOU, 1),
+    ("a step stopped at your request, its cost unknown: the step used up the cap",
+     stopped_mid_step(None), MONEY, None, None, STOPPED, CAP_HIT, 0),
     ("stopped by Ctrl-C: the open step uses up the cap", ctrl_c, MONEY, None, None, STOPPED,
      CAP_HIT, 0),
     ("stopped, but its final save failed: the file is still there, stops again", ask_stop,

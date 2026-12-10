@@ -9,7 +9,8 @@ The runner's own modules (`goals/runner/`) import nothing from the engine, so th
 loop can be tested and reused on its own. This module is the bridge: it turns a
 goal's event log into the decision core's `RunState`, and the session starter's
 end state into the decision core's step state. Only the loop (`goals.run_loop`) calls
-it, and no command calls the loop yet.
+it, and the Claude Code agent (`goals.run_claude`) calls `step_state`; no command
+calls either yet.
 
 It writes no event, no file in the goal's folder or its working files, and
 nothing under GOALS_HOME. The brief it builds runs the same checks `goals check`
@@ -43,6 +44,7 @@ _STEP_STATES: dict[str, StepState] = {
     "finished": "ok",
     "budget_hit": "budget_hit",
     "timed_out": "timed_out",
+    "stopped": "stopped",
     "error": "error",
     "didnt_start": "did_not_start",
 }

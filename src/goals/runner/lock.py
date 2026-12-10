@@ -3,9 +3,9 @@
     with hold_lock(folder, started_at=...) as mine:
         ...  # the run
 
-The lock is a file named `runner.lock` in the folder given. The runner will keep it
-in the goal's own folder (`.agent-workflow/goals/<goal id>/runs/`), so the lock is
-per goal, not per run. It holds the owner's pid, host name and start time as JSON.
+The lock is a file named `runner.lock` in the folder given. The loop (`goals.run_loop`)
+keeps it in the goal's own folder (`.agent-workflow/goals/<goal id>/runs/`), so the
+lock is per goal, not per run. It holds the owner's pid, host name and start time as JSON.
 
 - Taking it is one exclusive create (O_CREAT | O_EXCL), never a check and then a
   write, so of two runs starting together only one gets it.

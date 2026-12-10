@@ -198,16 +198,18 @@ def close_step(
     )
 
 
-def charge_interrupted(ledger: Ledger) -> Ledger:
+def charge_interrupted(ledger: Ledger, detail: str | None = None) -> Ledger:
     """Close a step that was started and never got a result, as after a crash.
 
     What it spent is unknown, so it is charged its whole money and token allotment,
-    and its whole clock (`step_minutes`) when the caps set one. A ledger with no open
+    and its whole clock (`step_minutes`) when the caps set one. `detail` is kept on the
+    step, such as what was found of a session it left running. A ledger with no open
     step comes back unchanged.
     """
     if ledger.open_step() is None:
         return ledger
-    return close_step(ledger, result="interrupted", cost_usd=None, tokens=None, seconds=None)
+    return close_step(ledger, result="interrupted", cost_usd=None, tokens=None, seconds=None,
+                      detail=detail)
 
 
 def to_json(ledger: Ledger) -> str:
