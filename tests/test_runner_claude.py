@@ -1132,6 +1132,19 @@ def sigterm_raises_keyboard_interrupt():
         signal.signal(signal.SIGTERM, before)
 
 
+@pytest.fixture
+def sigint_raises_keyboard_interrupt():
+    """Python's own SIGINT handler for one test, then the old one back, also when it fails.
+    Pytest started with SIGINT ignored (a shell background job, `nohup`, some CI steps) has no
+    handler, so a SIGINT the test sends to itself would raise nothing."""
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+@pytest.mark.usefixtures("sigint_raises_keyboard_interrupt")
 def test_an_interrupt_during_a_stop_requests_escalation_does_not_leave_the_session(
         tmp_path: Path) -> None:
     # A stop request sends SIGINT, waits, then SIGTERM, then SIGKILL. One Ctrl-C in those
