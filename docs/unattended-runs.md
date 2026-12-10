@@ -108,8 +108,9 @@ place of `<your answer>`:
 cd <goal's folder> && goals run --reply "yes, build it" --run-id <run id> --goal <goal id>
 ```
 
-Your words go to the session that asked, and the run goes on from there, under the same
-limits. A reply spends money like any step. It may not start with `/` or `-`.
+Your words go to the session that asked (or, when no session asked, to a new session
+told to record them), and the run goes on from there, under the same limits. A reply
+spends money like any step. It may not start with `/` or `-`.
 
 If `waiting.md` says the run cannot take your answer, answer in a normal session in the
 goal's folder (the file says which session to resume, when it knows), then go on with
