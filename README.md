@@ -289,11 +289,12 @@ goals run --reply "yes, build it"    # in the goal's folder: answer what it asks
 goals run --status                   # from a second terminal; --stop asks it to stop
 ```
 
-A new goal stops first for your yes (exit 2), with a `waiting.md` saying what is asked.
-It is not a sandbox: for a project whose files you would not give to someone you do not
-know, run it in a disposable copy. Tested live so far on tiny goals, with one model. Read
-[docs/unattended-runs.md](docs/unattended-runs.md) first: limits, what a session may run,
-exit codes, troubleshooting.
+A new goal's first phase cannot be accepted without your yes, so a first run normally
+stops early (exit 2) with a `waiting.md` saying what is asked. It spends real money, up
+to the cap and slightly past it. It is not a sandbox: for a project whose files you
+would not give to someone you do not know, run it in a disposable copy. Tested live so
+far on tiny goals, with one model. Read [docs/unattended-runs.md](docs/unattended-runs.md)
+first: limits, what a session may run, exit codes, troubleshooting.
 
 ## For developers
 
