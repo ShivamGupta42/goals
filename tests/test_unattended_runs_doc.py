@@ -45,7 +45,7 @@ def test_limits_table_gives_the_code_defaults() -> None:
         option = f"`--{name.replace('_', '-')}`"
         assert option in rows, f"the limits table has no row for {option}"
         default = rows[option][1]
-        assert re.search(rf"(?<![\d.]){value:g}(?![\d.])", default), (
+        assert re.search(rf"(?<![\d.]){re.escape(f'{value:g}')}(?![\d.])", default), (
             f"the limits table gives {default!r} as the default of {option}; the code has "
             f"{value:g}")
     for option in ("`--max-usd`", "`--max-tokens`"):  # no default cap of either kind

@@ -1001,8 +1001,7 @@ Needs a paid probe (what one paid run showed is in the next section):
   in most cases, but not all: if this run's helper agents used at least as many tokens as
   the earlier charge, the step is still charged too few tokens, by at most the earlier
   charge.
-- Whether a resumed session's `--max-budget-usd` counts what it spent before: the paid
-  run's reply step stayed under its budget either way.
+- Whether a resumed session's `--max-budget-usd` counts what it spent before.
 - Whether `claude -p ... --resume <id>` works for a session that was stopped or cut off,
   not one that ended by itself.
 - Whether `--` ends `claude`'s options, so a reply could start with `-`.
@@ -1015,7 +1014,8 @@ Needs a paid probe (what one paid run showed is in the next section):
 ### Seen live on 2026-12-10
 
 One paid run of `goals run --unattended`: a tiny goal in a throwaway repository, Claude
-Haiku, a $0.50 cap, $0.06 in all, two steps. The user guide has the same facts in plain
+Haiku, a $0.50 cap with limits set by hand rather than `DEFAULT_LIMITS`, $0.06 in all, two
+steps. The user guide has the same facts in plain
 words ([Seen working live](../unattended-runs.md#seen-working-live)); here they are in
 this page's terms.
 

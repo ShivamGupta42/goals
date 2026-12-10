@@ -476,9 +476,9 @@ message names the goal's folder: run the command from there.
   stuck, or an error. A phase counts as done only when Goals ran its checks and they
   passed, and with nobody watching, a check that was never run or always passes does not
   count.
-- **A session can still change the goal's records with a script.** The rules are meant
-  to keep file tools away from the event store (not yet seen working live), but `python`
-  is allowed. The reply check catches a reply recorded as yours that the run did not
+- **A session can still change the goal's records, and the run's ledger, with a
+  script.** The rules are meant to keep file tools away from the event store and the
+  run's own files (not yet seen working live), but `python` is allowed. The reply check catches a reply recorded as yours that the run did not
   deliver, after the step. It stops the run. It does not undo the reply.
 - **It has been seen working live once,** on a tiny goal with one model. Much of it has
   only been tested with stand-ins (see below).
@@ -486,7 +486,8 @@ message names the goal's folder: run the command from there.
 ## Seen working live
 
 One paid test on 2026-12-10: a tiny goal in a throwaway repository, run with Claude
-Haiku under a $0.50 cap. It cost $0.06 in total.
+Haiku under a $0.50 cap, with limits set by hand rather than the defaults. It cost $0.06
+in total.
 
 | What | What was seen |
 |---|---|

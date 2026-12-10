@@ -289,13 +289,11 @@ goals run --reply "yes, build it"    # in the goal's folder: answer what it asks
 goals run --status                   # from a second terminal; --stop asks it to stop
 ```
 
-Every new goal stops first for your yes (exit 2) and leaves a `waiting.md` that says what
-is asked. By default a run gets 4 hours of work and 25 sessions of up to 30 minutes, and
-one session may spend at most a tenth of the money cap. It is not a sandbox: for a
-project whose files you would not give to someone you do not know, run it in a
-disposable copy. It has been seen working live once, on a tiny goal. Read
-[docs/unattended-runs.md](docs/unattended-runs.md) before your first run: the limits,
-what a session may run, the exit codes, and what to do when something goes wrong.
+A new goal stops first for your yes (exit 2), with a `waiting.md` saying what is asked.
+It is not a sandbox: for a project whose files you would not give to someone you do not
+know, run it in a disposable copy. Seen working live once, on a tiny goal. Read
+[docs/unattended-runs.md](docs/unattended-runs.md) first: limits, what a session may run,
+exit codes, troubleshooting.
 
 ## For developers
 
