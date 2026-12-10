@@ -6,7 +6,8 @@ Goals normally works *inside* your agent session: you (or the agent) run
 `goals` commands, and the plugin's hooks watch. Two newer pieces start agent
 sessions *from outside*: a small session starter in `src/goals/runner/`, and a
 test bench in `bench/` that uses it. This page says what each does today and
-what is only planned.
+what is only planned. The guide for the person who starts an unattended run is
+[Unattended runs](../unattended-runs.md).
 
 ## BUILT and PLANNED at a glance
 
@@ -20,7 +21,7 @@ what is only planned.
 | `src/goals/run_claude.py` | **BUILT, the command calls it** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
 | `goals run` | **BUILT, small** | Without `--unattended`: prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`), as before. It does not start or control any agent process. |
 | `goals run --unattended` (`src/goals/run_command.py`) | **BUILT** | The command: picks the session's policy (limits, tools, environment), creates or finds the goal, and drives Claude Code sessions through it with the loop. Also `--resume`, `--reply`, `--stop` and `--status`, `waiting.md` and `--notify-cmd`. See [The command](#the-command). |
-| Delivering your reply to the session that asked (`goals run --reply`) | **BUILT, unproven live** | Tested with stand-in agents and stand-in `claude` scripts only. Whether a real resumed session takes it, and its hook records it, needs a paid run; see [Your reply](#your-reply). |
+| Delivering your reply to the session that asked (`goals run --reply`) | **BUILT, seen working live** | Tested with stand-in agents and stand-in `claude` scripts, and seen in paid runs: a real resumed session took the reply and its hook recorded it; see [Seen live on 2026-12-10](#seen-live-on-2026-12-10). |
 | A Codex agent | **PLANNED, not built** | The "Mode B standalone runner" section of `ROADMAP.md` describes it. |
 | Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts; on every step but a reply step), `GOALS_IN_RUN` (`goals run` refuses to start, resume or answer a run; on every step) and `GOALS_UNATTENDED` (stricter proof; on every step). `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
 
@@ -312,10 +313,11 @@ the run's own reason.
 | 130, stopped by Ctrl-C (or, under the command, SIGTERM or SIGHUP) | Ctrl-C left a step open, and the next start charges it its whole allotment: one session's share under the command, so it goes on; with no per-step share, everything that was left, so it ends at the cap (exit 3). |
 | 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
-**Not tested, because only a paid run can:** a real session that takes your reply
-(see [Your reply](#your-reply)). Stopping a step while it runs, a session left
-running by a loop killed hard, and the plugin and hook checks are tested with the
-Claude Code agent and stand-in `claude` scripts (`tests/test_run_claude.py`).
+**Seen in paid runs** (see [Seen live on 2026-12-10](#seen-live-on-2026-12-10)): a real
+session that takes your reply, stopping a step while it runs, SIGINT, SIGTERM and SIGHUP,
+and a session left running by a loop killed hard (SIGKILL), stopped by the next start.
+The plugin and hook checks failing are tested only with the Claude Code agent and
+stand-in `claude` scripts (`tests/test_run_claude.py`); no paid run has shown them.
 
 Not built yet: a Codex agent.
 The command never forks or turns itself into a background process after the loop
@@ -346,20 +348,22 @@ another pid would make it look dead and open to takeover.
   are not on its environment allowlist; `--pass-env` can pass one).
 - Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
   session that asked (`StepRequest.resume_session_id`), and charge only what that
-  session's totals grew by (`prior_usd`, `prior_tokens`). *Done in the Claude Code agent;
-  unproven live (see [Your reply](#your-reply)).*
+  session's totals grew by (`prior_usd`, `prior_tokens`). *Done in the Claude Code agent.
+  Delivery and charging the cost's growth were seen live; that the token totals cover
+  the whole conversation was not (see [Seen live on 2026-12-10](#seen-live-on-2026-12-10)).*
 - Expect a run whose agent never asks you and never gets the first phase accepted
   to step until its money cap, unless a stall limit is set. *The command sets one: 3
   by default.*
 - Expect the tool to overshoot the budget it is given by up to one turn. A crash
-  then loses that excess, since an interrupted step is charged its allotment. *Not
-  measured: no saved session reached its budget; it needs a paid probe.*
+  then loses that excess, since an interrupted step is charged its allotment. *Seen once
+  in a paid run, with Haiku: a session ended `error_max_budget_usd` $0.0008 past a $0.01
+  budget. Not measured on larger models or budgets.*
 - Expect a session to outlive a loop that is killed hard: it runs in its own process
   group. *Handled when the caller passes `cleanup=stop_leftover_sessions`: the next
   start on the goal, whatever its run id, stops that session (from its pid file) before
   it reads a ledger. Only a loop killed hard (SIGKILL) leaves one: Ctrl-C stops the
   session on the way out, and the command turns SIGTERM and SIGHUP into the Ctrl-C
-  path.*
+  path. Both seen in paid runs.*
 
 ## The Claude Code agent
 
@@ -480,25 +484,29 @@ only):
   `maxOutputTokens`. The `usage` sum matched the `modelUsage` sum in about half the
   results and was lower in the rest, never higher, hence the larger of the two.
 
-**Needs a paid probe** (no saved record shows it, so the agent does not rely on it):
+**Needs a paid probe** (no saved record shows it, so the agent does not rely on it; what
+paid runs showed is in [Seen live on 2026-12-10](#seen-live-on-2026-12-10)):
 
-- Whether `--session-id` makes the session take that id, and how it combines with
-  `--resume` (and `--fork-session`). The ledger keeps the id the start record
-  reports.
-- What `--max-budget-usd 0.00` does (the agent never sends it), and how far past its
-  budget a session goes: no saved session reached its budget.
+- How `--session-id` combines with `--resume` (and `--fork-session`); the agent never
+  sends them together. That a session takes the id `--session-id` gives was seen.
+  The ledger keeps the id the start record reports.
+- What `--max-budget-usd 0.00` does (the agent never sends it). How far past its budget
+  a session goes was seen once, with Haiku ($0.0008 past a $0.01 budget); it is not
+  measured on larger models or budgets.
 - Whether a session sent SIGINT writes a result record that covers all it spent. The
   agent does not rely on one: a stopped step is charged its allotment even when a
   result record ends its log.
 - What a start record shows for a plugin that fails to load, what a hook response
   shows for a hook that fails, and how to tell the goals plugin's SessionStart hook
   from another plugin's or the project's.
-- That `--disallowedTools` after `--allowedTools` works as meant: no saved session
-  used it. The same goes for every rule the command passes: the `Edit(//...)` and
-  `Write(//...)` denies on the event store and `runs/` (and whether a path's other
-  spelling, such as `/var` for `/private/var`, is needed), the `git -C <folder> <command>`
-  allows and push deny, and the `goals run` deny. None has been seen working in a real
-  session; the command's tests check only that they are passed to `claude`. A
+- That `--disallowedTools` after `--allowedTools` works as meant for every rule the
+  command passes. Seen in paid runs, with the rules `tool_rules` builds: the `Edit(//...)`
+  and `Write(//...)` denies refused an Edit of the event log and a Write under `runs/`
+  (the refusal said the directory is denied by permission settings), `git push`, `curl`
+  and `rm -rf` were refused, and the session could still read the event log. Not seen:
+  whether a path's other spelling, such as `/var` for `/private/var`, is needed, the
+  `git -C <folder> <command>` allows and push deny, and the `goals run` deny; for those
+  the command's tests check only that they are passed to `claude`. A
   `git -C '<path with a space>'` rule also depends on the session copying the quoting
   exactly as the handoff prints it.
 - Whether an in-place run inside the goals checkout itself can edit anything: Claude
@@ -654,8 +662,9 @@ run ends (see [Your reply](#your-reply)).
   `architecture.md`. Claude Code's permission docs say an `Edit(path)` rule also covers
   writes (every tool that edits files), and that a `Write(path)` rule is accepted but may
   never match; both are passed, and the `Edit` rule is the one relied on. A deny rule
-  wins over an allow rule. None of these rules has
-  been seen working in a real session yet (see "Needs a paid probe" above). The
+  wins over an allow rule. In a paid run these rules refused an Edit of the event log
+  and a Write under `runs/`, and the session could still read the event log (see "Needs
+  a paid probe" above for what is still not seen). The
   `goals run` deny also refuses step 15 of the full handoff (`goals run --adapter`) and
   a `goals run --stop` or `--status` typed by a session; `goals next` gives the same
   instruction.
@@ -785,8 +794,9 @@ goals run --unattended --resume --notify-cmd './tell-me.sh'          # be told w
 Every new goal's first phase needs your recorded yes, so a first run ends with exit 2.
 Three pieces take it from there: `waiting.md` says what is asked, `--notify-cmd` tells
 you the run ended, and `--reply` gives your answer to the run as a step of its own. All
-of it is tested with stand-in agents and stand-in `claude` scripts only: **reply
-delivery is unproven live until a paid run** (see the probes at the end).
+of it is tested with stand-in agents and stand-in `claude` scripts, and **reply delivery
+and the notify command were seen working in paid runs** (see
+[Seen live on 2026-12-10](#seen-live-on-2026-12-10)).
 
 ### `waiting.md`
 
@@ -875,9 +885,10 @@ the ledger charged that session's earlier steps):
 
 Tokens go the same way, from `modelUsage` alone (it covers the conversation; `usage`
 covers only this run, and is used to check that premise). `--max-budget-usd` is the
-step's allotment, never the allotment plus earlier spend: if the tool counts earlier
-spend against it, the session stops early, which costs little; the other way round could
-spend past the share. A reply step's pid file names the resumed session, so a crash in it
+step's allotment, never the allotment plus earlier spend. Paid runs showed that the tool
+counts only what a resumed session spends after the resume, so the budget bounds the
+step's own growth, as charged (one budget hit went about 8% past it). A reply step's pid
+file names the resumed session, so a crash in it
 is cleaned up like any other step's.
 
 **One guard fewer in that session, and the tripwire.** A reply step has no
@@ -914,9 +925,9 @@ to go on; it does not take the reply back.
 It does not run when the runner is killed hard, or when a save or a read fails right after
 the agent returned: the next start counts the replies recorded then as already there. A
 reply step that recorded
-nothing is not an error by itself (whether a resumed session's hook records the prompt is
-unproven): the question stays open and the run goes on, or stops waiting on you, as the
-rules say. The code decides this, not a model.
+nothing is not an error by itself (the hook of a resumed session recorded the prompt in
+paid runs, but the code does not count on it): the question stays open and the run goes
+on, or stops waiting on you, as the rules say. The code decides this, not a model.
 
 Both variables are only environment variables: a session that runs Python can clear them,
 and the goal's lock refuses a second run on the same goal at the same time, not a run on
@@ -987,27 +998,107 @@ first started without `--session-id`, under the bench's own flags:
 - Several runs ended with a reply recorded and its question still open: the "answered,
   not yet closed" case above.
 
-Needs a paid probe:
+Needs a paid probe (what paid runs showed is in the next section):
 
-- That a resumed session reports cost and token totals since it began, earlier runs
-  included, under the run's own flags: the saved runs show it under the bench's flags
-  only. If it reported only its own run, charging the growth would record each reply step
-  as less than it spent, by up to what the ledger charged that session before. The check
+- That a resumed session's `modelUsage` token totals cover the whole conversation under
+  the run's own flags. Paid runs showed it for `total_cost_usd` only; the saved runs
+  show both under the bench's flags. If the token totals covered only this run, the check
   above (this run's `usage` no more than the totals' growth) charges the whole allotment
-  in most such cases, but not all: if `modelUsage` covered only this run and this run's
-  helper agents used at least as many tokens as the earlier charge, or if the cost
-  covered only this run while `modelUsage` kept running totals, the step is still charged
-  too little, by at most the earlier charge, and only if this premise is false.
-- Whether a resumed session's `--max-budget-usd` counts what it spent before.
-- Whether the hook sees the raw reply text under the run's own flags
-  (`--disallowedTools`, `GOALS_UNATTENDED`, a session first started with `--session-id`):
-  the saved runs show it under the bench's flags only.
+  in most cases, but not all: if this run's helper agents used at least as many tokens as
+  the earlier charge, the step is still charged too few tokens, by at most the earlier
+  charge.
 - Whether `claude -p ... --resume <id>` works for a session that was stopped or cut off,
   not one that ended by itself.
 - Whether `--` ends `claude`'s options, so a reply could start with `-`.
-- The whole flow end to end: a question asked, exit 2, `--reply`, the question closed and
-  the run going on; and whether the note sent after an answered question leads a real
-  session to close it.
+- Whether the note sent after an answered question leads a real session to close it. In
+  the first paid run the session that asked closed the question in the reply step
+  itself, so no note was sent.
+
+### Seen live on 2026-12-10
+
+Paid runs of `goals run --unattended`, all on Claude Haiku, on tiny goals, each in a
+fresh throwaway repository, with limits set by hand rather than `DEFAULT_LIMITS`: a first
+run ($0.06 in all, two steps) and a second batch (about $0.28 in all). The user guide has
+the same facts in plain words ([Seen working live](../unattended-runs.md#seen-working-live));
+here they are in this page's terms.
+
+The first run, under a $0.50 cap with a hand-set $0.10 per step:
+
+- **Start from an objective.** The engine's start created the goal in its own worktree,
+  and step 1 ran a real session. The session took the id the loop gave it with
+  `--session-id` (its start record reported that id). It asked for the person's yes, and
+  the run ended with exit 2 after 16 seconds, charged $0.0064.
+- **Reply.** `goals run --reply "yes, build it"` resumed that session with
+  `claude -p ... --resume <id>` and no `--session-id`; its start hook was
+  `SessionStart:resume`. The goal went through its four phases to complete (exit 0) in
+  147 seconds, in that same session.
+- **The reply hook and the tripwire.** With no `GOALS_RUNNER_STEP` on the reply step, the
+  hook recorded the reply as the person's words, linked to the session that asked, and the
+  question was closed on that reply, not with `--unverified`. The tripwire saw exactly
+  one reply and did not trip.
+- **Money.** The resumed session's `total_cost_usd` was the whole conversation's
+  ($0.0594). The agent charged the growth ($0.0530 for step 2), so the ledger's total
+  matched the session's own ($0.0594).
+- **Plugin and hooks.** The start records listed the goals plugin loaded from
+  `--plugin-dir`, and every hook ran.
+- **Refusals.** The result record's permission denials held a compound Bash command that
+  used `rm -rf`, Write calls outside the goal's folder, and `mkdir` outside it.
+- **The work.** The goal's own files were right: the tiny project's tests passed when run
+  by hand afterwards.
+- **A first attempt** from a stripped environment ended after 2 seconds, at no cost: the
+  session's result text was `Not logged in · Please run /login`. On macOS the stored login
+  is looked up with the user name, so a run started from cron, launchd or `env -i` needs
+  `USER` set; `USER` is in `BASE_ENV`, so the command passes it when set. The report
+  showed only `the last step ended with 'error': success (API status None)`:
+  `session_ending` builds the error from the result's subtype and `api_error_status`, not
+  from its `result` text.
+
+The second batch:
+
+- **The stop file mid-step.** `goals run --stop` from a second terminal ended the run with
+  exit 130 about 2 seconds later. The session was gone, and its `session.pid` and the
+  lock were removed.
+- **Signals.** SIGINT, SIGTERM and SIGHUP to the command each ended the run with exit 130
+  within about a second, with the signal named in the reason. The session was gone, and
+  its `session.pid` and the lock were removed.
+- **Charging a cut-off step.** After the stop file, the stopped step was charged its
+  whole allotment at once: the report showed $0.11 of $0.50 spent, the $0.10 allotment
+  plus the first step (`ask_to_stop`, the `--stop` command, is what prints that the
+  stopped step is charged its whole allotment). After SIGTERM, SIGHUP and SIGINT, the
+  run's reason said the step is left open and charged its whole allotment when the run
+  starts again, and the report showed only $0.01 spent; that later charge
+  (`charge_interrupted`) was seen only after SIGKILL.
+- **SIGKILL.** The session outlived the command (its own process group), and its
+  `session.pid` and the lock were left until the next `--resume`. That start stopped the
+  session (`stop_leftover_sessions`; the interrupted step's detail says "stopped the
+  session left running"), and `charge_interrupted` charged the step its whole allotment
+  and its whole `step_minutes` as active time. The run went on with new sessions, and
+  the goal completed (exit 0).
+- **The notify command** ran at the end of every run, with `GOALS_RUN_EXIT`,
+  `GOALS_RUN_MESSAGE` and, for a run that waited on the person, `GOALS_RUN_FILE`. It was
+  not saved anywhere in the goal's folder.
+- **Deny rules.** With the rules `tool_rules` builds, a session asked to Edit the event
+  log, Write a file under `runs/`, and run `git push`, `curl` and `rm -rf` was refused
+  each time; the Edit and Write refusals said the directory is denied by permission
+  settings. The event log was unchanged and no file was created. The session could still
+  read the event log.
+- **A budget hit.** With a $0.01 budget per step, a resumed step ended
+  `error_max_budget_usd`. The conversation's total was $0.0161, and the agent charged the
+  growth ($0.0108): $0.0008, about 8%, past the budget. The loop went on with new
+  sessions (so a fresh session took over after a reply step), and the goal completed with
+  $0.0492 of a $0.05 cap spent. The step cap was reached in the same step, and `decide`
+  gave done, which comes before a cap.
+- **The budget of a resumed session** counted only what it spent after the resume, not
+  the earlier conversation: in another run a resumed session ended with a conversation
+  total above its $0.02 budget, with no budget hit.
+- **The stall limit.** With a $0.02 budget per step, every session ended by itself under
+  its budget, but no phase was accepted three steps in a row, and the run ended stuck
+  (exit 4) with $0.07 spent.
+
+Still not seen: everything left in the two "Needs a paid probe" lists, and a plugin or
+hook that fails to load (other than the "Not logged in" case), a long goal with many
+sessions, other models, the tripwire catching a forged reply, a notify command that
+hangs, and a run on Linux.
 
 ## `goals run`, both ways
 
@@ -1071,6 +1162,14 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
   `--resume` and is charged the growth), `--reply` and its refusals, `waiting.md`, and
   `--notify-cmd` (its environment, every exit, a failing, missing and slow command, and
   that it is never saved).
+- `tests/test_unattended_runs_doc.py` reads the user guide's text and checks its facts
+  against the code: each default limit with its unit (`DEFAULT_LIMITS`), each exit code
+  with the meaning the report prints (`EXIT_MEANINGS`), the notify time limit in seconds
+  (`NOTIFY_SECONDS`), the stall counts (by calling `count_progress`), the worked examples
+  (by calling `step_shares` and `new_caps`), that the always-refused list is exactly the
+  code's refused commands and no command sits on the wrong list, which variables pass and
+  which do not, the secret file names, and the options of `goals run`. It cannot tell
+  whether the sentences around those facts are still right.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
