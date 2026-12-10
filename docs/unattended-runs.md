@@ -45,7 +45,7 @@ Do not use it when:
 - the work needs commands the run always refuses, such as `curl`, `gh` or `git push`
   (see [What a session may run](#what-a-session-may-run-and-what-it-can-see)).
 
-It has been seen working live once, on a tiny goal (see
+It has been tested live only on tiny goals, with one model (see
 [Seen working live](#seen-working-live)). Try it on a small goal first.
 
 **Every new goal asks you first.** Goals does not build anything until your yes to
@@ -180,8 +180,11 @@ What to know about them:
   `--pass-env`. Give them again with `--resume` or `--reply`. The commands the run
   prints repeat the ones it had.
 - **A step that is cut off** (by `--stop`, Ctrl-C or a crash) is charged its whole
-  share, since its real cost is not known.
-- How far a session can go past its own budget has not been measured yet.
+  share, since its real cost is not known. After Ctrl-C, a signal or a crash, it is also
+  charged its whole session clock as work time, when the run next starts.
+- **A session can go a little past its own budget.** In one live test, a session went
+  $0.0008 past a $0.01 budget (about 8%). The cap is checked between sessions, so a
+  run's total can end a little above its cap.
 
 ## What a session may run, and what it can see
 
@@ -316,7 +319,8 @@ A small script to start from (make it executable with `chmod +x tell-me.sh`):
 echo "$GOALS_RUN_MESSAGE" >> "$HOME/goals-runs.log"
 ```
 
-The notify command is tested, but has not been seen in a live run yet.
+In live tests the notify command ran at the end of every run. A notify command that
+hangs has not been seen live.
 
 ## Troubleshooting
 
@@ -426,7 +430,10 @@ charged.
 What to do: the message names the step and says what could not be checked, and the
 process group when it knows one. Look for a Claude Code session from that step that
 still runs, and stop it. Then remove that step's `session.pid` file and start again.
-This has not been seen in a live run yet.
+
+The usual case was seen live: after `kill -9`, the next start stopped the leftover
+session by itself and went on. The case where the run asks you has not been seen
+live.
 
 ### Less than one cent is left
 
@@ -476,18 +483,26 @@ message names the goal's folder: run the command from there.
   stuck, or an error. A phase counts as done only when Goals ran its checks and they
   passed, and with nobody watching, a check that was never run or always passes does not
   count.
+- **A session can go a little past its own budget,** so a run can end a little above
+  its cap (8% over one session's budget in a live test).
 - **A session can still change the goal's records, and the run's ledger, with a
-  script.** The rules are meant to keep file tools away from the event store and the
-  run's own files (not yet seen working live), but `python` is allowed. The reply check catches a reply recorded as yours that the run did not
-  deliver, after the step. It stops the run. It does not undo the reply.
-- **It has been seen working live once,** on a tiny goal with one model. Much of it has
-  only been tested with stand-ins (see below).
+  script.** In a live test the rules refused Edit and Write on the event log and the
+  run's folder, but `python` is allowed, and the session could still read the event log.
+  The reply check catches a reply recorded as yours that the run did not deliver, after
+  the step. It stops the run. It does not undo the reply. It has not yet been seen
+  catching one live.
+- **It has been tested live only on tiny goals,** with one model, and not on Linux.
+  Some parts have only been tested with stand-ins (see below).
 
 ## Seen working live
 
-One paid test on 2026-12-10: a tiny goal in a throwaway repository, run with Claude
-Haiku under a $0.50 cap, with limits set by hand rather than the defaults. It cost $0.06
-in total.
+All live tests so far ran on 2026-12-10 with Claude Haiku, on tiny goals, each in a
+fresh throwaway repository, with limits set by hand rather than the defaults. A first
+test cost $0.06, and a second batch about $0.28 in all.
+
+### First test: a goal from start to finish
+
+The first test ran under a $0.50 cap.
 
 | What | What was seen |
 |---|---|
@@ -502,18 +517,30 @@ in total.
 | Plugin and hooks | The session's record listed the Goals plugin as loaded, and every hook ran. |
 | Refused commands | The session tried a compound command that used `rm -rf`, writing files outside the goal's folder, and creating folders outside it. All were refused (the session's record lists them as permission denials). |
 
-Not seen yet, because no live run has tested them:
+### Second batch: stopping, crashes, limits and refusals
 
-- a session reaching its money budget, and how far past it the session goes;
-- stopping a session in the middle of a step;
-- Ctrl-C, SIGTERM or SIGHUP during a real run;
-- a session left running after a crash;
-- the notify command;
-- a plugin or hook that fails to load;
-- whether the rules that keep sessions from editing the goal's event store hold;
-- a longer goal with many steps;
-- other models.
+| What | What was seen |
+|---|---|
+| `--stop` during a step | From a second terminal, it ended the run with exit 130 about 2 seconds later. The session was gone. Its pid record was removed, the stop file was removed after the final save, and the lock was released. The step that was cut off was charged its whole share, as designed. |
+| Ctrl-C, SIGTERM and SIGHUP | Each ended the run with exit 130 within about a second, and the reason named the signal. The session was gone, and its pid record and the lock were removed. The step was left open, and charged at the next start. |
+| `kill -9` during a step | The session kept running (it runs in its own process group), and its pid record and the lock stayed behind. The next `goals run --unattended --resume` took over the dead run's lock and stopped the leftover session. It charged the cut-off step its whole share and its whole session clock as work time. Then it went on with new sessions, and the goal completed (exit 0). |
+| The notify command | It ran at the end of every run, with the exit code and a one-line message in its environment, and the `waiting.md` path for a run that waited on you. It was not saved anywhere in the goal's folder. |
+| Refused edits and commands | Asked to edit the goal's event log with the Edit tool, to write a file in the run's folder with the Write tool, and to run `git push`, `curl` and `rm -rf`, the session was refused each time. The event log was unchanged and no file was created. The session could still read the event log. |
+| A session reaching its budget | With a $0.01 budget per session, a resumed session ended at its budget. Its conversation total was $0.0161, and only the growth ($0.0108) was charged: $0.0008 over its budget, about 8%. New sessions went on, and the goal completed with $0.0492 of a $0.05 cap spent. The step limit was reached in the same step, and the run counted the goal as done. |
+| A budget after a resume | The budget counted only what the session spent after the resume, not the earlier conversation. In another run, a resumed session finished with a conversation total above its $0.02 budget, and no budget hit. |
+| The stall limit | With a $0.02 budget per session, every session ended on its own under its budget, but no phase was accepted three steps in a row. The run ended stuck (exit 4), with $0.07 spent. |
 
-One lesson from the same day: a first attempt started from a stripped-down environment
+### Not seen yet
+
+No live run has tested these:
+
+- a plugin or hook that fails to load (other than the "Not logged in" case below);
+- a long goal with many sessions;
+- other models;
+- the reply check catching a forged reply;
+- a notify command that hangs;
+- a run on Linux.
+
+One lesson from the first test: an attempt started from a stripped-down environment
 ended with "Not logged in" after 2 seconds, at no cost. See
 ["Not logged in"](#not-logged-in).

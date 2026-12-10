@@ -291,7 +291,7 @@ goals run --status                   # from a second terminal; --stop asks it to
 
 A new goal stops first for your yes (exit 2), with a `waiting.md` saying what is asked.
 It is not a sandbox: for a project whose files you would not give to someone you do not
-know, run it in a disposable copy. Seen working live once, on a tiny goal. Read
+know, run it in a disposable copy. Tested live so far on tiny goals, with one model. Read
 [docs/unattended-runs.md](docs/unattended-runs.md) first: limits, what a session may run,
 exit codes, troubleshooting.
 
