@@ -1073,7 +1073,7 @@ def run(
         if stop and status or used or reply is not None:
             _refuse("--stop and --status take only --goal (and --run-id for --status)")
         code = run_command.stop_or_status(stop=stop, cwd=Path.cwd(), goal_id=goal, run_id=run_id,
-                                          out=typer.echo, err=_echo_err)
+                                          out=echo_safely, err=_echo_err)
         raise typer.Exit(code)
     if unattended or reply is not None:  # --reply goes on with a run, as --resume does
         if adapter != "auto":
@@ -1084,7 +1084,7 @@ def run(
             claude_bin=claude_bin, reply=reply, notify_cmd=notify_cmd,
         )
         code = run_command.start_run(options, cwd=Path.cwd(), environ=os.environ,
-                                     out=typer.echo, err=_echo_err)
+                                     out=echo_safely, err=_echo_err)
         raise typer.Exit(code)
     if used or goal is not None or run_id is not None:
         _refuse(f"{', '.join(used) or '--goal and --run-id'} only work with --unattended")
@@ -1096,8 +1096,16 @@ def run(
     _handle(inner)
 
 
+def echo_safely(text: str, err: bool = False) -> None:
+    """`typer.echo`, except that it never raises on what the stream cannot encode: that is
+    replaced by "?" (`run_command.encodable`), the rest is printed as it is. Every line
+    `goals run` prints goes through it, since a run's reason holds text from a session."""
+    stream = sys.stderr if err else sys.stdout
+    typer.echo(run_command.encodable(text, getattr(stream, "encoding", None)), err=err)
+
+
 def _echo_err(text: str) -> None:
-    typer.echo(text, err=True)
+    echo_safely(text, err=True)
 
 
 def _refuse(text: str) -> None:

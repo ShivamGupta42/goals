@@ -43,6 +43,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1272,6 +1273,23 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
     return "\n".join(lines)
 
 
+def encodable(text: str, encoding: str | None) -> str:
+    """`text` with each character `encoding` cannot encode replaced by "?"; whatever it can
+    encode stays as it is. None, or a name Python does not know as a text encoding, is
+    taken as UTF-8 and ASCII respectively.
+
+    The run's reason holds text from a session (Claude Code's own words, such as
+    "Not logged in \u00b7 Please run /login"), so it may hold a character the terminal or
+    the filesystem encoding of this machine lacks. Writing it raised UnicodeEncodeError,
+    which ended the report before the notify command ran. Everything that prints it, or
+    hands it to a command, goes through here."""
+    name = encoding or "utf-8"
+    try:
+        return text.encode(name, errors="replace").decode(name, errors="replace")
+    except LookupError:  # not an encoding, or not one for text
+        return text.encode("ascii", errors="replace").decode("ascii")
+
+
 def run_notify(command: str, *, code: int, message: str, waiting: Path | None,
                environ: Mapping[str, str], err: Writer) -> None:
     """Run the `--notify-cmd` command once a run has ended, as you typed it, through the shell.
@@ -1282,10 +1300,13 @@ def run_notify(command: str, *, code: int, message: str, waiting: Path | None,
     variables, not `--pass-env` ones, nothing else. Nothing goes on its command line, and
     its stdin is closed. It gets its own process group; after `NOTIFY_SECONDS`, or on
     Ctrl-C, that whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
-    start, fails or is stopped is said on `err`; the run's exit code never changes.
+    start, fails or is stopped is said on `err`; the run's exit code never changes. The
+    message goes in as the filesystem encoding can carry it (`encodable`): a command that
+    could not be given its environment would not start.
     """
     env = {name: environ[name] for name in (*BASE_ENV, *GOALS_ENV) if name in environ}
-    env.update({NOTIFY_MESSAGE: message, NOTIFY_EXIT: str(code)})
+    env.update({NOTIFY_MESSAGE: encodable(message, sys.getfilesystemencoding()),
+                NOTIFY_EXIT: str(code)})
     if waiting is not None:
         env[NOTIFY_FILE] = str(waiting)
     unchanged = "the run's exit code is unchanged"
