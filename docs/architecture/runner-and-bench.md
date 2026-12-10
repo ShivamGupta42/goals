@@ -14,20 +14,21 @@ what is only planned.
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. The bench uses it, and so does the Claude Code agent below. |
 | `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
-| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, only the loop calls them** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
-| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, only the loop calls them; the Claude Code agent also calls `step_state`** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
-| `src/goals/run_loop.py` | **BUILT, nothing calls it yet** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
-| `src/goals/run_claude.py` | **BUILT, nothing calls it yet** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
-| `goals run` | **BUILT, small** | Prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`). It does not start or control any agent process. |
-| Unattended autopilot under the `goals run` name | **PLANNED, not built** | The command line that would pick the agent's policy and drive sessions through a goal with the loop, and a Codex agent. The code comment on `RUNNER_STEP_ENV` in `src/goals/agent_hooks.py` and the "Mode B standalone runner" section of `ROADMAP.md` describe it. |
-| Seams the autopilot would use | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts), `GOALS_UNATTENDED` (stricter proof), `GOALS_ENFORCE` with its caps (the Stop gate) |
+| `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, the loop calls them; the command reads the ledger for `--status`** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
+| `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, the loop calls them; the Claude Code agent also calls `step_state`, the command `find_goal`, the lock reader and the stop file** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
+| `src/goals/run_loop.py` | **BUILT, the command calls it** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
+| `src/goals/run_claude.py` | **BUILT, the command calls it** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
+| `goals run` | **BUILT, small** | Without `--unattended`: prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`), as before. It does not start or control any agent process. |
+| `goals run --unattended` (`src/goals/run_command.py`) | **BUILT** | The command: picks the session's policy (limits, tools, environment), creates or finds the goal, and drives Claude Code sessions through it with the loop. Also `--resume`, `--stop` and `--status`. See [The command](#the-command). |
+| A Codex agent, delivering your reply to the session that asked | **PLANNED, not built** | The "Mode B standalone runner" section of `ROADMAP.md` describes them. |
+| Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts) and `GOALS_UNATTENDED` (stricter proof), on every step. `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
 
 ## How to read this
 
 - The first diagram shows one bench run, from the command you type to the saved
   verdict.
-- The second diagram shows today's `goals run` next to the planned autopilot.
-  Boxes whose label starts with PLANNED do not exist in the code.
+- The second diagram shows `goals run` both ways: the printed instruction, and the
+  unattended run. Boxes whose label starts with PLANNED do not exist in the code.
 
 ## One bench run
 
@@ -101,7 +102,7 @@ own checkout even when another `goals` is installed.
 | Request | `SessionRequest` | prompt, folder, model (None: no `--model`), plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note; for an unattended run also a session id, denied tools, a stop check with its poll interval, and a pid file |
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
-| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two |
+| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
 | Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
@@ -129,9 +130,9 @@ before it reads the goal.
 
 ## Goal reader, lock and stop file
 
-The second piece gives the decision core real inputs and keeps a run safe. Only the
-loop calls it (the Claude Code agent also calls `step_state`), and no command-line
-option starts either.
+The second piece gives the decision core real inputs and keeps a run safe. The loop
+calls it; the Claude Code agent also calls `step_state`, and the command `find_goal`, the
+lock reader and the stop file.
 
 - **Goal reader** (`src/goals/run_state.py`). `find_goal` picks the goal to run
   with the engine's own lookup (`active_goal_dir`), so the run and its agent
@@ -178,8 +179,8 @@ folder, an agent, a run id, the caps, a clock and a source of session ids, and
 returns a `RunResult`: the final decision, the final ledger and the exit code. The
 agent is any function that takes a `StepRequest` and returns a `StepOutcome`: the
 tests' scripted fake, or the Claude Code agent (`run_claude.py`, below). No Codex
-agent is built. Nothing in `src/goals/` calls the loop, and no command-line option
-starts it. Every time and session id comes from what is passed in, so the same
+agent is built. `goals run --unattended` (`run_command.py`, below) is the only caller.
+Every time and session id comes from what is passed in, so the same
 script, caps, clock and ids give the same ledger file, byte for byte.
 
 Files, all in the goal's `runs/` folder:
@@ -244,7 +245,7 @@ check that was never run (a manual one) or that always passes does not count, an
 the first phase cannot be accepted without your yes on record. The loop reads the
 goal between steps, so it must read it the way its agents do: it does not start
 unless `GOALS_UNATTENDED` is set in its own process. It never sets it, and never
-changes its own environment; the command that starts the loop will set it. Today
+changes its own environment; the command that starts the loop sets it. Today
 the setting does not change who the goal waits on, only what the engine accepts. A
 test reads a goal whose first phase has no yes from you both ways, at five points,
 and gets the same state each time; only accepting that phase differs. Requiring the
@@ -254,11 +255,11 @@ setting keeps the two reads from drifting apart if that changes.
 first step of a start another prompt; whether that helps is not known yet. A step
 may spend all the run has left under its money cap and its token cap (none for a
 kind with no cap), unless the caller gives a share, which is cut to what is left.
-There is no default share and no new limit number. A step's clock is
-`step_minutes`, cut to the active time left. Because a step cut off by a crash is
-charged its whole allotment, a crash charges everything the run had left, and the
-run ends at its cap the next time it starts. A per-step share would avoid that,
-but it is a number the owner must choose; a later slice may add one.
+The loop has no default share; the command always gives one (a tenth of each cap
+unless told otherwise). A step's clock is `step_minutes`, cut to the active time
+left. Because a step cut off by a crash is charged its whole allotment, a crash
+with no share charges everything the run had left, and the run ends at its cap the
+next time it starts; with the command's share it charges one share.
 
 **The stop file** is checked before each step and right after one. Each step's
 request also carries `should_stop`, which looks for it, so an agent can stop its
@@ -273,7 +274,8 @@ before is honoured the same way when a run starts.
 
 **Ctrl-C** while the agent runs ends the run as stopped, exit 130. The ledger is
 saved with a reason saying which step was left open, and the next start charges
-that step its whole allotment. Nothing else that ends the process is caught.
+that step its whole allotment. The loop catches nothing else that ends the process;
+the command turns SIGTERM and SIGHUP into Ctrl-C.
 
 **Failures.** Every expected failure ends the run with exit 5 and a plain reason,
 never a traceback: `GOALS_UNATTENDED` is not set, the goal cannot be found or its
@@ -298,10 +300,10 @@ the run's own reason.
 | 2, needs you | Still needs you, at once, unless the goal changed: once the question is answered and closed, it goes on. |
 | 3, a cap | Stops at the cap again at once. A saved run's caps cannot be raised: start a new run id with new caps. |
 | 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
-| 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first, which with the default allotment reaches the cap. |
+| 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first: one session's share under the command; with no per-step share, everything that was left, which reaches the cap. |
 | 130, stopped by the stop file | Goes on: the run that stopped saved its ledger with nothing left open and removed the stop file. |
-| 130, a step stopped at your request | The stopped step was charged its whole allotment: the Claude Code agent never counts a stopped session's cost as known. With no per-step share that is everything that was left, so the next start ends at the cap (exit 3), as after Ctrl-C. An agent that reports a stopped step's cost lets the next start go on. |
-| 130, stopped by Ctrl-C | Ends at the cap (exit 3). Ctrl-C left a step open, and the next start charges it its whole allotment, which with no per-step share is everything that was left. |
+| 130, a step stopped at your request | The stopped step was charged its whole allotment: the Claude Code agent never counts a stopped session's cost as known. Under the command that is one session's share, so the next start goes on; with no per-step share it is everything that was left, and the next start ends at the cap (exit 3). |
+| 130, stopped by Ctrl-C (or, under the command, SIGTERM or SIGHUP) | Ctrl-C left a step open, and the next start charges it its whole allotment: one session's share under the command, so it goes on; with no per-step share, everything that was left, so it ends at the cap (exit 3). |
 | 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
 **Not tested, because nothing can do it yet:** the live reply flow, where your
@@ -309,12 +311,11 @@ answer reaches the session that asked. Stopping a step while it runs, a session 
 running by a loop killed hard, and the plugin and hook checks are tested with the
 Claude Code agent and stand-in `claude` scripts (`tests/test_run_claude.py`).
 
-Not built yet: the command line, a Codex agent, `waiting.md`, telling you when a run
-needs you, delivering your reply to the session that asked, and the default limit
-numbers.
-When the command line is built, it must never fork or turn itself into a background
-process after the loop takes the lock: the lock holds the pid of the process that
-took it, and a child with another pid would make it look dead and open to takeover.
+Not built yet: a Codex agent, `waiting.md`, telling you when a run needs you, and
+delivering your reply to the session that asked.
+The command never forks or turns itself into a background process after the loop
+takes the lock: the lock holds the pid of the process that took it, and a child with
+another pid would make it look dead and open to takeover.
 
 **What an agent must do**, and where the Claude Code agent stands:
 
@@ -330,20 +331,21 @@ took it, and a child with another pid would make it look dead and open to takeov
   caps set no `step_minutes`. The loop gives no money allotment without a money cap,
   and a clock only when `step_minutes` is set. *The Claude Code agent requires both:
   without them every step is refused, so a run under a token-only cap or with no
-  `step_minutes` ends with exit 5 at its first step. The command must set them.*
+  `step_minutes` ends with exit 5 at its first step. The command sets both: it requires
+  a money cap and always sets `step_minutes`.*
 - Merge `StepRequest.env` over the session's base environment, never pass it alone.
   *Done: over `base_env`, which the caller passes; the agent never reads its own
   process environment.*
 - Not count on `GOALS_ENFORCE`, `GOALS_MAX_TOKENS` or `GOALS_MAX_PHASE_ATTEMPTS`
-  being set on a step: the loop sets none of them. Whether steps get them is decided
-  later, with the limit numbers.
+  being set on a step: the loop sets none of them, and the command passes none (they
+  are not on its environment allowlist; `--pass-env` can pass one).
 - Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
   session that asked. Every loop step carries that variable, so the reply hook
   records nothing in it. Until that step exists, a goal waiting on your yes ends the
   run with exit 2.
 - Expect a run whose agent never asks you and never gets the first phase accepted
-  to step until its money cap, unless a stall limit is set. The stall limit is a
-  number for the owner to choose.
+  to step until its money cap, unless a stall limit is set. *The command sets one: 3
+  by default.*
 - Expect the tool to overshoot the budget it is given by up to one turn. A crash
   then loses that excess, since an interrupted step is charged its allotment. *Not
   measured: no saved session reached its budget; it needs a paid probe.*
@@ -351,21 +353,20 @@ took it, and a child with another pid would make it look dead and open to takeov
   group. *Handled when the caller passes `cleanup=stop_leftover_sessions`: the next
   start on the goal, whatever its run id, stops that session (from its pid file) before
   it reads a ledger. Only a loop killed hard (SIGKILL) leaves one: Ctrl-C stops the
-  session on the way out. SIGTERM and SIGHUP end the loop without that clean-up today;
-  the command must turn them into the Ctrl-C path.*
+  session on the way out, and the command turns SIGTERM and SIGHUP into the Ctrl-C
+  path.*
 
 ## The Claude Code agent
 
 `src/goals/run_claude.py` is the loop's agent for Claude Code: each step is one
-headless session through the session starter. Nothing calls it yet, and no
-command-line option builds it.
+headless session through the session starter. The command builds it.
 
 **Inputs, none with a default.** `claude_agent` takes the model (None: no `--model`,
 the tool picks), the allowed tools (at least one), the denied tools (may be empty),
 the environment a session starts from (`base_env`), the plugin folder, the extra
 folder (`--add-dir`), the `claude` program and how often a stop is looked for. The
 module makes none of these choices and never reads its own process environment; the
-command will. Fixed in the session starter, as for the bench: settings from the
+command does (see [The command](#the-command)). Fixed in the session starter, as for the bench: settings from the
 project only (`--setting-sources project,local`), edits accepted, no permission
 prompts.
 
@@ -486,56 +487,292 @@ only):
   shows for a hook that fails, and how to tell the goals plugin's SessionStart hook
   from another plugin's or the project's.
 - That `--disallowedTools` after `--allowedTools` works as meant: no saved session
-  used it.
+  used it. The same goes for every rule the command passes: the `Edit(//...)` and
+  `Write(//...)` denies on the event store and `runs/` (and whether a path's other
+  spelling, such as `/var` for `/private/var`, is needed), the `git -C <folder> <command>`
+  allows and push deny, and the `goals run` deny. None has been seen working in a real
+  session; the command's tests check only that they are passed to `claude`. A
+  `git -C '<path with a space>'` rule also depends on the session copying the quoting
+  exactly as the handoff prints it.
+- Whether an in-place run inside the goals checkout itself can edit anything: Claude
+  Code's permission docs list a folder loaded with `--plugin-dir` as a protected path,
+  whose writes prompt in `acceptEdits` mode, so with no prompts every edit there may be
+  refused.
 - Whether helper agents still running when the result record is written go on
   billing after it, and whether anything ever follows the result record in a session
   that ends by itself. The agent counts a cost as known only when the result record
   is the last line.
 
-**The command must** (the slice that builds the agent and starts the loop):
+**What the agent needs from the command**, and where it stands:
 
-- Give a money cap (or a per-step share) and `step_minutes`, and a session id source
-  that gives UUIDs, or every step is refused.
-- Pass `cleanup=stop_leftover_sessions` to `run_loop`, so a session a dead run left
-  running is stopped before the next start does anything. A test in that slice should
-  pin it.
-- Install SIGTERM and SIGHUP handlers that take the Ctrl-C path (raise
-  `KeyboardInterrupt`), so a loop told to end stops its session on the way out instead
-  of leaving it running.
-- Deny the capped session any write under the goal's `runs/` folder: its ledgers, the
+- A money cap (or a per-step share) and `step_minutes`, and a session id source that
+  gives UUIDs, or every step is refused. *Done: `--max-usd` is required, `step_minutes`
+  defaults to 30, and session ids are `uuid4`.*
+- `cleanup=stop_leftover_sessions` passed to `run_loop`, so a session a dead run left
+  running is stopped before the next start does anything. *Done, with `recover` too;
+  `tests/test_run_command.py` pins both.*
+- SIGTERM and SIGHUP handlers that take the Ctrl-C path (raise `KeyboardInterrupt`),
+  so a loop told to end stops its session on the way out instead of leaving it running.
+  *Done; the old handlers are put back after the run.*
+- The capped session denied any write under the goal's `runs/` folder: its ledgers, the
   lock, the stop file and the pid files are what the run charges, stops and trusts.
-  That is the real fix; the clean-up's checks above are defence in depth, not a
-  sandbox.
-- Charge a step that resumes a session (to deliver your reply) what the session's
-  totals grew by, not the totals, which include the earlier runs.
+  *Done with `Edit` and `Write` deny rules naming that folder in each spelling, and the
+  goal's event store too; the clean-up's checks above stay as defence in depth. It is not a sandbox: a session that
+  runs Python can still write there.*
+- A step that resumes a session (to deliver your reply) charged what the session's
+  totals grew by, not the totals, which include the earlier runs. *Not built: no step
+  resumes a session yet.*
 
-## Today's `goals run` and the planned autopilot
+## The command
+
+`goals run --unattended` (`src/goals/run_command.py`; the options are in `run` in
+`src/goals/cli.py`) is the only caller of the loop and the Claude Code agent. It is the
+first piece that can spend your money, so it refuses everything it can before a session
+starts.
+
+```
+goals run --unattended "add tags to posts" --max-usd 5      # create the goal, then run it
+goals run --unattended --max-usd 5                          # run the goal in this folder
+goals run --unattended --resume [--run-id ID]                # go on with a run
+goals run --stop                                             # from a second terminal
+goals run --status [--run-id ID]                             # read-only
+```
+
+**Limits.** The owner approved these defaults; they sit in one place,
+`DEFAULT_LIMITS`, and each can be changed for one run with its option.
+
+| Option | Default | What it bounds |
+|---|---|---|
+| `--max-usd` | none: required | What the whole run may spend. A token cap alone is refused: every Claude Code session needs a money budget. |
+| `--max-tokens` | none | An optional extra cap on tokens. |
+| `--max-hours` | 4 | Active work time: the sum of the sessions' times. |
+| `--step-minutes` | 30 | One session's clock. |
+| `--max-steps` | 25 | Sessions in the run. |
+| `--max-failed-reviews` | 3 | Failed reviews on one phase before the run gives up (exit 4). |
+| `--max-stalled-steps` | 3 | The stall count: a step with no phase accepted adds 1, a step that records nothing adds 2, so two silent steps in a row reach 3 (exit 4). |
+| `--step-share` | 0.1 | The most one session may spend, as a share of the money cap and of a token cap. A step cut off by a crash or a signal is charged one share, not all that is left. |
+
+`--model` has no default: no `--model` flag is passed, and Claude Code picks.
+
+**Before any session** (each refusal is a plain message, exit 1, nothing spent):
+
+1. Not from inside a run: with `GOALS_RUNNER_STEP` set (the loop sets it on every step,
+   and everything a step starts inherits it, a check `goals phase verify` runs
+   included), starting or resuming a run is refused, since it would spend past the
+   outer run's cap. `--stop` and `--status` are not refused there (see
+   [Inside an agent step](#inside-an-agent-step)).
+2. The options: the limits above; a share of the money cap under one cent, or of a
+   token cap under one token, is refused, and so is a `--max-usd` too large to count in
+   cents exactly (above 2^53 cents, where a float loses cents), a `--run-id` that cannot
+   name a folder, an empty `--model`, and an `--allow` rule that is empty or starts with
+   `-`.
+   Options that only mean something with `--unattended` are refused without it, so
+   `goals run` alone still only prints the instruction.
+3. `--pass-env` names must be set here.
+4. The goals plugin folder, which sessions load with `--plugin-dir`: the checkout this
+   `goals` package runs from (a source checkout or an editable install), else the
+   folder the installed package was built from, as its `direct_url.json` says. A
+   folder counts only with `.claude-plugin/plugin.json` naming `goals` and
+   `hooks/hooks.json`. A package installed some other way has no plugin folder to
+   find, and the run is refused.
+5. The `claude` program, on the PATH sessions get (`--claude-bin` is a hidden option
+   for tests), and `goals` on that same PATH: the plugin's hooks and every step's
+   instructions call it. `PYTHONPATH` and `VIRTUAL_ENV` are not passed to sessions, so
+   they run the `goals` that PATH finds, not necessarily the copy running the command;
+   that matters when you run it from a source checkout. The header says which one.
+6. The goal. With an objective, the goal is created first with the engine's own start
+   (`start_workflow`, the workspace rules of `goals start`, never a question even at a
+   terminal). Either way the run works in the goal's own folder (`goal_folder`: the
+   worktree the engine made, or the repository's root for a goal worked in place),
+   whatever folder the command was started in: sessions work there, it is their
+   `--add-dir`, and the git rules name it, as the handoff and the evidence file do.
+   Before creating it, the folder must be in a git repository whose path a deny rule
+   can name (no parentheses, brackets, `*`, `?`, `\`, `!`, `#` or control characters:
+   the goal's folders will be in it or beside it), and for a goal worked in place it
+   must pass the secrets check below. Without an objective, `find_goal`
+   picks the goal (`--goal ID` to name one), refusing when two unfinished goals make
+   the choice unclear. A refusal found after an objective created its goal says the
+   goal exists and how to start it (`--goal <id>`), since the objective would now make
+   a second one.
+7. The goal's folder must be in a git repository and hold no untracked secret file:
+   `git status --porcelain -z --untracked-files=all` (with optional locks off, so not
+   even git's index is refreshed) must list no file git neither tracks nor ignores
+   whose name matches `SECRET_FILE_PATTERNS` (`.env`, `.env.*`, `*.env`, `.envrc`,
+   `.netrc`, `.npmrc`, `.pypirc`, `credentials.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`,
+   `*.jks`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`) and not
+   `NOT_SECRET_PATTERNS` (`.env.example`, `.env.sample`, `.env.template`, `*.pub`,
+   `public.pem`). The message names each file and says to move it out of the folder,
+   since a session can read a file git ignores too (`cat` is allowed), or to accept
+   that risk by ignoring it. A `*.key` file that holds no private key (a Keynote deck)
+   cannot be told apart by its name, and the message says so. The check reads git
+   status only, so it does not cover: the base checkout of a goal in its own worktree
+   (untracked files stay behind there, but a session can still read them by path), a
+   nested git repository (git lists only its folder), a file a global gitignore hides,
+   or a secret staged but never committed (git tracks it).
+8. The run id: `--run-id`, or the time and a random part. A new run under an id that
+   exists is refused; `--resume` without `--run-id` takes the goal's only run, and
+   refuses when there are several.
+
+**What a session gets.**
+
+- Tools allowed without asking (`ALLOWED_TOOLS`): `goals`, `git add`, `commit`,
+  `status`, `diff` and `log` (also in the `git -C <goal folder>` form the goal's
+  handoff tells sessions to use, since a rule for `git add` does not match it), `uv`,
+  `python` and `python3`, `pytest`, `ls`, `cat`, and the Skill tool. Editing files
+  needs no rule: every session runs with `acceptEdits`. `--allow "<rule>"` adds a rule.
+- Tools always refused (`DENIED_TOOLS`): `git push` (also as `git -C <goal folder>
+  push`), `gh`, `curl`, `wget`, `ssh`, `sudo`, `rm -rf` and the same command spelled
+  `rm -fr`, `rm -r -f`, `rm -f -r`, `rm -Rf`, `rm -fR` and `rm --recursive --force`,
+  and `goals run`, the one goals command that can start agent sessions (the others start
+  none: `goals adapter check` runs only `claude --version` and `codex features list`).
+  These are pattern matches on the command as written, not a guarantee: `rm -r -v -f`
+  or `/bin/rm -rf` is not matched.
+- Edits refused in the goal's own folder (`.agent-workflow/goals/<goal id>/`), as
+  `Edit(//<path>)` and `Write(//<path>)` rules: everything under `runs/` (the ledgers,
+  the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
+  (`events.jsonl`, where your recorded replies live, its lock, and `goal.json`), so a
+  session cannot forge your yes with a file tool. Each path is named as given, resolved,
+  as reached from the folder the session works in (git gives it resolved; a folder
+  reached through a symlink is named through it too), and on macOS in its short form
+  (`/var/...` for `/private/var/...`). The rest of the
+  goal's folder is not denied, because the handoff tells sessions to write there: the
+  evidence draft (`evidence-p1.json`, also `evidence_file` in `goals next --json`) and
+  `architecture.md`. Claude Code's permission docs say an `Edit(path)` rule also covers
+  writes (every tool that edits files), and that a `Write(path)` rule is accepted but may
+  never match; both are passed, and the `Edit` rule is the one relied on. A deny rule
+  wins over an allow rule. None of these rules has
+  been seen working in a real session yet (see "Needs a paid probe" above). The
+  `goals run` deny also refuses step 15 of the full handoff (`goals run --adapter`) and
+  a `goals run --stop` or `--status` typed by a session; `goals next` gives the same
+  instruction.
+- The environment: `PATH`, `HOME`, `LANG`, `TERM`, `USER`, `SHELL`, `TMPDIR`;
+  `GOALS_HOME` (`GOALS_ENV`: Goals' own folder setting, not a secret, so the session's
+  `goals` commands and hooks use the folder the run uses, not `~/.goals`); Claude Code's
+  own login variables (`CLAUDE_LOGIN_ENV`: the API key and tokens, the base URL and
+  custom headers, profiles and federation, `CLAUDE_CONFIG_DIR`, and the Bedrock, Google
+  Cloud, Foundry and client-certificate ones, each a row of Claude Code's environment
+  variable reference); and each `--pass-env NAME`. Each only when set here. Nothing
+  else: not `GOALS_ENFORCE`, not general cloud credentials or regions. The loop adds
+  `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
+- The working folder as its `--add-dir`, so it grants no other folder, and a stop
+  check every `POLL_SECONDS` (2): a number the owner has not been asked about.
+- What else a session may do without asking, by Claude Code's own rules (not the lists
+  above): `acceptEdits` also approves `mkdir`, `touch`, `rm`, `rmdir`, `mv`, `cp` and
+  `sed` inside the working folder; the built-in read-only commands (`head`, `tail`,
+  `grep`, `find`, `cd`, read-only `git` and others) run without asking; and in a `-p`
+  session a read outside the working folder runs without the first-read prompt.
+  `--setting-sources project,local` means the project's own settings load, while your
+  user settings in `~/.claude` do not. Per Claude Code's permissions page, the allow
+  rules (and extra folders) of a project's `.claude/settings.json` apply only once that
+  folder has been trusted, and a `-p` session never shows the trust dialog; so assume
+  they apply whenever this repository was ever trusted in an interactive session on
+  this machine. An untracked `.claude/settings.local.json` applies its allow rules
+  without that step (a `-p` session counts as trusted for its check). Deny and ask rules
+  always apply. Project hooks and the `.mcp.json` servers settings enable may run too.
+- Variables a session may need that the allowlist drops, to name with `--pass-env`:
+  `GOALS_MAX_PHASE_ATTEMPTS`, `PYTHONPATH`, `VIRTUAL_ENV`, `UV_*`, `XDG_CONFIG_HOME`,
+  `GIT_CONFIG_GLOBAL`, `SSH_AUTH_SOCK`, `GPG_TTY`, `LC_ALL`, `TZ`, `HTTPS_PROXY`,
+  `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `AWS_REGION`, `AWS_PROFILE`, `CLOUD_ML_REGION`,
+  `ANTHROPIC_MODEL`.
+
+**During the run.** The command prints a warning to stderr that this is not a sandbox
+(allowing `python` already allows any code; for any project whose files you would not
+give to someone you do not know, use a disposable copy; its changes land on the goal's
+own branch for you to review and merge, and the run itself pushes nothing), and how to
+reach the run from a second terminal. It sets `GOALS_UNATTENDED=1` in its own
+process, turns SIGINT, SIGTERM and SIGHUP into the Ctrl-C path while the loop runs
+(the old handlers come back after), and passes `cleanup=stop_leftover_sessions` and
+`recover` to the loop. Only the first signal acts; later ones are remembered and
+ignored, so they cannot cut short the stopping of a session (one that ignores SIGTERM
+gets SIGKILL after a wait), which would leave it running. The report names the signal
+(the loop's saved reason says Ctrl-C whichever it was). A signal between steps also
+ends the run with exit 130.
+
+**Inside an agent step.** Every step's session has `GOALS_RUNNER_STEP` set, and so does
+everything it starts. Two separate guards apply there:
+
+| Typed in a step | The command | The session's Bash tool |
+|---|---|---|
+| `goals run --status` | Works: it only reads. | Refused by the `goals run` deny rule. |
+| `goals run --stop` | Works: it leaves the stop file. | Refused by the `goals run` deny rule. |
+| `goals run --unattended` (start) | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended --resume` | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+
+So a session's own Bash tool runs none of them. The command's refusal is what holds
+where the deny rule does not: a check command `goals phase verify` runs, a script the
+session starts with `python`, or a rule written another way. There, `--status` and
+`--stop` still work, and starting or resuming a run never does.
+
+**A small remainder.** When less than one cent is left under the money cap, the money
+cap is not reached, but the Claude Code agent refuses the next step (a budget under one
+cent), so the run ends with exit 5, and so does every start after it. Shares make such
+remainders likelier. Start a new run with new limits.
+
+**`--resume`** goes on with a saved run under its own caps: a limit option that differs
+from the saved one is refused, and one that matches is fine. The share is not saved,
+so a resumed run takes `--step-share` or the default. **`--stop`** leaves the stop
+file in the goal's `runs/` folder and says what that does: the run holding the lock
+stops its session within a few seconds and ends with exit 130 (the stopped step is
+charged its whole allotment), or, with no run going, the next start stops at once.
+**`--status`** prints each run (or the one named): steps, spend against the cap,
+tokens when capped, active time, why it last ended, an open step, where the ledger is;
+what all runs on the goal spent against their caps; then who holds the lock (pid, host,
+since when) and whether a stop file is there. It reads only, and never takes the lock.
+
+**Spending across runs.** Every plain start is a new run with a whole new cap, so a run
+started again and again can spend its cap many times over. The header says what earlier
+runs on the goal spent against their caps, and `--status` what all of them did. It is
+shown only: no limit spans runs.
+
+**The end.** A short report: why the run ended, spend against the cap, steps, active
+time, where the ledger is, and what to do next. After exit 2, 5 or 130 that is the whole
+`--resume` command, repeating the options that are not saved with the run
+(`--step-share`, `--model`, `--allow`, `--pass-env`); its limits are saved. When less
+than one cent is left under the money cap, resuming cannot start a session, so the
+report says to start a new run with a new cap instead. For a done goal it lists each check
+the engine ran, with its command, and says when one always succeeds and so proves
+nothing (`is_empty_check`). The exit code is the loop's.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The goal is complete. |
+| 1 | Refused before any session started (or `--stop` and `--status` failed). Nothing was spent. |
+| 2 | The goal needs you. A new goal's first phase needs your yes on record, so a first run ends here: answer in an attended session, then `--resume`. A command line Typer cannot parse also exits 2. |
+| 3 | A limit was reached. |
+| 4 | Stuck: failed reviews or stalls. |
+| 5 | An agent or tool error. |
+| 130 | Stopped: the stop file, Ctrl-C, SIGTERM or SIGHUP. |
+
+**Not a sandbox.** The deny rules and the refusal inside a step are defence in depth.
+A deny rule matches the command as it is written: Claude Code's docs say `git -C . push`
+(other than the goal folder's own spellings), `/usr/bin/curl` and `sh -c` get past one,
+and a session that may run Python, or a check command `goals phase verify` runs, may run
+anything and write anywhere, the event store and `runs/` included.
+
+## `goals run`, both ways
 
 ```mermaid
 flowchart LR
-    today["goals run<br/>cli.py run"]
+    run["goals run<br/>cli.py run"]
     plan["mode_a.build_mode_a_plan"]
     text["Prints the next instruction<br/>for you or the agent to paste"]
-    auto["PLANNED: unattended autopilot<br/>command line, Codex agent"]
-    loop["run_loop.py<br/>BUILT, nothing calls it yet"]
-    agent["run_claude.py<br/>BUILT, nothing calls it yet"]
-    starter["runner/claude.py<br/>BUILT, used by the bench and run_claude.py"]
-    env["PLANNED: sets GOALS_RUNNER_STEP<br/>on the sessions it starts"]
-    hook["Reply hook records nothing<br/>while it is set, BUILT"]
-    gate["GOALS_UNATTENDED proof rules<br/>BUILT"]
-    stop["GOALS_ENFORCE Stop gate and caps<br/>BUILT"]
-    today --> plan --> text
-    auto -.-> loop
-    auto -.-> agent
-    agent --> starter
-    auto -.-> env -.-> hook
-    auto -.-> gate
-    auto -.-> stop
+    command["run_command.py<br/>--unattended, --resume, --stop, --status"]
+    loop["run_loop.py<br/>the loop"]
+    agent["run_claude.py<br/>the Claude Code agent"]
+    starter["runner/claude.py<br/>used by the bench and run_claude.py"]
+    env["GOALS_RUNNER_STEP and GOALS_UNATTENDED<br/>on every step"]
+    hook["Reply hook records nothing<br/>while GOALS_RUNNER_STEP is set"]
+    gate["GOALS_UNATTENDED proof rules"]
+    codex["PLANNED: a Codex agent"]
+    run --> plan --> text
+    run --> command --> loop
+    command --> agent --> starter
+    loop --> env --> hook
+    env --> gate
+    command -.-> codex
 ```
 
-The dashed arrows are planned connections. The loop puts `GOALS_RUNNER_STEP=1` and
-`GOALS_UNATTENDED=1` in each step's request, and the Claude Code agent passes them to
-its session, but nothing starts the loop with that agent yet.
+The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a step.
 
 ## Tests
 
@@ -562,6 +799,13 @@ its session, but nothing starts the loop with that agent yet.
   ways, a lock removed or taken mid-step, Ctrl-C, crashes at three points in a step,
   and one run in a child process that is killed mid-step and then resumed. No model
   and no agent process.
+- `tests/test_run_command.py` tests the command on real goals in temp git repositories:
+  the approved defaults and each option, the refusals before anything is made, the
+  environment and tool lists, the plugin folder, the secrets pre-flight, that it sets
+  `GOALS_UNATTENDED` and passes `cleanup` and `recover`, `--stop`, `--status` and
+  `--resume` against ledgers made by real runs, signals (in a child process too), the
+  old `goals run`, full runs to done and to a cap with a stand-in agent, and one run
+  through the Claude Code agent with a stand-in `claude` script.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -584,6 +828,7 @@ its session, but nothing starts the loop with that agent yet.
 | Run lock | `src/goals/runner/lock.py` | `acquire_lock`, `hold_lock`, `release_lock` |
 | Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |
 | Run loop | `src/goals/run_loop.py` | `run_loop`, `StepRequest`, `RunResult` |
-| `goals run` today | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
+| `goals run` | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
+| The command | `src/goals/run_command.py` | `start_run`, `stop_or_status`, `DEFAULT_LIMITS`, `ALLOWED_TOOLS`, `DENIED_TOOLS`, `EVENT_STORE_FILES`, `CLAUDE_LOGIN_ENV`, `untracked_secrets`, `signals_as_ctrl_c` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |

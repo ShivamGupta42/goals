@@ -66,7 +66,7 @@ MAX_USER_MESSAGE_CHARS = 2000
 #: Env var that turns the Stop gate on. Off by default so it never nags.
 ENFORCE_ENV = "GOALS_ENFORCE"
 
-#: Env var a runner (the planned ``goals run``) sets for the agent sessions it
+#: Env var a runner (``goals run --unattended``) sets for the agent sessions it
 #: drives. What the runner sends them is never the person's reply, so while it is
 #: set the reply hook records nothing. Like ``GOALS_ENFORCE``, any non-empty value
 #: counts.

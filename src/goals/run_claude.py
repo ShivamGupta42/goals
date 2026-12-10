@@ -4,7 +4,7 @@
                          plugin_dir=..., add_dir=..., claude_bin=..., poll_seconds=...)
     result = run_loop(folder, agent, ..., cleanup=stop_leftover_sessions)
 
-Nothing in `goals` calls it yet, and no command-line option builds it. Every choice of
+`goals run --unattended` (`goals.run_command`) builds it. Every choice of
 policy is an input with no default: the model (None: the tool picks), the tools allowed
 and denied, the environment a session starts from, the plugin folder and the extra
 folder, the `claude` program, and how often a stop request is looked for. This module

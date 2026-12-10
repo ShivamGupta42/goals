@@ -4,7 +4,7 @@
                       clock=..., new_session_id=...)
     raise SystemExit(result.exit_code)
 
-Nothing in `goals` calls it yet, and no command-line option starts it. The agent is
+`goals run --unattended` (`goals.run_command`) is its only caller. The agent is
 any callable that takes a `StepRequest` and returns a `decide.StepOutcome`: for Claude
 Code, `goals.run_claude.claude_agent`; no Codex agent is built. Every time and session
 id comes from the `clock` and `new_session_id` passed in, never from this module, so
@@ -71,7 +71,7 @@ one) or that always passes does not count, and the first phase cannot be accepte
 without the person's yes on record. The loop reads the goal between steps, so it must
 read it the way its agents do: it does not start unless `GOALS_UNATTENDED` is set in
 its own process. It never sets it, nor changes its environment in any way; the
-command that starts it will. Today the setting does not change who the goal waits
+command that starts it (`goals.run_command`) does. Today the setting does not change who the goal waits
 on, only what the engine accepts; requiring it keeps the two reads from drifting
 apart if that changes.
 
@@ -79,9 +79,9 @@ Allotments. A step may spend all the run has left under its money cap and its to
 cap (None for a kind with no cap), unless the caller passes its own allotment, which
 is cut to what is left. A step's clock is `step_minutes`, cut to the active time
 left; None when the caps set no `step_minutes`. A step cut off by a crash is charged
-its whole allotment, so a crash charges everything the run had left, and the run ends
-at its cap the next time it starts. A per-step share would avoid that, but it is a
-number the owner must choose; a later slice may add one.
+its whole allotment, so with no allotment passed a crash charges everything the run
+had left, and the run ends at its cap the next time it starts. The command passes a
+share of each cap (`run_command.DEFAULT_LIMITS`), so a crash charges one share.
 
 A stop file is checked before each step and right after one. Each step's request also
 carries `should_stop`, which looks for it, so an agent can stop its session while it
@@ -271,7 +271,7 @@ def run_loop(
                 f"set {UNATTENDED_ENV}=1 in this process's environment first. Its agents run "
                 "unattended, and the loop must read the goal between steps the same way they "
                 "do; the loop does not set it itself")
-        _check_run_id(run_id)
+        check_run_id(run_id)
         _check_allotment("money", allotment_usd, whole=False)
         _check_allotment("token", allotment_tokens, whole=True)
         if caps is not None:
@@ -646,7 +646,9 @@ def _step_clock(caps: Caps, active_seconds: float) -> float | None:
     return seconds
 
 
-def _check_run_id(run_id: object) -> None:
+def check_run_id(run_id: object) -> None:
+    """ValueError unless `run_id` can name a run's folder. The command checks it too, before
+    it creates a goal."""
     if (not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id)
             or run_id.lower() in _TAKEN):
         raise ValueError(f"a run id is 1 to 64 letters, digits, dots, dashes or underscores, "

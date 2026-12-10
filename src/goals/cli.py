@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Optional, cast
@@ -8,6 +9,7 @@ from typing import Optional, cast
 import typer
 from pydantic import ValidationError
 
+from goals import run_command
 from goals.adapters import adapter_check
 from goals.agent_hooks import record_user_prompt, session_start_payload, stop_payload
 from goals.architecture import (
@@ -943,19 +945,149 @@ def checkpoint_waive(
     _handle(run)
 
 
-@app.command(rich_help_panel="Advanced building blocks")
+_DEFAULT = run_command.DEFAULT_LIMITS
+_UNATTENDED_PANEL = "Unattended run (--unattended)"
+
+
+@app.command(
+    rich_help_panel="Advanced building blocks",
+    help="Print the next native-agent instruction, or with --unattended drive the goal with "
+    "Claude Code sessions until it is done, needs you, or reaches a limit.\n\n"
+    "--unattended spends real money, so --max-usd is required. It is not a sandbox: for any "
+    "project whose files you would not give to someone you do not know, run it in a "
+    "disposable copy. A new goal's first "
+    "phase needs your yes, so a first run stops there (exit 2): answer in an attended "
+    "session, then --resume.\n\n"
+    "Exit codes: 0 the goal is done; 1 refused before any session started; 2 the goal "
+    "waits for you; 3 a limit was reached; 4 the run is stuck; 5 the agent or the tool failed; "
+    "130 you stopped it. A command line Typer cannot parse also exits 2.",
+)
 def run(
     adapter: ModeAAdapter = typer.Option(
         "auto", help="Native agent adapter to generate instructions for."
     ),
+    objective: Optional[str] = typer.Argument(
+        None, help="With --unattended: create this goal first, then run it."
+    ),
+    unattended: bool = typer.Option(
+        False, "--unattended", rich_help_panel=_UNATTENDED_PANEL,
+        help="Start Claude Code sessions on the goal, one after another, with nobody watching.",
+    ),
+    resume: bool = typer.Option(
+        False, "--resume", rich_help_panel=_UNATTENDED_PANEL,
+        help="With --unattended: go on with a run (--run-id, or the goal's only run).",
+    ),
+    stop: bool = typer.Option(
+        False, "--stop", rich_help_panel=_UNATTENDED_PANEL,
+        help="Ask the goal's run to stop (from a second terminal).",
+    ),
+    status: bool = typer.Option(
+        False, "--status", rich_help_panel=_UNATTENDED_PANEL,
+        help="Show the goal's runs, its lock and its stop file. Changes nothing.",
+    ),
+    max_usd: Optional[float] = typer.Option(
+        None, "--max-usd", rich_help_panel=_UNATTENDED_PANEL,
+        help="Required: the most the run may spend, in US dollars.",
+    ),
+    max_tokens: Optional[int] = typer.Option(
+        None, "--max-tokens", rich_help_panel=_UNATTENDED_PANEL,
+        help="An extra cap on tokens (needs --max-usd too).",
+    ),
+    max_hours: Optional[float] = typer.Option(
+        None, "--max-hours", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"Total work time. Default {_DEFAULT['max_hours']:g}.",
+    ),
+    step_minutes: Optional[float] = typer.Option(
+        None, "--step-minutes", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"One session's clock. Default {_DEFAULT['step_minutes']:g}.",
+    ),
+    max_steps: Optional[int] = typer.Option(
+        None, "--max-steps", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"Sessions in the run. Default {_DEFAULT['max_steps']:g}.",
+    ),
+    max_failed_reviews: Optional[int] = typer.Option(
+        None, "--max-failed-reviews", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"Give up after this many failed reviews on one phase. "
+        f"Default {_DEFAULT['max_failed_reviews']:g}.",
+    ),
+    max_stalled_steps: Optional[int] = typer.Option(
+        None, "--max-stalled-steps", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"Give up when this many consecutive steps get no phase accepted (a step that "
+        f"records nothing counts twice). Default {_DEFAULT['max_stalled_steps']:g}.",
+    ),
+    step_share: Optional[float] = typer.Option(
+        None, "--step-share", rich_help_panel=_UNATTENDED_PANEL,
+        help=f"The most one session may spend, as a share of the money cap (and of a token "
+        f"cap). Default {_DEFAULT['step_share']:g}.",
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", rich_help_panel=_UNATTENDED_PANEL,
+        help="The model for every session. Default: none given, Claude Code picks.",
+    ),
+    allow: Optional[list[str]] = typer.Option(
+        None, "--allow", rich_help_panel=_UNATTENDED_PANEL,
+        help='Another tool rule sessions may use without asking, such as "Bash(npm test:*)". '
+        "Repeatable.",
+    ),
+    pass_env: Optional[list[str]] = typer.Option(
+        None, "--pass-env", rich_help_panel=_UNATTENDED_PANEL,
+        help="Pass this environment variable to sessions too. Repeatable.",
+    ),
+    goal: Optional[str] = typer.Option(
+        None, "--goal", rich_help_panel=_UNATTENDED_PANEL,
+        help="The goal to act on, by id, when the folder has several.",
+    ),
+    run_id: Optional[str] = typer.Option(
+        None, "--run-id", rich_help_panel=_UNATTENDED_PANEL,
+        help="The run's id. Default for a new run: the time and a random part.",
+    ),
+    claude_bin: str = typer.Option("claude", "--claude-bin", hidden=True),
 ) -> None:
-    """Prepare the next native-agent instruction without controlling the agent process."""
+    """See the help text above; the unattended run is `goals.run_command`."""
+    limits = run_command.Limits(
+        max_usd=max_usd, max_tokens=max_tokens, max_hours=max_hours, step_minutes=step_minutes,
+        max_steps=max_steps, max_failed_reviews=max_failed_reviews,
+        max_stalled_steps=max_stalled_steps, step_share=step_share,
+    )
+    used = [name for name, given in (
+        ("an objective", objective is not None), ("--resume", resume), ("--model", model),
+        ("--allow", bool(allow)), ("--pass-env", bool(pass_env)), ("a limit", bool(limits.typed())),
+        ("--claude-bin", claude_bin != "claude"),
+    ) if given]
+    if stop or status:
+        if stop and status or used:
+            _refuse("--stop and --status take only --goal (and --run-id for --status)")
+        code = run_command.stop_or_status(stop=stop, cwd=Path.cwd(), goal_id=goal, run_id=run_id,
+                                          out=typer.echo, err=_echo_err)
+        raise typer.Exit(code)
+    if unattended:
+        if adapter != "auto":
+            _refuse("--adapter is for the printed instruction; an unattended run uses Claude Code")
+        options = run_command.RunOptions(
+            objective=objective, goal_id=goal, run_id=run_id, resume=resume, limits=limits,
+            model=model, allow=tuple(allow or ()), pass_env=tuple(pass_env or ()),
+            claude_bin=claude_bin,
+        )
+        code = run_command.start_run(options, cwd=Path.cwd(), environ=os.environ,
+                                     out=typer.echo, err=_echo_err)
+        raise typer.Exit(code)
+    if used or goal is not None or run_id is not None:
+        _refuse(f"{', '.join(used) or '--goal and --run-id'} only work with --unattended")
 
     def inner():
         snapshot = load_active_snapshot(Path.cwd())
         typer.echo(build_mode_a_plan(snapshot, adapter).prompt)
 
     _handle(inner)
+
+
+def _echo_err(text: str) -> None:
+    typer.echo(text, err=True)
+
+
+def _refuse(text: str) -> None:
+    typer.secho(f"Refused: {text}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(run_command.EXIT_REFUSED)
 
 
 @app.command(rich_help_panel="Advanced building blocks")
