@@ -1033,7 +1033,7 @@ The first run, under a $0.50 cap with a hand-set $0.10 per step:
   `SessionStart:resume`. The goal went through its four phases to complete (exit 0) in
   147 seconds, in that same session.
 - **The reply hook and the tripwire.** With no `GOALS_RUNNER_STEP` on the reply step, the
-  hook recorded the reply as the person's words, tied to the asking session, and the
+  hook recorded the reply as the person's words, linked to the session that asked, and the
   question was closed on that reply, not with `--unverified`. The tripwire saw exactly
   one reply and did not trip.
 - **Money.** The resumed session's `total_cost_usd` was the whole conversation's

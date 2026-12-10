@@ -553,7 +553,7 @@ The first test ran under a $0.50 cap, with a hand-set limit of $0.10 per session
 | Starting from a new objective | The run created the goal in its own worktree and ran a real session. |
 | Asking for your yes | The session asked for the person's yes. The run ended with exit 2 after 16 seconds, having spent $0.0064. |
 | `--reply` | `goals run --reply "yes, build it"` resumed that same session. The goal went through all four phases to complete (exit 0) in 147 seconds. |
-| Your reply on record | Goals recorded the reply as the person's words, tied to the session that asked. The question was closed on that reply, not as unverified. |
+| Your reply on record | Goals recorded your reply as what the person typed, linked to the session that raised the question. The question was closed on that reply, not as unverified. |
 | The reply check | It did not trip: exactly one reply was recorded. |
 | The work itself | The goal's files were correct: the tiny project's tests passed when run by hand afterwards. |
 | Session ids | The session used the id the run chose for it. Resuming it without the `--session-id` flag worked: its start hook said `SessionStart:resume`. |
