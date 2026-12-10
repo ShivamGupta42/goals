@@ -127,7 +127,8 @@ def fake_claude(folder: Path, lines: list[dict], *, hang: bool = False, exit_cod
     script.write_text(FAKE.format(python=sys.executable, called=str(folder / "called.json"),
                                   ended=str(folder / "ended-by"), lines=lines, hang=hang,
                                   exit_code=exit_code, on_stop=list(on_stop),
-                                  stop_file=str(stop_file) if stop_file else ""))
+                                  stop_file=str(stop_file) if stop_file else ""),
+                      encoding="utf-8")  # Python reads a script as UTF-8, whatever the locale
     script.chmod(0o755)
     return script
 
@@ -740,8 +741,11 @@ def test_a_step_whose_plugin_is_missing_ends_the_run_with_exit_5(tmp_path: Path)
     assert result_.ledger.spent_usd == 0.04  # what it reported, not the whole allotment
 
 
-@pytest.mark.parametrize("said", [LOGIN, f"{LOGIN}\nsecond line\r\x1b[0m\u2028third"],
-                         ids=["one line", "more lines"])
+@pytest.mark.parametrize("said", [
+    LOGIN,
+    f"{LOGIN}\nsecond line\r\x1b[0m\u2028third",
+    "`Not logged in` \u00b7 Please run /login\n\x1b[2K",
+], ids=["one line", "more lines", "backticks and escape codes"])
 def test_a_session_that_cannot_log_in_says_so_in_the_runs_reason(tmp_path: Path,
                                                                  said: str) -> None:
     folder = project(tmp_path)

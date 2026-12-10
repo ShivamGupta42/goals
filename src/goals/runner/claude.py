@@ -60,8 +60,8 @@ USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens"
 MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
                         "cacheReadInputTokens")
 
-#: The most characters of an error record's own `result` text that `session_ending` adds
-#: to its error, the "..." that marks a cut included.
+#: The most characters `session_ending` puts in its error for each of a result record's
+#: subtype, API status and own `result` text, the "..." that marks a cut included.
 ERROR_TEXT_LIMIT = 200
 
 #: The kinds of record that show a session began, so it may have cost something.
@@ -202,8 +202,9 @@ def session_ending(records: list[dict]) -> dict:
     `system/init` record); ended (the result subtype), cost_usd, models_used,
     budget_hit (from the last result record); error (set by any result record
     that is an error other than the budget, and never cleared: its subtype and API
-    status, then ": " and the first line of the record's own `result` text, as one line
-    of at most `ERROR_TEXT_LIMIT` characters, when it has any, so "Not logged in" shows).
+    status, then ": " and the first line of the record's own `result` text when it has
+    any, so "Not logged in" shows. Each is plain one-line text of at most
+    `ERROR_TEXT_LIMIT` characters, with no backticks).
 
     And what an unattended run checks:
 
@@ -243,7 +244,8 @@ def session_ending(records: list[dict]) -> dict:
             end["models_used"] = sorted(record.get("modelUsage") or {})
             end["budget_hit"] = subtype == "error_max_budget_usd"
             if record.get("is_error") and not end["budget_hit"]:
-                error = f"{subtype} (API status {record.get('api_error_status')})"
+                error = (f"{_plain(subtype)} "
+                         f"(API status {_plain(record.get('api_error_status'))})")
                 text = _error_text(record.get("result"))
                 end["error"] = f"{error}: {text}" if text else error
             end["usage_tokens"] = _tokens([record.get("usage")], USAGE_COUNTERS)
@@ -257,21 +259,37 @@ def session_ending(records: list[dict]) -> dict:
 
 
 def _error_text(text: object) -> str:
-    """The first line of an error record's `result` text that has anything in it, flattened
-    to plain text: what cannot be printed dropped, blank space collapsed, cut to
-    `ERROR_TEXT_LIMIT` characters ending in "...". "" when it is not text or has none.
+    """The first line of an error record's `result` text that has anything in it, as plain
+    one-line text (`_plain`). "" when it is not text or has none.
 
     The error goes into one-line reasons (the run's report, its notify message, the bench's
     list), so the text is made one line here, whatever line break it used."""
     if not isinstance(text, str):
         return ""
     for line in text.splitlines():
-        flat = " ".join("".join(ch for ch in line if ch.isspace() or ch.isprintable()).split())
-        if flat:
-            if len(flat) > ERROR_TEXT_LIMIT:
-                flat = flat[:ERROR_TEXT_LIMIT - 3].rstrip() + "..."
-            return flat
+        if flat := _flat(line):
+            return _cut(flat)
     return ""
+
+
+def _plain(value: object) -> str:
+    """`value` as plain one-line text of at most `ERROR_TEXT_LIMIT` characters."""
+    return _cut(_flat(str(value)))
+
+
+def _flat(text: str) -> str:
+    """`text` as one line of plain text: no backticks, no characters that cannot be printed,
+    blank space collapsed. The same rule as `goals.run_state.one_line`, copied because this
+    file imports nothing from Goals; backticks make text pose as a command."""
+    return " ".join("".join(ch for ch in text.replace("`", "")
+                            if ch.isspace() or ch.isprintable()).split())
+
+
+def _cut(flat: str) -> str:
+    """`flat` cut to `ERROR_TEXT_LIMIT` characters, ending in "..." when it was cut."""
+    if len(flat) <= ERROR_TEXT_LIMIT:
+        return flat
+    return flat[:ERROR_TEXT_LIMIT - 3].rstrip() + "..."
 
 
 def _plugins(listed: object) -> list[dict] | None:
