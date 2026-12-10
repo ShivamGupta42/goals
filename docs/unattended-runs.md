@@ -6,7 +6,8 @@ stops when the goal is done, when the goal needs you, or when it reaches a limit
 set. Plain code decides when to stop, not the model.
 
 It spends real money from the Claude account or API key the sessions use, up to the cap
-you set, and a session can go slightly past its budget (see [Limits](#limits)). It is
+you set, and a session can go past its budget by up to one model turn's cost (see
+[Limits](#limits)). It is
 not a sandbox: read [How far to trust it](#how-far-to-trust-it) before your first run.
 
 This page is for the person who starts the run. How it is built is in
@@ -198,7 +199,8 @@ Most important:
   charged its whole session clock as work time, when the run next starts.
 - **A session can go past its budget** by up to one model turn's cost. Seen once: $0.0008
   past a $0.01 budget, with Haiku. Not measured on larger models or budgets. The cap is
-  checked between sessions, so a run's total can end a little above its cap.
+  checked between sessions, so a run's total can end above its cap by up to one model
+  turn's cost.
 
 Also:
 
@@ -507,8 +509,8 @@ Most important:
 - **For any project whose files you would not give to someone you do not know, run it
   in a disposable copy:** a fresh clone, or a computer you can wipe.
 - **What holds is the money cap and the code that decides when to stop, not the model's
-  word.** Each session gets its share of the cap as its budget (and can go
-  [slightly past it](#limits)), and the run adds up what each session reports. A step
+  word.** Each session gets its share of the cap as its budget (and can go past it by up
+  to [one model turn's cost](#limits)), and the run adds up what each session reports. A step
   whose cost is unknown is charged its whole share. Whether to go on is decided by plain
   code from the goal's records. A phase counts as done only when Goals ran its checks and
   they passed, and with nobody watching, a check that was never run or always passes
@@ -565,7 +567,7 @@ The first test ran under a $0.50 cap, with a hand-set limit of $0.10 per session
 |---|---|
 | `--stop` during a step | From a second terminal, it ended the run with exit 130 about 2 seconds later. The session was gone, and its pid record and the lock were removed. |
 | Ctrl-C, SIGTERM and SIGHUP | Each ended the run with exit 130 within about a second, and the reason named the signal. The session was gone, and its pid record and the lock were removed. |
-| Charging a cut-off step | After a stop or a signal, the run said the cut-off step is charged its whole share. The charge itself was seen only after `kill -9`. |
+| Charging a cut-off step | After a `--stop`, the cut-off step was charged its whole share at once: the report showed $0.11 of $0.50 spent, the $0.10 share plus the first step. (The `--stop` command itself says the stopped step is charged its whole share.) After SIGTERM, SIGHUP and Ctrl-C, the run's reason said the step is left open and charged when the run starts again, and the report showed only $0.01 spent. That later charge was seen only after `kill -9`. |
 | `kill -9` during a step | The session kept running (it runs in its own process group), and its pid record and the lock were left behind until the next `goals run --unattended --resume`. That start stopped the leftover session and charged the cut-off step its whole share and its whole session clock as work time. Then it went on with new sessions, and the goal completed (exit 0). |
 | The notify command | It ran at the end of every run, with the exit code and a one-line message in its environment, and the `waiting.md` path for a run that waited on you. It was not saved anywhere in the goal's folder. |
 | Refused edits and commands | Asked to edit the goal's event log with the Edit tool, to write a file in the run's folder with the Write tool, and to run `git push`, `curl` and `rm -rf`, the session was refused each time. The event log was unchanged and no file was created. The session could still read the event log. |

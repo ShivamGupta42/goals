@@ -145,7 +145,7 @@ A step's log folder is made without its parents, so a goal folder that is gone i
 made again.
 
 Not tested here: a real session that takes your reply (resumed, with its hook recording
-your words: seen once live on a tiny goal, in a paid run; see docs/unattended-runs.md).
+your words: seen in paid runs on tiny goals; see docs/unattended-runs.md).
 Stopping a real session while it runs, stopping one a dead run left running, and the
 plugin and hook checks are tested with the Claude Code adapter (`goals.run_claude`, in
 tests/test_run_claude.py).
@@ -603,8 +603,8 @@ class _Run:
         Every step is checked, however it ended. A step that delivers no reply may add none;
         a step that resumes the asking session with your reply may add exactly that one, in
         your words (or the hook's shortened form of them) and from that session. One that
-        adds none is not wrong by itself: a resumed session's hook recorded the reply when
-        seen once live on a tiny goal, but that is not relied on, and the question then
+        adds none is not wrong by itself: a resumed session's hook recorded the reply as
+        seen in paid runs on tiny goals, but that is not relied on, and the question then
         stays open. Anything else ends the run
         with exit 5: a session can record words as yours (`goals hooks user-prompt`, or by
         clearing GOALS_RUNNER_STEP), so the person must look. `otherwise`, the decision the

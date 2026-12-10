@@ -1061,9 +1061,13 @@ The second batch:
 - **Signals.** SIGINT, SIGTERM and SIGHUP to the command each ended the run with exit 130
   within about a second, with the signal named in the reason. The session was gone, and
   its `session.pid` and the lock were removed.
-- **Charging a cut-off step.** After the stop file and the signals, the run said the
-  cut-off step is charged its whole allotment. The charge itself was seen only after
-  SIGKILL.
+- **Charging a cut-off step.** After the stop file, the stopped step was charged its
+  whole allotment at once: the report showed $0.11 of $0.50 spent, the $0.10 allotment
+  plus the first step (`ask_to_stop`, the `--stop` command, is what prints that the
+  stopped step is charged its whole allotment). After SIGTERM, SIGHUP and SIGINT, the
+  run's reason said the step is left open and charged its whole allotment when the run
+  starts again, and the report showed only $0.01 spent; that later charge
+  (`charge_interrupted`) was seen only after SIGKILL.
 - **SIGKILL.** The session outlived the command (its own process group), and its
   `session.pid` and the lock were left until the next `--resume`. That start stopped the
   session (`stop_leftover_sessions`; the interrupted step's detail says "stopped the
