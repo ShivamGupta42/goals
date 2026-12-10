@@ -1098,7 +1098,7 @@ def run(
 
 def echo_safely(text: str, err: bool = False) -> None:
     """`typer.echo`, except that it never raises on what the stream cannot encode: that is
-    replaced by "?" (`run_command.encodable`), the rest is printed as it is. Every line
+    shown as an ASCII escape (`run_command.encodable`), the rest is printed as it is. Every line
     `goals run` prints goes through it, since a run's reason holds text from a session."""
     stream = sys.stderr if err else sys.stdout
     typer.echo(run_command.encodable(text, getattr(stream, "encoding", None)), err=err)

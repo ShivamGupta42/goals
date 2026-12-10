@@ -1274,20 +1274,43 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
 
 
 def encodable(text: str, encoding: str | None) -> str:
-    """`text` with each character `encoding` cannot encode replaced by "?"; whatever it can
-    encode stays as it is. None, or a name Python does not know as a text encoding, is
-    taken as UTF-8 and ASCII respectively.
+    """`text` as `encoding` can carry it: a character it cannot encode, or encodes into
+    bytes it cannot decode again (euc_kr does that for U+3164), is shown as an ASCII escape
+    (`\\xb7`, `\\u3164`, `\\U0001f600`, `\\ud800`); every other character stays as it is, so
+    what the encoding can carry is printed byte for byte. None means UTF-8. A name Python
+    does not know as a text encoding, or an encoding that cannot carry even the escapes,
+    gives the text in ASCII escapes alone.
 
     The run's reason holds text from a session (Claude Code's own words, such as
     "Not logged in \u00b7 Please run /login"), so it may hold a character the terminal or
     the filesystem encoding of this machine lacks. Writing it raised UnicodeEncodeError,
     which ended the report before the notify command ran. Everything that prints it, or
-    hands it to a command, goes through here."""
+    hands it to a command, goes through here. The escape is not "?" or U+FFFD: some
+    encodings cannot encode that, and an escape keeps what the character was."""
     name = encoding or "utf-8"
+    if _carries(text, name):
+        return text
+    shown: dict[str, str] = {}
+    for ch in set(text):
+        shown[ch] = ch if _carries(ch, name) else _escaped(ch)
+    fitted = "".join(shown[ch] for ch in text)
     try:
-        return text.encode(name, errors="replace").decode(name, errors="replace")
-    except LookupError:  # not an encoding, or not one for text
-        return text.encode("ascii", errors="replace").decode("ascii")
+        fitted.encode(name)
+    except (UnicodeError, LookupError):  # not even the escapes fit
+        return _escaped(text)
+    return fitted
+
+
+def _carries(text: str, name: str) -> bool:
+    """Whether the encoding turns `text` into bytes and those bytes back into `text`."""
+    try:
+        return text.encode(name).decode(name) == text
+    except (UnicodeError, LookupError):
+        return False
+
+
+def _escaped(text: str) -> str:
+    return text.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 def run_notify(command: str, *, code: int, message: str, waiting: Path | None,

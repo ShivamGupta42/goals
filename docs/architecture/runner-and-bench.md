@@ -945,9 +945,11 @@ notify).
   webhook address or a token, keep in a script it runs, not on its command line: other
   programs on the machine can see a command line (`ps`).
 - A character the terminal cannot encode (or, in `GOALS_RUN_MESSAGE`, the filesystem
-  encoding) is replaced by `?`, so a session's own words in the reason, such as "Not logged
-  in · Please run /login", cannot end the report before this command runs (`echo_safely` in
-  `src/goals/cli.py`, `encodable` in `src/goals/run_command.py`).
+  encoding) is shown as an ASCII escape such as `\xb7`, so a session's own words in the
+  reason, such as "Not logged in · Please run /login", cannot end the report before this
+  command runs (`echo_safely` in `src/goals/cli.py`, `encodable` in
+  `src/goals/run_command.py`). A character is kept only when the encoding turns it into
+  bytes and back: euc_kr encodes U+3164 but cannot decode it, so that one is escaped too.
 - After `NOTIFY_SECONDS` (30: an engineering value, not a limit the owner approved), or on
   Ctrl-C, SIGTERM or SIGHUP, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
   start, fails or is stopped is said on stderr; the run's exit code does not change.
