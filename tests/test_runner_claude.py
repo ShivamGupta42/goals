@@ -79,6 +79,16 @@ def result_record(**fields) -> dict:
             "modelUsage": {"claude-haiku-5-5": {}}, **fields}
 
 
+#: What Claude Code says when it is not logged in: the `result` text of an error record.
+LOGIN = "Not logged in \u00b7 Please run /login"
+
+
+def login_error(**fields) -> dict:
+    """The last record of a session that failed before it did anything."""
+    return result_record(is_error=True, api_error_status=None, total_cost_usd=0, result=LOGIN,
+                         **fields)
+
+
 # ---------------------------------------------------------------- the argument list
 
 
@@ -181,6 +191,14 @@ def test_error_result(tmp_path: Path) -> None:
     assert result.session_id == "S-1"
 
 
+def test_a_session_that_fails_before_it_does_anything_says_why(tmp_path: Path) -> None:
+    claude = fake_claude(tmp_path, [INIT, login_error()], exit_code=1)
+    result = run_session(request(tmp_path, claude))
+    assert result.state == "error"
+    assert result.detail == f"success (API status None): {LOGIN}"
+    assert result.ending["error"] == result.detail
+
+
 def test_no_result_record_is_an_error(tmp_path: Path) -> None:
     claude = fake_claude(tmp_path, [INIT], exit_code=3)
     result = run_session(request(tmp_path, claude))
@@ -261,6 +279,79 @@ def test_session_ending_of_an_empty_record() -> None:
 
 
 # ---------------------------------------------------------------- the adapter's fields
+
+
+def error_of(text: object, **fields) -> str | None:
+    """The `error` that `session_ending` reads from one error record holding this `result`."""
+    record = result_record(subtype="success", is_error=True, api_error_status=None, result=text,
+                           **fields)
+    return session_ending([INIT, record])["error"]
+
+
+#: The error with no text: the first part, which a reader may match on.
+BARE = "success (API status None)"
+
+
+@pytest.mark.parametrize("text, expected", [
+    (LOGIN, f"{BARE}: {LOGIN}"),
+    ("Not logged in\nPlease run /login", f"{BARE}: Not logged in"),
+    ("\n \t\n  Not logged in  \nPlease run /login", f"{BARE}: Not logged in"),
+    ("Not\x00 lo\x1bgged\x07 in\tnow\x7f", f"{BARE}: Not logged in now"),
+    ("Not   logged\xa0\xa0in", f"{BARE}: Not logged in"),
+    ("Not logged in\ud800\u202e", f"{BARE}: Not logged in"),
+    ("a" * 200, f"{BARE}: {'a' * 200}"),
+    ("a" * 201, f"{BARE}: {'a' * 197}..."),
+    ("a" * 5000, f"{BARE}: {'a' * 197}..."),
+    ("", BARE),
+    ("   \n\t ", BARE),
+    ("\x00\x1b\u2028", BARE),
+    (None, BARE),
+    (42, BARE),
+    (True, BARE),
+    (["Not logged in"], BARE),
+    ({"text": LOGIN}, BARE),
+], ids=["login", "second-line-dropped", "blank-lines-skipped", "control-characters-dropped",
+        "spaces-collapsed", "unprintable-dropped", "exactly-at-the-cut", "one-over-the-cut",
+        "very-long", "empty", "blank", "only-control-characters", "none", "number", "bool",
+        "list", "dict"])
+def test_an_error_result_adds_its_own_first_line(text: object, expected: str) -> None:
+    assert error_of(text) == expected
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e",
+                                       "\x85", "\u2028", "\u2029"])
+def test_the_error_text_stops_at_any_line_break(separator: str) -> None:
+    assert error_of(f"first{separator}second") == f"{BARE}: first"
+
+
+def test_the_error_is_one_line_of_printable_characters() -> None:
+    nasty = "a\x00b\x1b[31mc\x7fd\u200be\u202ef\ud800g\x85h\ti" * 40
+    error = error_of(nasty)
+    assert error is not None and error.startswith(f"{BARE}: ")
+    assert error.isprintable() and len(error.splitlines()) == 1
+    assert len(error) - len(f"{BARE}: ") <= 200
+
+
+@pytest.mark.parametrize("api_status, text, expected", [
+    (529, "Overloaded", "error_during_execution (API status 529): Overloaded"),
+    (529, None, "error_during_execution (API status 529)"),
+])
+def test_the_error_keeps_its_start_with_or_without_text(api_status: object, text: object,
+                                                         expected: str) -> None:
+    record = result_record(subtype="error_during_execution", is_error=True,
+                           api_error_status=api_status, result=text)
+    assert session_ending([INIT, record])["error"] == expected
+
+
+def test_a_result_that_is_not_an_error_keeps_no_error_whatever_it_says() -> None:
+    record = result_record(is_error=False, result="Not logged in")
+    assert session_ending([INIT, record])["error"] is None
+
+
+def test_a_budget_hit_is_not_an_error_and_its_text_is_left_out() -> None:
+    record = result_record(subtype="error_max_budget_usd", is_error=True, result="Budget hit")
+    end = session_ending([INIT, record])
+    assert (end["error"], end["budget_hit"]) == (None, True)
 
 
 def test_the_module_loads_where_there_is_no_sigkill() -> None:

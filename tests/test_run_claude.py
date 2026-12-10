@@ -45,6 +45,8 @@ STOPPED, CAP_HIT, ERROR = 130, 3, 5
 #: The folder holding the `goals` package, for the child process.
 SRC = Path(run_claude.__file__).resolve().parents[1]
 SESSION = "3f2c9a4e-7b1d-4c8e-9a05-6e1f2d3c4b5a"
+#: What Claude Code says when it is not logged in: the `result` text of an error record.
+LOGIN = "Not logged in \u00b7 Please run /login"
 
 
 # --- Records shaped like a real session's ---------------------------------------------------
@@ -736,6 +738,26 @@ def test_a_step_whose_plugin_is_missing_ends_the_run_with_exit_5(tmp_path: Path)
     assert "plugin_missing" in result_.decision.reason
     assert [r.result for r in result_.ledger.records] == ["plugin_missing"]
     assert result_.ledger.spent_usd == 0.04  # what it reported, not the whole allotment
+
+
+@pytest.mark.parametrize("said", [LOGIN, f"{LOGIN}\nsecond line\r\x1b[0m\u2028third"],
+                         ids=["one line", "more lines"])
+def test_a_session_that_cannot_log_in_says_so_in_the_runs_reason(tmp_path: Path,
+                                                                 said: str) -> None:
+    folder = project(tmp_path)
+    plugin = tmp_path / "plugin"
+    failed = result(is_error=True, api_error_status=None, total_cost_usd=0, result=said)
+    claude_bin = fake_claude(tmp_path, [*hook("SessionStart"), init(plugin), failed], exit_code=1)
+    agent = agent_for(tmp_path, claude_bin, plugin_dir=plugin)
+
+    result_ = run_loop(folder, agent, run_id="r1", caps=Caps(money_usd=5.0, step_minutes=5),
+                       clock=ticks(), new_session_id=new_ids())
+
+    reason = f"the last step ended with 'error': success (API status None): {LOGIN}"
+    assert (result_.exit_code, result_.decision.reason) == (ERROR, reason)
+    assert len(result_.decision.reason.splitlines()) == 1  # one line, for the report and notify
+    assert result_.ledger.records[0].detail == reason.split(": ", 1)[1]
+    assert load_ledger(runs(folder) / "r1" / LEDGER_NAME).stop_reason == reason
 
 
 #: A loop with the Claude Code agent, in a child process the test kills hard mid-step.

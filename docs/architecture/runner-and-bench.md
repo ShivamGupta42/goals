@@ -105,7 +105,7 @@ own checkout even when another `goals` is installed.
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
 | Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
 | Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
-| Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
+| Read the end | `session_ending` | session id, cost, models used, budget hit, error (the result record's subtype and API status, then the first line of its own `result` text, flattened and cut to 200 characters, so "Not logged in" shows in the run's reason); the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
 ## Decision core

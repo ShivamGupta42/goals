@@ -60,6 +60,10 @@ USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens"
 MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
                         "cacheReadInputTokens")
 
+#: The most characters of an error record's own `result` text that `session_ending` adds
+#: to its error, the "..." that marks a cut included.
+ERROR_TEXT_LIMIT = 200
+
 #: The kinds of record that show a session began, so it may have cost something.
 SESSION_RECORDS = ("system", "assistant", "user", "result")
 #: `ps` runs with this environment, so it prints a start time the same way in every process.
@@ -197,7 +201,9 @@ def session_ending(records: list[dict]) -> dict:
     Keys: started, session_id, model, claude_code_version (from the last
     `system/init` record); ended (the result subtype), cost_usd, models_used,
     budget_hit (from the last result record); error (set by any result record
-    that is an error other than the budget, and never cleared).
+    that is an error other than the budget, and never cleared: its subtype and API
+    status, then ": " and the first line of the record's own `result` text, as one line
+    of at most `ERROR_TEXT_LIMIT` characters, when it has any, so "Not logged in" shows).
 
     And what an unattended run checks:
 
@@ -237,7 +243,9 @@ def session_ending(records: list[dict]) -> dict:
             end["models_used"] = sorted(record.get("modelUsage") or {})
             end["budget_hit"] = subtype == "error_max_budget_usd"
             if record.get("is_error") and not end["budget_hit"]:
-                end["error"] = f"{subtype} (API status {record.get('api_error_status')})"
+                error = f"{subtype} (API status {record.get('api_error_status')})"
+                text = _error_text(record.get("result"))
+                end["error"] = f"{error}: {text}" if text else error
             end["usage_tokens"] = _tokens([record.get("usage")], USAGE_COUNTERS)
             per_model = record.get("modelUsage")
             end["model_usage_tokens"] = _tokens(
@@ -246,6 +254,24 @@ def session_ending(records: list[dict]) -> dict:
         end["models_used"] = [end["model"]]
     end["result_last"] = bool(records) and records[-1].get("type") == "result"
     return end
+
+
+def _error_text(text: object) -> str:
+    """The first line of an error record's `result` text that has anything in it, flattened
+    to plain text: what cannot be printed dropped, blank space collapsed, cut to
+    `ERROR_TEXT_LIMIT` characters ending in "...". "" when it is not text or has none.
+
+    The error goes into one-line reasons (the run's report, its notify message, the bench's
+    list), so the text is made one line here, whatever line break it used."""
+    if not isinstance(text, str):
+        return ""
+    for line in text.splitlines():
+        flat = " ".join("".join(ch for ch in line if ch.isspace() or ch.isprintable()).split())
+        if flat:
+            if len(flat) > ERROR_TEXT_LIMIT:
+                flat = flat[:ERROR_TEXT_LIMIT - 3].rstrip() + "..."
+            return flat
+    return ""
 
 
 def _plugins(listed: object) -> list[dict] | None:
