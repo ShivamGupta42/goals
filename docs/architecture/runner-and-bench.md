@@ -1155,9 +1155,14 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
   `--resume` and is charged the growth), `--reply` and its refusals, `waiting.md`, and
   `--notify-cmd` (its environment, every exit, a failing, missing and slow command, and
   that it is never saved).
-- `tests/test_unattended_runs_doc.py` checks the user guide's limits, exit codes,
-  options, tool lists, environment names and secret file names against
-  `src/goals/run_command.py`.
+- `tests/test_unattended_runs_doc.py` reads the user guide's text and checks its facts
+  against the code: each default limit with its unit (`DEFAULT_LIMITS`), each exit code
+  with the meaning the report prints (`EXIT_MEANINGS`), the notify time limit in seconds
+  (`NOTIFY_SECONDS`), the stall counts (by calling `count_progress`), the worked examples
+  (by calling `step_shares` and `new_caps`), that the always-refused list is exactly the
+  code's refused commands and no command sits on the wrong list, which variables pass and
+  which do not, the secret file names, and the options of `goals run`. It cannot tell
+  whether the sentences around those facts are still right.
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
