@@ -348,15 +348,16 @@ another pid would make it look dead and open to takeover.
   are not on its environment allowlist; `--pass-env` can pass one).
 - Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
   session that asked (`StepRequest.resume_session_id`), and charge only what that
-  session's totals grew by (`prior_usd`, `prior_tokens`). *Done in the Claude Code agent;
-  seen working live (see [Seen live on 2026-12-10](#seen-live-on-2026-12-10)).*
+  session's totals grew by (`prior_usd`, `prior_tokens`). *Done in the Claude Code agent.
+  Delivery and charging the cost's growth were seen live; that the token totals cover
+  the whole conversation was not (see [Seen live on 2026-12-10](#seen-live-on-2026-12-10)).*
 - Expect a run whose agent never asks you and never gets the first phase accepted
   to step until its money cap, unless a stall limit is set. *The command sets one: 3
   by default.*
 - Expect the tool to overshoot the budget it is given by up to one turn. A crash
   then loses that excess, since an interrupted step is charged its allotment. *Seen once
-  in a paid run: a session ended `error_max_budget_usd` $0.0008 past a $0.01 budget,
-  about 8%.*
+  in a paid run, with Haiku: a session ended `error_max_budget_usd` $0.0008 past a $0.01
+  budget. Not measured on larger models or budgets.*
 - Expect a session to outlive a loop that is killed hard: it runs in its own process
   group. *Handled when the caller passes `cleanup=stop_leftover_sessions`: the next
   start on the goal, whatever its run id, stops that session (from its pid file) before
@@ -490,7 +491,8 @@ paid runs showed is in [Seen live on 2026-12-10](#seen-live-on-2026-12-10)):
   sends them together. That a session takes the id `--session-id` gives was seen.
   The ledger keeps the id the start record reports.
 - What `--max-budget-usd 0.00` does (the agent never sends it). How far past its budget
-  a session goes was seen once: about 8%.
+  a session goes was seen once, with Haiku ($0.0008 past a $0.01 budget); it is not
+  measured on larger models or budgets.
 - Whether a session sent SIGINT writes a result record that covers all it spent. The
   agent does not rely on one: a stopped step is charged its allotment even when a
   result record ends its log.
@@ -1020,7 +1022,7 @@ run ($0.06 in all, two steps) and a second batch (about $0.28 in all). The user 
 the same facts in plain words ([Seen working live](../unattended-runs.md#seen-working-live));
 here they are in this page's terms.
 
-The first run, under a $0.50 cap:
+The first run, under a $0.50 cap with a hand-set $0.10 per step:
 
 - **Start from an objective.** The engine's start created the goal in its own worktree,
   and step 1 ran a real session. The session took the id the loop gave it with
@@ -1054,19 +1056,20 @@ The first run, under a $0.50 cap:
 The second batch:
 
 - **The stop file mid-step.** `goals run --stop` from a second terminal ended the run with
-  exit 130 about 2 seconds later. The session was gone, its `session.pid` removed, the
-  stop file removed after the final save, and the lock released. The stopped step was
-  charged its whole allotment, as designed.
+  exit 130 about 2 seconds later. The session was gone, and its `session.pid` and the
+  lock were removed.
 - **Signals.** SIGINT, SIGTERM and SIGHUP to the command each ended the run with exit 130
   within about a second, with the signal named in the reason. The session was gone, and
-  its pid file and the lock removed. The step was left open and charged at the next
-  start.
+  its `session.pid` and the lock were removed.
+- **Charging a cut-off step.** After the stop file and the signals, the run said the
+  cut-off step is charged its whole allotment. The charge itself was seen only after
+  SIGKILL.
 - **SIGKILL.** The session outlived the command (its own process group), and its
-  `session.pid` and the lock stayed behind. The next `--resume` took over the dead
-  owner's lock, `stop_leftover_sessions` stopped the session (the interrupted step's
-  detail says "stopped the session left running"), and `charge_interrupted` charged the
-  step its whole allotment and its whole `step_minutes` as active time. The run went on
-  with new sessions, and the goal completed (exit 0).
+  `session.pid` and the lock were left until the next `--resume`. That start stopped the
+  session (`stop_leftover_sessions`; the interrupted step's detail says "stopped the
+  session left running"), and `charge_interrupted` charged the step its whole allotment
+  and its whole `step_minutes` as active time. The run went on with new sessions, and
+  the goal completed (exit 0).
 - **The notify command** ran at the end of every run, with `GOALS_RUN_EXIT`,
   `GOALS_RUN_MESSAGE` and, for a run that waited on the person, `GOALS_RUN_FILE`. It was
   not saved anywhere in the goal's folder.
