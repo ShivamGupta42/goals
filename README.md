@@ -277,6 +277,26 @@ an error, or Ctrl-C), the run checks the replies in the goal's log and stops if 
 appeared that it did not deliver; it then refuses to go on with that run. It does not
 check when the runner is killed hard.
 
+## Run a goal while you are away
+
+`goals run --unattended` drives a goal with Claude Code sessions, one after another,
+with nobody watching. It stops when the goal is done, when it needs you, or at a limit.
+A money cap is required:
+
+```bash
+goals run --unattended "add tags to posts" --max-usd 5   # create the goal, then run it
+goals run --reply "yes, build it"    # in the goal's folder: answer what it asks, go on
+goals run --status                   # from a second terminal; --stop asks it to stop
+```
+
+Every new goal stops first for your yes (exit 2) and leaves a `waiting.md` that says what
+is asked. By default a run gets 4 hours of work and 25 sessions of up to 30 minutes, and
+one session may spend at most a tenth of the money cap. It is not a sandbox: for a
+project whose files you would not give to someone you do not know, run it in a
+disposable copy. It has been seen working live once, on a tiny goal. Read
+[docs/unattended-runs.md](docs/unattended-runs.md) before your first run: the limits,
+what a session may run, the exit codes, and what to do when something goes wrong.
+
 ## For developers
 
 Under the hood, Goals is a small CLI + Claude Code / Codex plugin. It keeps goal state,
