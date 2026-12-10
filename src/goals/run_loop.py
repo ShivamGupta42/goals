@@ -16,6 +16,7 @@ which git already ignores):
     runs/runner.lock               the lock: one run at a time per goal
     runs/STOP                      a stop request, per goal
     runs/<run id>/ledger.json      the run's ledger
+    runs/<run id>/waiting.md       what is asked and how to answer, when it waits on you
     runs/<run id>/step-0001/       an empty folder for step 1's own records, and so on
 
 Starting a run again with the same run id resumes it. A new run id starts a new run,
@@ -41,15 +42,21 @@ The order of work:
    charged and nothing written. What they say is kept: on the step charged, or, with no
    step open, in the reason the run ends with.
 4. Before each step: the stop file, then find the goal again and check its workspace,
-   read it, and `decide`. A step: `start_step` and save, before the agent runs; run
+   read it, and `decide`. Before the first step a start runs, an old `waiting.md` is
+   removed. A step: note the replies the goal's log holds; `start_step` and save, before
+   the agent runs; run
    the agent; close the step with the figures it reported and save, before the goal
    is read, so a read that fails cannot lose what it spent; read the goal; update the
-   stall count and failed reviews and save; `decide` with the step's outcome. Any
+   stall count and failed reviews and save; `decide` with the step's outcome. Between the
+   two saves, and also when the agent raised or was interrupted, the tripwire: a reply the
+   step added that the run did not deliver ends the run with exit 5 (`_Run._tripwire`). Any
    error while reading the goal (a log the engine cannot replay raises `KeyError`,
    say) ends the run with exit 5 and a reason.
-5. At the end: save the ledger with `stop_reason`; when the run stopped on a stop
-   file and that save worked, remove it, so the next start is not stopped at once;
-   give the lock back.
+5. At the end: save the ledger with `stop_reason`; when that save worked, write
+   `waiting.md` if the goal waits on you (with the text `waiting` gives, through a temp
+   file and a rename, private to you), or remove it if the goal does not, and when the
+   run stopped on a stop file, remove that, so the next start is not stopped at once;
+   give the lock back. A run that never read the goal leaves `waiting.md` as it was.
 
 The lock is read again before each step and before every save. When it no longer
 holds this run's record (removed by hand, or taken by another run), the run ends at
@@ -65,15 +72,17 @@ or a branch switched ends the run before the next step, instead of sending the a
 into commands that fail.
 
 Unattended. Every step's request carries `GOALS_RUNNER_STEP=1` (the reply hook then
-records nothing the runner types) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`):
-with nobody watching, the engine is stricter. A check that was never run (a manual
+records nothing the runner types), `GOALS_IN_RUN=1` (`goals run` then refuses to start,
+resume or answer a run there) and `GOALS_UNATTENDED=1` (`gates.UNATTENDED_ENV`): with
+nobody watching, the engine is stricter. A check that was never run (a manual
 one) or that always passes does not count, and the first phase cannot be accepted
 without the person's yes on record. The loop reads the goal between steps, so it must
 read it the way its agents do: it does not start unless `GOALS_UNATTENDED` is set in
 its own process. It never sets it, nor changes its environment in any way; the
-command that starts it (`goals.run_command`) does. Today the setting does not change who the goal waits
-on, only what the engine accepts; requiring it keeps the two reads from drifting
-apart if that changes.
+command that starts it (`goals.run_command`) does. Today the setting does not change who
+the goal waits on, only what the engine accepts; requiring it keeps the two reads from
+drifting apart if that changes. A reply step carries `GOALS_IN_RUN` and
+`GOALS_UNATTENDED`, not `GOALS_RUNNER_STEP` (see "Your reply").
 
 Allotments. A step may spend all the run has left under its money cap and its token
 cap (None for a kind with no cap), unless the caller passes its own allotment, which
@@ -107,6 +116,25 @@ fails, the step was never recorded, so its agent does not run. If the lock canno
 given back, the run ends with exit 5 too, and the reason gives both the run's own
 reason and the error; the saved ledger keeps the run's own reason.
 
+Your reply (`reply`). It is checked before anything (`check_reply`), then the start goes
+exactly as any other, lock, clean-up and charging a step a crash left open included. It
+is sent only when the decision before the first step is "needs you"; otherwise the run
+ends at once, sends nothing, and says why, with exit 1 (kind `refused`): the goal waits
+on the agent, a cap is reached, it is done, stuck, or a stop was asked for (the stop file
+is left for the next start). Where it goes is `run_state.reply_route`: to the session
+that asked, when that session is one of this run's ledger's, resumed under its own id
+(`resume_session_id`) without `GOALS_RUNNER_STEP`, so the reply hook records your words,
+and with what the ledger charged that session so far (`ledger.session_spend`), since it
+reports running totals since that session began; or, when no question is open (a decision waits),
+to a new session with `REPLY_NOTE`. Otherwise it is refused: answer in an attended session.
+After it the run goes on with fresh sessions, as always.
+
+A question you answered that the agent has not closed yet reads as waiting on the agent
+(`run_state.read_run_state`), so a start then neither asks you again nor sends a reply
+twice: a reply is refused as already recorded, and each normal step's request carries a
+note quoting your words, with what to do with them: close the question citing them if
+they say yes, act on them and leave it open if they say no or ask for a change.
+
 Ctrl-C while the agent runs (`KeyboardInterrupt` from the agent call) ends the run as
 stopped, exit 130: the ledger is saved with a reason saying the step was left open,
 and the next start charges that step its whole allotment. Nothing else that ends the
@@ -116,10 +144,10 @@ The folder is made absolute first, so the agent and its log folder get absolute 
 A step's log folder is made without its parents, so a goal folder that is gone is not
 made again.
 
-Not tested here, because nothing can do it yet: a reply from the person delivered to
-the session that asked. Stopping a real session while it runs, stopping one a dead run
-left running, and the plugin and hook checks are tested with the Claude Code adapter
-(`goals.run_claude`, in tests/test_run_claude.py).
+Not tested here: a real session that takes your reply (whether it is resumed, and
+whether its hook records your words, needs a paid run). Stopping a real session while it
+runs, stopping one a dead run left running, and the plugin and hook checks are tested
+with the Claude Code adapter (`goals.run_claude`, in tests/test_run_claude.py).
 """
 
 from __future__ import annotations
@@ -129,15 +157,28 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from goals.checkpoints import MAX_USER_MESSAGE_CHARS, is_automatic_notice, reply_as_recorded
 from goals.gates import UNATTENDED_ENV, unattended_run
-from goals.run_state import event_offset, find_goal, read_run_state
+from goals.run_state import (
+    AnsweredQuestion,
+    RecordedReply,
+    answered_in,
+    event_offset,
+    find_goal,
+    one_line,
+    read_goal,
+    recorded_replies,
+    reply_route,
+)
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
+    EXIT_REFUSED,
     EXIT_STOPPED,
     Decision,
     RunState,
@@ -153,6 +194,7 @@ from goals.runner.ledger import (
     charge_interrupted,
     load_ledger,
     save_ledger,
+    session_spend,
     start_step,
 )
 from goals.runner.lock import (
@@ -169,11 +211,37 @@ from goals.storage import GoalsError
 
 #: The prompt of every step, unless the caller gives the first step of a start another.
 NEXT_PROMPT = "/goals:next"
-#: Set in every step's environment, so the reply hook records nothing the runner types.
-#: The same name as `agent_hooks.RUNNER_STEP_ENV`, written out: views do not import hooks.
+#: Set in every step's environment but a reply step's, so the reply hook records nothing the
+#: runner types. The same name as `agent_hooks.RUNNER_STEP_ENV`, written out: views do not
+#: import hooks.
 RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
+#: Set in every step's environment, a reply step's included, and so in everything a step
+#: starts: `goals run` refuses to start, resume or answer a run where it (or
+#: `RUNNER_STEP_ENV`) is set, so a session cannot start a run of its own that spends past
+#: this one's cap. Its own variable, because a reply step must drop `RUNNER_STEP_ENV`.
+IN_RUN_ENV = "GOALS_IN_RUN"
 RUNS_FOLDER = "runs"
 LEDGER_NAME = "ledger.json"
+#: Beside the ledger when the run ends waiting on you: what is asked and how to answer.
+WAITING_NAME = "waiting.md"
+#: How the reason of a run the tripwire stopped begins, in its saved ledger too: such a run is
+#: never started again (see `_Run._tripwire`).
+TRIPPED = "Stopped by the reply check: "
+#: How to go on after the tripwire, for its reason and the refusals that follow it.
+AFTER_A_TRIP = ("If a recorded reply is not the person's, put the question to them again "
+                "(`goals checkpoint record <phase> <checkpoint> --status needs_user`: replies "
+                "recorded before that stop counting). Then start a new run id: it counts the "
+                "replies recorded before it starts as already there")
+#: Added to the system prompt of the fresh session that gets your reply when no session
+#: asked (what the goal waits on is a decision or another item that `goals brief` lists). That session
+#: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
+#: The most of the person's words the note for an answered question quotes: the reply
+#: hook's own limit, so a reply the hook recorded is quoted whole.
+REPLY_QUOTE_CHARS = MAX_USER_MESSAGE_CHARS
+REPLY_NOTE = ("The message above is the person's reply to the question or decision that "
+              "`goals brief` lists as waiting on them. Record their answer with the goals "
+              "command for that kind of item, then go on to the next step as `/goals:next` "
+              "says.")
 
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 #: Names a run's folder may not take, in any case: on a file system that ignores case,
@@ -211,6 +279,15 @@ class StepRequest:
     # True once you have asked the run to stop (the stop file is there). An agent may ask
     # it while its session runs, stop the session, and report the step as "stopped".
     should_stop: Callable[[], bool] = field(default=_never_stop, compare=False, repr=False)
+    # A step that delivers your reply to the session that asked resumes it: this is that
+    # session's id (then also `session_id`), and `prompt` is your reply. None: a new session.
+    resume_session_id: str | None = None
+    note: str | None = None  # added to the session's system prompt; None: nothing added
+    # For a resumed session, what the ledger charged for it so far (`ledger.session_spend`):
+    # it reports totals since it began, earlier runs included, so the step is charged what they grew
+    # by. None: not known, so the step is charged its whole allotment of that kind.
+    prior_usd: float | None = None
+    prior_tokens: int | None = None
 
 
 #: The agent: runs one step and says how it ended. Anything it raises ends the run.
@@ -226,11 +303,18 @@ Recover = Callable[[StepRecord, Path], object]
 Cleanup = Callable[[Path], object]
 
 
+#: Called with the goal's folder and the run's ledger when a run ends waiting on you; the
+#: text it returns is saved as `waiting.md` beside the ledger. Anything it raises is said in
+#: the run's reason, and no file is written.
+Waiting = Callable[[Path, Ledger], str]
+
+
 @dataclass(frozen=True)
 class RunResult:
     decision: Decision  # why the run ended; never "continue"
     ledger: Ledger | None  # None when the run did not start
     ledger_path: Path | None  # None when no goal was found
+    waiting_path: Path | None = None  # the `waiting.md` this run wrote, if it wrote one
 
     @property
     def exit_code(self) -> int:
@@ -252,6 +336,8 @@ def run_loop(
     allotment_tokens: int | None = None,
     recover: Recover | None = None,
     cleanup: Cleanup | None = None,
+    reply: str | None = None,
+    waiting: Waiting | None = None,
 ) -> RunResult:
     """Run the goal in `folder` step by step until a rule says stop, and say why it stopped.
 
@@ -261,8 +347,10 @@ def run_loop(
     allotments, when given, are each step's share, cut to what the caps leave; by
     default a step may spend all that is left. `cleanup`, when given, sees the goal's
     `runs/` folder before any ledger is read, and `recover` a step a crash left open
-    before it is charged. See the module notes for the order of work, the files, and
-    what each failure does.
+    before it is charged. `reply`, your answer, is sent as the first step, and only while
+    the goal waits on you (see "Your reply" in the module notes). `waiting`, when given,
+    writes `waiting.md` when the run ends waiting on you. See the module notes for the
+    order of work, the files, and what each failure does.
     """
     folder = Path(os.path.abspath(folder))  # the agent and its log folder get absolute paths
     try:
@@ -272,6 +360,8 @@ def run_loop(
                 "unattended, and the loop must read the goal between steps the same way they "
                 "do; the loop does not set it itself")
         check_run_id(run_id)
+        if reply is not None:
+            reply = check_reply(reply)
         _check_allotment("money", allotment_usd, whole=False)
         _check_allotment("token", allotment_tokens, whole=True)
         if caps is not None:
@@ -285,7 +375,7 @@ def run_loop(
     run = _Run(folder=folder, goal_dir=goal_dir, run_id=run_id, agent=agent, clock=clock,
                new_session_id=new_session_id, first_prompt=first_prompt,
                allotment_usd=allotment_usd, allotment_tokens=allotment_tokens,
-               recover=recover, cleanup=cleanup)
+               recover=recover, cleanup=cleanup, reply=reply, waiting=waiting)
     result: RunResult | None = None
     try:
         with hold_lock(run.runs, started_at=started_at) as mine:
@@ -313,11 +403,19 @@ class _Run:
     allotment_tokens: int | None
     recover: Recover | None
     cleanup: Cleanup | None
+    reply: str | None
+    waiting: Waiting | None
     ledger: Ledger | None = None  # what the run knows; saved after each change
     notes: list[str] = field(default_factory=list)  # what cleanup and recover said, not yet kept
     where: str = "starting"  # what the run was doing, for the reason of a failure
     mine: LockOwner | None = None  # the lock record this run wrote
     ended_on_stop_file: bool = False
+    # Whether the goal waited on you at the last decision; None until the run reads it.
+    waits_on_you: bool | None = None
+    # The replies in the goal's log the run has accounted for: those there when this call
+    # started, then what the tripwire saw after each step. See `_tripwire`.
+    seen: list[RecordedReply] = field(default_factory=list)
+    went_on: bool = False  # a step began, so an old waiting.md was removed
 
     @property
     def runs(self) -> Path:
@@ -336,6 +434,7 @@ class _Run:
             self._recover(opened)
             ledger = replace(self._charge(opened), stop_reason=None)
             self._save(ledger)
+            self.seen = self._replies()  # replies from before this call are not the run's
         except (*_FAILURES, _LockLost) as exc:
             return RunResult(_with_notes(_not_started(exc), self.notes), None, self.path)
         self.ledger = ledger
@@ -359,6 +458,10 @@ class _Run:
         except (ValueError, OSError, RecursionError) as exc:
             raise ValueError(f"the run's ledger {self.path} cannot be used: "
                              f"{_ledger_problem(exc)}") from exc
+        if (ledger.stop_reason or "").startswith(TRIPPED):
+            raise ValueError(f"run {self.run_id} was stopped by the reply check, so it is not "
+                             f"started again. Check the replies in "
+                             f"{self.goal_dir / 'events.jsonl'}. {AFTER_A_TRIP}")
         if caps is not None and caps != ledger.caps:
             changed = ", ".join(f"{f.name}: {getattr(ledger.caps, f.name)!r} saved, "
                                 f"{getattr(caps, f.name)!r} given" for f in fields(Caps)
@@ -420,22 +523,38 @@ class _Run:
 
     def _steps(self) -> Decision:
         """Step after step until a decision other than continue. Raises on a failure."""
-        prompt = self.first_prompt
+        prompt, reply = self.first_prompt, self.reply
         while True:
             number = self.ledger.steps + 1
             self.where = f"checking the lock before step {number}"
             self._check_lock()
             if stop_requested(self.runs):
+                if reply is not None:  # the stop file stays for the next start to honour
+                    return _refused(f"a stop was asked for (the stop file {self.runs / STOP_NAME} "
+                                    "is there). Remove it to send your reply, or go on with "
+                                    "--resume to honour it")
                 self.ended_on_stop_file = True
                 return _STOPPED
             self.where = f"checking the goal before step {number}"
             self._check_goal()
-            before = self._read()
+            before, replies = self._read()
+            wrong = _unexpected_replies(self.seen, replies, None)
+            if wrong is not None:
+                return self._tripped(f"before step {number}", wrong)
             decision = decide(self.ledger, before, False)
-            if decision.exit_code is not None:
+            self.waits_on_you = decision.kind == "needs_you"
+            plan = None
+            if reply is not None:
+                plan = self._reply_plan(decision, reply)
+                if isinstance(plan, Decision):
+                    return plan
+                prompt, reply = reply, None
+            elif decision.exit_code is not None:
                 return decision
             self.where = f"starting step {number}"
-            request = self._start(number, before, prompt)
+            self._clear_waiting()
+            request = self._start(number, before, prompt, plan)
+            self.waits_on_you = None  # unknown until the goal is read after the step
             prompt = NEXT_PROMPT
             try:
                 outcome = self.agent(request)
@@ -443,28 +562,112 @@ class _Run:
                 if problem:
                     raise TypeError(problem)
             except KeyboardInterrupt:
-                return Decision("stopped", f"interrupted by you (Ctrl-C) during step {number}; "
-                                f"step {number} is left open and is charged its whole "
-                                "allotment when the run starts again", EXIT_STOPPED)
+                return self._tripwire_after_an_end(number, request, Decision(
+                    "stopped", f"interrupted by you (Ctrl-C) during step {number}; step "
+                    f"{number} is left open and is charged its whole allotment when the run "
+                    "starts again", EXIT_STOPPED))
             except Exception as exc:  # noqa: BLE001 - any failure of the agent ends the run
-                return _error(f"the agent failed in step {number} ({type(exc).__name__}: "
-                              f"{exc}); the step stays open and is charged its whole "
-                              "allotment when the run starts again")
+                return self._tripwire_after_an_end(number, request, _error(
+                    f"the agent failed in step {number} ({type(exc).__name__}: {exc}); the "
+                    "step stays open and is charged its whole allotment when the run starts "
+                    "again"))
             # What the step spent is known now: save it before the goal is read, so a
             # read that fails cannot lose it. Kept even if the save fails, for the end.
             self.where = f"saving step {number}"
             self.ledger = close_with_outcome(self.ledger, outcome)
             self._save(self.ledger)
             self.where = f"reading the goal after step {number}"
-            after = self._read()
+            after, replies = self._read()  # one read: the tripwire and the state agree
+            tripped = self._tripwire(number, replies, request)
+            if tripped is not None:
+                return tripped
             self.where = f"saving step {number}"
             self.ledger = count_progress(self.ledger, before, after, outcome)
             self._save(self.ledger)
             stop = stop_requested(self.runs)
             decision = decide(self.ledger, after, stop, outcome)
+            self.waits_on_you = decision.kind == "needs_you"
             self.ended_on_stop_file = stop  # a stop request wins over every other rule
             if decision.exit_code is not None:
                 return decision
+
+    def _replies(self) -> list[RecordedReply]:
+        with _reading_the_goal():
+            return recorded_replies(self.goal_dir)
+
+    def _tripwire(self, number: int, after: list[RecordedReply], request: StepRequest,
+                  otherwise: Decision | None = None) -> Decision | None:
+        """Whether step `number` left a reply in the goal's log that the run did not deliver.
+
+        Every step is checked, however it ended. A step that delivers no reply may add none;
+        a step that resumes the asking session with your reply may add exactly that one, in
+        your words (or the hook's shortened form of them) and from that session. One that
+        adds none is not wrong by itself: whether a resumed session's hook records the
+        reply is unproven, and the question then stays open. Anything else ends the run
+        with exit 5: a session can record words as yours (`goals hooks user-prompt`, or by
+        clearing GOALS_RUNNER_STEP), so the person must look. `otherwise`, the decision the
+        step's end gave, is returned when nothing is wrong, and kept in the reason when
+        something is.
+
+        The replies are compared with those the run has accounted for (`seen`): the ones
+        there when this call started, then what this check saw after each step. So a reply
+        recorded between two steps (by a process a session left running, say) is caught
+        too, by the check before the next step. When nothing is wrong, `seen` moves on to
+        `after`."""
+        wrong = _unexpected_replies(self.seen, after, request)
+        if wrong is None:
+            self.seen = after
+            return otherwise
+        return self._tripped(f"during step {number}", wrong, otherwise)
+
+    def _tripwire_after_an_end(self, number: int, request: StepRequest,
+                               ended: Decision) -> Decision:
+        """The tripwire for a step that was interrupted or whose agent raised: `ended` is
+        kept, with a note, when the replies cannot be read."""
+        try:
+            after = self._replies()
+        except (*_FAILURES, _LockLost) as exc:
+            return replace(ended, reason=f"{ended.reason}; the replies could not be checked "
+                                         f"after it ({exc})")
+        return self._tripwire(number, after, request, ended)
+
+    def _tripped(self, when: str, wrong: str, otherwise: Decision | None = None) -> Decision:
+        reason = (f"{TRIPPED}a reply was recorded {when} that the run did not deliver "
+                  f"({wrong}), so it may not be the person's, and this run is not started "
+                  f"again. Check the replies in {self.goal_dir / 'events.jsonl'} (its "
+                  f"user_message_recorded events). {AFTER_A_TRIP}")
+        if otherwise is not None:
+            reason += f"; also, {otherwise.reason}"
+        return _error(reason)
+
+    def _reply_plan(self, decision: Decision, reply: str) -> _Reply | Decision:
+        """How your reply is sent, or the decision that refuses it (nothing is sent)."""
+        if decision.kind != "needs_you":
+            with _reading_the_goal():
+                answered = answered_in(self.goal_dir)
+            if decision.kind == "continue" and answered:
+                first = answered[0]
+                return _refused(
+                    f"an answer to {_named_questions(answered, quote=True)} is already "
+                    "recorded, and the agent has not closed the question yet, so yours is not "
+                    "sent. Go on with --resume: the next step acts on it. If those are not "
+                    "your words, put the question to you again (`goals checkpoint record "
+                    f"{one_line(first.phase_id)} {one_line(first.checkpoint_id)} --status "
+                    "needs_user`: replies recorded before that stop counting), then reply")
+            if decision.kind == "continue":
+                return _refused("the goal waits on the agent, not on you. Go on with --resume")
+            return _refused(decision.reason)
+        sessions = {record.session_id for record in self.ledger.records if record.session_id}
+        with _reading_the_goal():
+            route = reply_route(self.goal_dir, sessions)
+        if route.kind == "resume":
+            return _Reply(resume=route.session_id, note=None)
+        if route.kind == "fresh":
+            return _Reply(resume=None, note=REPLY_NOTE)
+        where = f"`claude --resume {route.session_id}` in {self.folder}" \
+            if route.session_id else f"a session in {self.folder}"
+        return _refused(f"{route.why}. Answer in an attended session ({where}, or in the "
+                        "project), then go on with --resume")
 
     def _check_goal(self) -> None:
         """Find the goal again and check its workspace, as before the first step."""
@@ -475,22 +678,34 @@ class _Run:
                                  f"{self.goal_dir}")
             claim_worktree(self.folder)
 
-    def _read(self) -> RunState:
+    def _read(self) -> tuple[RunState, list[RecordedReply]]:
+        """The goal's state and the replies its log holds, from one read."""
         if not self.goal_dir.is_dir():
             raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
                              "removed")
         with _reading_the_goal():
-            return read_run_state(self.goal_dir, since_event=self.ledger.log_start)
+            return read_goal(self.goal_dir, since_event=self.ledger.log_start)
 
-    def _start(self, number: int, before: RunState, prompt: str) -> StepRequest:
+    def _start(self, number: int, before: RunState, prompt: str,
+               plan: _Reply | None) -> StepRequest:
         """Record the step as started and save it; only then is it handed to the agent."""
         ledger, caps = self.ledger, self.ledger.caps
         usd = _allotment(self.allotment_usd, caps.money_usd, ledger.spent_usd)
         tokens = _allotment(self.allotment_tokens, caps.tokens, ledger.tokens_used)
-        session_id = self.new_session_id()
-        if not isinstance(session_id, str) or not session_id:
-            raise ValueError(f"the session id source gave {_short(session_id)}; a step needs a "
-                             "non-empty text id")
+        env = {RUNNER_STEP_ENV: "1", IN_RUN_ENV: "1", UNATTENDED_ENV: "1"}
+        prior_usd = prior_tokens = None
+        if plan is not None and plan.resume is not None:
+            # Your reply goes to the session that asked, under its own id, without
+            # RUNNER_STEP_ENV so the reply hook records it; IN_RUN_ENV stays.
+            session_id = plan.resume
+            prior_usd, prior_tokens = session_spend(ledger, session_id)
+            del env[RUNNER_STEP_ENV]
+        else:
+            session_id = self.new_session_id()
+            if not isinstance(session_id, str) or not session_id:
+                raise ValueError(f"the session id source gave {_short(session_id)}; a step "
+                                 "needs a non-empty text id")
+        note = plan.note if plan is not None else self._answered_note()
         started_at = _check_time(self.clock())
         log_folder = self._step_folder(number)
         log_folder.mkdir(exist_ok=True)  # no parents: a goal folder that is gone stays gone
@@ -502,9 +717,56 @@ class _Run:
         return StepRequest(number=number, prompt=prompt, folder=self.folder,
                            session_id=session_id, allotment_usd=usd, allotment_tokens=tokens,
                            seconds=_step_clock(caps, ledger.active_seconds),
-                           log_folder=log_folder,
-                           env={RUNNER_STEP_ENV: "1", UNATTENDED_ENV: "1"},
-                           should_stop=lambda: stop_requested(self.runs))
+                           log_folder=log_folder, env=env,
+                           should_stop=lambda: stop_requested(self.runs),
+                           resume_session_id=plan.resume if plan is not None else None,
+                           note=note, prior_usd=prior_usd, prior_tokens=prior_tokens)
+
+    def _answered_note(self) -> str | None:
+        """For a normal step while a question the person answered is still open: their words,
+        and what to do with them, so the session acts on the answer instead of asking again
+        or taking it for a yes. None otherwise."""
+        with _reading_the_goal():
+            answered = answered_in(self.goal_dir)
+        if not answered:
+            return None
+        said = " ".join(
+            f"The person has replied to checkpoint {one_line(item.checkpoint_id)} of "
+            f"{one_line(item.phase_id)} (reply {one_line(item.reply_id)}): "
+            f"\"{_quoted(item.reply_text)}\". If the reply is a yes, close the checkpoint "
+            f"citing it: `goals checkpoint record {one_line(item.phase_id)} "
+            f"{one_line(item.checkpoint_id)} --status passed --user-message "
+            f"{one_line(item.reply_id)}`. If it says no or asks for a change, act on that "
+            "instead, and do not close it as passed." for item in answered)
+        return f"{said} Then go on to the next step as `/goals:next` says."
+
+    def _clear_waiting(self) -> None:
+        """Before the first step this start runs: an old `waiting.md` no longer holds."""
+        if self.went_on:
+            return
+        self._check_lock()
+        (self.runs / self.run_id / WAITING_NAME).unlink(missing_ok=True)
+        self.went_on = True
+
+    def _settle_waiting(self) -> tuple[Path | None, str]:
+        """At the end, once the ledger is saved: `waiting.md` written when the goal waits on
+        you, removed when it does not, left alone when the run never read the goal. The path
+        written, and what to add to the run's reason."""
+        path = self.runs / self.run_id / WAITING_NAME
+        try:
+            self._check_lock()
+            if self.waits_on_you is False:
+                path.unlink(missing_ok=True)
+            elif self.waits_on_you and self.waiting is not None:
+                with _reading_the_goal():
+                    text = self.waiting(self.goal_dir, self.ledger)
+                if not isinstance(text, str):
+                    raise GoalsError(f"it gave {_short(text)}, not text")
+                _write_private(path, text)
+                return path, ""
+        except (*_FAILURES, _LockLost) as exc:
+            return None, f"; {WAITING_NAME} was not written: {exc}"
+        return None, ""
 
     def _check_lock(self) -> None:
         """Raise _LockLost unless the goal's lock still holds this run's record."""
@@ -537,6 +799,10 @@ class _Run:
         except (*_FAILURES, _LockLost) as exc:
             saved = False
             reason += f"; the ledger was not saved: {exc}"
+        waiting_path = None
+        if saved:
+            waiting_path, said = self._settle_waiting()
+            reason += said
         if self.ended_on_stop_file and not saved:
             reason += ("; the stop file was left in place, since the ledger saying why the run "
                        "stopped was not saved")
@@ -546,7 +812,104 @@ class _Run:
             except OSError as exc:
                 reason += (f"; the stop file could not be removed, so the next start would "
                            f"stop at once: remove it by hand ({exc})")
-        return RunResult(replace(decision, reason=reason), self.ledger, self.path)
+        return RunResult(replace(decision, reason=reason), self.ledger, self.path, waiting_path)
+
+
+@dataclass(frozen=True)
+class _Reply:
+    """How your reply is sent: resumed in the session that asked, or in a new session with
+    a note."""
+
+    resume: str | None
+    note: str | None
+
+
+def _unexpected_replies(before: list[RecordedReply], after: list[RecordedReply],
+                        request: StepRequest | None) -> str | None:
+    """What is wrong with the replies added since `before`, or None (see `_Run._tripwire`).
+    `request` is the step that ran in between, or None between steps."""
+    if after[:len(before)] != before:
+        return "the replies recorded before it changed"
+    new = after[len(before):]
+    if request is None:
+        return f"{_replies_counted(len(new))} since the last step" if new else None
+    if request.resume_session_id is None:
+        return f"{_replies_counted(len(new))} in a step that delivered none" if new else None
+    if not new:
+        return None
+    if len(new) > 1:
+        return f"{_replies_counted(len(new))} where the run delivered one"
+    (reply,) = new
+    if reply.session_id != request.resume_session_id:
+        return "it came from another session than the one the run resumed"
+    if not _same_words(reply.text, request.prompt):
+        return "it holds other words than the ones the run sent"
+    return None
+
+
+def _same_words(recorded: str, sent: str) -> bool:
+    """Exactly what the reply hook records for the words sent (`reply_as_recorded`, the
+    hook's own code): them whole, or for a reply longer than it keeps, its shortened form."""
+    return recorded == reply_as_recorded(sent)
+
+
+def _replies_counted(number: int) -> str:
+    return f"{number} {'reply' if number == 1 else 'replies'}"
+
+
+def _quoted(text: str) -> str:
+    """The person's words for a note: one line, no backticks or control characters, at most
+    `REPLY_QUOTE_CHARS`."""
+    flat = one_line(text)
+    return flat if len(flat) <= REPLY_QUOTE_CHARS else flat[:REPLY_QUOTE_CHARS - 1] + "…"
+
+
+def _named_questions(answered: list[AnsweredQuestion], *, quote: bool = False) -> str:
+    return ", ".join(f"checkpoint {one_line(item.checkpoint_id)} of {one_line(item.phase_id)} "
+                     f"(reply {one_line(item.reply_id)}"
+                     + (f': "{_quoted(item.reply_text)}"' if quote else "") + ")"
+                     for item in answered)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write `text` to `path` through a temp file and a rename, private to its owner (0600),
+    so a reader never sees half of it. A symlink at `path` is replaced, never followed."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def check_reply(text: object) -> str:
+    """Your reply as it is sent (without the blank space around it), or ValueError saying
+    why it is not sent: it is empty; it starts with "/", which Claude Code reads as a
+    command and the reply hook does not record; it starts with "-", which `claude` could
+    read as an option (the prompt follows `-p`, and its help names no `--` to end the
+    options); it reads like a notice the host sends on its own, which the hook does not
+    record either; or it holds a NUL character, which no program argument can. The
+    command checks it too, before anything is made."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("the reply is empty")
+    words = text.strip()
+    if words.startswith("/"):
+        raise ValueError("a reply that starts with '/' is read as a command, and the reply "
+                         "hook does not record it as your answer; start it another way")
+    if words.startswith("-"):
+        raise ValueError("a reply that starts with '-' could be read by claude as an option; "
+                         "start it another way")
+    if is_automatic_notice(words):
+        raise ValueError("the reply starts like a notice Claude Code sends on its own, which the "
+                         "reply hook does not record as your answer; start it another way")
+    if "\x00" in words:
+        raise ValueError("the reply holds a NUL character, which cannot be passed to claude")
+    return words
 
 
 @contextmanager
@@ -669,6 +1032,10 @@ def _check_allotment(kind: str, value: object, *, whole: bool) -> None:
 
 def _error(reason: str) -> Decision:
     return Decision("agent_error", reason, EXIT_AGENT_ERROR)
+
+
+def _refused(why: str) -> Decision:
+    return Decision("refused", f"your reply was not sent: {why}", EXIT_REFUSED)
 
 
 def _not_started(exc: Exception) -> Decision:

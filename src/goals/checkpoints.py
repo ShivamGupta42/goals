@@ -24,6 +24,18 @@ USER_CHECKPOINT_KINDS = {
 #: The user never typed these, so they are not replies. Matched at the start
 #: only — a real reply may mention either further in.
 AUTOMATIC_NOTICE_PREFIXES = ("<task-notification>", "Another Claude session sent a message:")
+#: The longest reply the reply hook records whole; a longer one is shortened
+#: (`reply_as_recorded`).
+MAX_USER_MESSAGE_CHARS = 2000
+
+
+def reply_as_recorded(prompt: str) -> str:
+    """The words the reply hook records for a prompt: without the blank space around them,
+    and a reply longer than `MAX_USER_MESSAGE_CHARS` cut to its first part and "…"."""
+    text = prompt.strip()
+    if len(text) > MAX_USER_MESSAGE_CHARS:
+        text = text[: MAX_USER_MESSAGE_CHARS - 1] + "…"
+    return text
 
 
 def is_automatic_notice(text: str) -> bool:

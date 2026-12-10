@@ -14,7 +14,8 @@ Two things only an unattended run asks for (the bench asks for neither):
   yes, the session's group gets SIGINT first, then SIGTERM, then SIGKILL, and the
   session ends as `stopped`. The clock's path keeps its own two signals.
 - `pid_path`, a small file naming the session: its pid, its process group, its start
-  time as `ps` prints it, and the session id it was started with. It is written
+  time as `ps` prints it, and the session id it was started with (`session_id`, or for
+  a resumed session the id it resumes, `resume_id`). It is written
   (through a temp file and a rename) before the wait, and removed once the session has
   ended. A runner that is killed hard leaves it behind, and `stop_leftover` stops that
   session from it later. With no start time to record, the session is stopped at once.
@@ -288,8 +289,8 @@ def run_session(req: SessionRequest) -> SessionResult:
             start_new_session=True,  # its own process group, so every child can be stopped
         )
         try:
-            if req.pid_path is not None:
-                write_pid_file(req.pid_path, proc.pid, req.session_id)
+            if req.pid_path is not None:  # a resumed session goes on under the id it had
+                write_pid_file(req.pid_path, proc.pid, req.session_id or req.resume_id)
             if req.should_stop is None:
                 proc.wait(timeout=max(req.timeout_seconds, 0.1))
             else:

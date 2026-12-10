@@ -19,6 +19,9 @@ from typing import Literal
 from goals.runner.ledger import FLOAT_SLACK, Ledger, close_step
 
 EXIT_DONE = 0
+#: Not a decision of the rules below: the loop refuses your reply with it (and the command
+#: anything it refuses before a session starts), so nothing was sent.
+EXIT_REFUSED = 1
 EXIT_NEEDS_YOU = 2
 EXIT_CAP = 3
 EXIT_STUCK = 4
@@ -36,7 +39,8 @@ FINE_STATES = frozenset({"ok", "budget_hit", "timed_out"})
 #: Step states that mean the agent tool itself failed, so the run must not go on.
 AGENT_ERRORS = frozenset({"did_not_start", "plugin_missing", "hooks_missing", "error"})
 
-Kind = Literal["continue", "done", "needs_you", "cap_hit", "stuck", "agent_error", "stopped"]
+Kind = Literal["continue", "done", "needs_you", "cap_hit", "stuck", "agent_error", "stopped",
+               "refused"]
 
 
 @dataclass(frozen=True)

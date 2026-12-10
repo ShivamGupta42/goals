@@ -19,9 +19,10 @@ what is only planned.
 | `src/goals/run_loop.py` | **BUILT, the command calls it** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
 | `src/goals/run_claude.py` | **BUILT, the command calls it** | The Claude Code agent for the loop: one headless session per step, every policy passed in. See [The Claude Code agent](#the-claude-code-agent). |
 | `goals run` | **BUILT, small** | Without `--unattended`: prints the next instruction for the agent (`build_mode_a_plan` in `src/goals/mode_a.py`), as before. It does not start or control any agent process. |
-| `goals run --unattended` (`src/goals/run_command.py`) | **BUILT** | The command: picks the session's policy (limits, tools, environment), creates or finds the goal, and drives Claude Code sessions through it with the loop. Also `--resume`, `--stop` and `--status`. See [The command](#the-command). |
-| A Codex agent, delivering your reply to the session that asked | **PLANNED, not built** | The "Mode B standalone runner" section of `ROADMAP.md` describes them. |
-| Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts) and `GOALS_UNATTENDED` (stricter proof), on every step. `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
+| `goals run --unattended` (`src/goals/run_command.py`) | **BUILT** | The command: picks the session's policy (limits, tools, environment), creates or finds the goal, and drives Claude Code sessions through it with the loop. Also `--resume`, `--reply`, `--stop` and `--status`, `waiting.md` and `--notify-cmd`. See [The command](#the-command). |
+| Delivering your reply to the session that asked (`goals run --reply`) | **BUILT, unproven live** | Tested with stand-in agents and stand-in `claude` scripts only. Whether a real resumed session takes it, and its hook records it, needs a paid run; see [Your reply](#your-reply). |
+| A Codex agent | **PLANNED, not built** | The "Mode B standalone runner" section of `ROADMAP.md` describes it. |
+| Seams the command uses | **BUILT** | `GOALS_RUNNER_STEP` (the reply hook ignores runner prompts; on every step but a reply step), `GOALS_IN_RUN` (`goals run` refuses to start, resume or answer a run; on every step) and `GOALS_UNATTENDED` (stricter proof; on every step). `GOALS_ENFORCE` with its caps (the Stop gate) is not set on a step; see [The command](#the-command). |
 
 ## How to read this
 
@@ -190,6 +191,7 @@ Files, all in the goal's `runs/` folder:
 | `runner.lock` | The lock: one run at a time per goal. |
 | `STOP` | A stop request, per goal. |
 | `<run id>/ledger.json` | The run's ledger. Starting again with the same run id resumes the run. |
+| `<run id>/waiting.md` | What the goal asks you and how to answer, written when a run ends waiting on you (see [`waiting.md`](#waitingmd)). |
 | `<run id>/step-0001/` | An empty folder the loop makes for step 1's own records; one per step. |
 
 The order of work:
@@ -218,8 +220,11 @@ The order of work:
    the figures it reported and save, before the goal is read, so a read that fails
    cannot lose what the step spent; read the goal; update the stall count and failed
    reviews and save; decide with the step's outcome.
-5. At the end: save the ledger with why the run ended (`stop_reason`); if the run
-   ended on the stop file and that save worked, remove the file; give the lock back.
+5. At the end: save the ledger with why the run ended (`stop_reason`); when that save
+   worked, write `waiting.md` if the goal waits on you, or remove it if it does not (a
+   run that never read the goal leaves it as it was), and if the run ended on the stop
+   file, remove the file; give the lock back. Before the first step a start runs, an old
+   `waiting.md` is removed.
 
 **The lock** is read again before each step and before every save. If it no longer
 holds this run's record, because someone removed it by hand or another run took it,
@@ -238,9 +243,10 @@ switched ends the run before the next step, so the agent is not sent into comman
 that would fail. If the goal's folder is gone, the loop does not make it again to
 save the ledger; the reason says the ledger was not saved.
 
-**Unattended.** Each step gets a new session id, and two environment additions in
+**Unattended.** Each step gets a new session id, and three environment additions in
 its request: `GOALS_RUNNER_STEP=1`, so the reply hook records nothing the runner
-types, and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
+types; `GOALS_IN_RUN=1`, so `goals run` refuses to start, resume or answer a run inside
+the step; and `GOALS_UNATTENDED=1`, so the engine is stricter with nobody watching. A
 check that was never run (a manual one) or that always passes does not count, and
 the first phase cannot be accepted without your yes on record. The loop reads the
 goal between steps, so it must read it the way its agents do: it does not start
@@ -297,7 +303,7 @@ the run's own reason.
 | The run ended with | The next start |
 |---|---|
 | 0, done | Reports done at once. No step runs. |
-| 2, needs you | Still needs you, at once, unless the goal changed: once the question is answered and closed, it goes on. |
+| 2, needs you | Still needs you, at once, unless the goal changed: once the question is answered and closed, it goes on. Answered but not yet closed, it goes on too: the next step is told which reply answers it (see [Your reply](#your-reply)). `--reply` sends your answer as the first step. |
 | 3, a cap | Stops at the cap again at once. A saved run's caps cannot be raised: start a new run id with new caps. |
 | 4, stuck | Stuck on stalls or on failed reviews: stops again at once, by design, because the saved counts are still at their caps. |
 | 5, an error | Goes on. A start passes no step outcome, so a tool error is not blamed again. A step an agent left open is charged first: one session's share under the command; with no per-step share, everything that was left, which reaches the cap. |
@@ -306,13 +312,12 @@ the run's own reason.
 | 130, stopped by Ctrl-C (or, under the command, SIGTERM or SIGHUP) | Ctrl-C left a step open, and the next start charges it its whole allotment: one session's share under the command, so it goes on; with no per-step share, everything that was left, so it ends at the cap (exit 3). |
 | 130, stopped, but its final save failed | Stops again at once: the stop file is still there, because the run keeps it when it cannot save why it stopped. |
 
-**Not tested, because nothing can do it yet:** the live reply flow, where your
-answer reaches the session that asked. Stopping a step while it runs, a session left
+**Not tested, because only a paid run can:** a real session that takes your reply
+(see [Your reply](#your-reply)). Stopping a step while it runs, a session left
 running by a loop killed hard, and the plugin and hook checks are tested with the
 Claude Code agent and stand-in `claude` scripts (`tests/test_run_claude.py`).
 
-Not built yet: a Codex agent, `waiting.md`, telling you when a run needs you, and
-delivering your reply to the session that asked.
+Not built yet: a Codex agent.
 The command never forks or turns itself into a background process after the loop
 takes the lock: the lock holds the pid of the process that took it, and a child with
 another pid would make it look dead and open to takeover.
@@ -340,9 +345,9 @@ another pid would make it look dead and open to takeover.
   being set on a step: the loop sets none of them, and the command passes none (they
   are not on its environment allowlist; `--pass-env` can pass one).
 - Deliver your reply in a step that runs without `GOALS_RUNNER_STEP`, resumed in the
-  session that asked. Every loop step carries that variable, so the reply hook
-  records nothing in it. Until that step exists, a goal waiting on your yes ends the
-  run with exit 2.
+  session that asked (`StepRequest.resume_session_id`), and charge only what that
+  session's totals grew by (`prior_usd`, `prior_tokens`). *Done in the Claude Code agent;
+  unproven live (see [Your reply](#your-reply)).*
 - Expect a run whose agent never asks you and never gets the first phase accepted
   to step until its money cap, unless a stall limit is set. *The command sets one: 3
   by default.*
@@ -384,7 +389,9 @@ prompts.
    session id (`--session-id`), the budget, the step's clock, `StepRequest.env` laid
    over `base_env`, and in the step's log folder the record `session.jsonl` and the
    pid file `session.pid`. The stop check is asked every poll; a yes sends SIGINT to
-   the session's group, then SIGTERM, then SIGKILL.
+   the session's group, then SIGTERM, then SIGKILL. A step with a note passes it with
+   `--append-system-prompt`. A reply step resumes the session that asked instead (see
+   [Your reply](#your-reply)).
 3. The outcome (`step_outcome`), first rule that matches:
 
 | The session | The step |
@@ -520,8 +527,8 @@ only):
   goal's event store too; the clean-up's checks above stay as defence in depth. It is not a sandbox: a session that
   runs Python can still write there.*
 - A step that resumes a session (to deliver your reply) charged what the session's
-  totals grew by, not the totals, which include the earlier runs. *Not built: no step
-  resumes a session yet.*
+  totals grew by, not the totals, which include the earlier runs. *Done: see
+  [Your reply](#your-reply).*
 
 ## The command
 
@@ -534,9 +541,13 @@ starts.
 goals run --unattended "add tags to posts" --max-usd 5      # create the goal, then run it
 goals run --unattended --max-usd 5                          # run the goal in this folder
 goals run --unattended --resume [--run-id ID]                # go on with a run
+goals run --reply "yes, tags under each title" [--run-id ID] # answer it, and go on
 goals run --stop                                             # from a second terminal
 goals run --status [--run-id ID]                             # read-only
 ```
+
+Add `--notify-cmd "<command>"` to a start, `--resume` or `--reply` to be told when the
+run ends (see [Your reply](#your-reply)).
 
 **Limits.** The owner approved these defaults; they sit in one place,
 `DEFAULT_LIMITS`, and each can be changed for one run with its option.
@@ -556,11 +567,14 @@ goals run --status [--run-id ID]                             # read-only
 
 **Before any session** (each refusal is a plain message, exit 1, nothing spent):
 
-1. Not from inside a run: with `GOALS_RUNNER_STEP` set (the loop sets it on every step,
-   and everything a step starts inherits it, a check `goals phase verify` runs
-   included), starting or resuming a run is refused, since it would spend past the
-   outer run's cap. `--stop` and `--status` are not refused there (see
-   [Inside an agent step](#inside-an-agent-step)).
+1. Not from inside a run: with `GOALS_IN_RUN` or `GOALS_RUNNER_STEP` set (the loop sets
+   one or both on every step, and everything a step starts inherits them, a check
+   `goals phase verify` runs included), starting, resuming or answering a run
+   (`--reply`) is refused, since it would spend past the outer run's cap. The same goes
+   where `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set: an agent's shell in a Claude
+   Code session, where an agent could start a run or answer one as if it were you. A
+   convenience only: a session that clears them passes (see [Your reply](#your-reply)). `--stop` and `--status` are not refused there
+   (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
    token cap under one token, is refused, and so is a `--max-usd` too large to count in
    cents exactly (above 2^53 cents, where a float loses cents), a `--run-id` that cannot
@@ -653,7 +667,8 @@ goals run --status [--run-id ID]                             # read-only
   Cloud, Foundry and client-certificate ones, each a row of Claude Code's environment
   variable reference); and each `--pass-env NAME`. Each only when set here. Nothing
   else: not `GOALS_ENFORCE`, not general cloud credentials or regions. The loop adds
-  `GOALS_RUNNER_STEP=1` and `GOALS_UNATTENDED=1`.
+  `GOALS_RUNNER_STEP=1`, `GOALS_IN_RUN=1` and `GOALS_UNATTENDED=1`, laid over all of
+  these, so a `--pass-env` name cannot change them.
 - The working folder as its `--add-dir`, so it grants no other folder, and a stop
   check every `POLL_SECONDS` (2): a number the owner has not been asked about.
 - What else a session may do without asking, by Claude Code's own rules (not the lists
@@ -688,15 +703,22 @@ gets SIGKILL after a wait), which would leave it running. The report names the s
 (the loop's saved reason says Ctrl-C whichever it was). A signal between steps also
 ends the run with exit 130.
 
-**Inside an agent step.** Every step's session has `GOALS_RUNNER_STEP` set, and so does
-everything it starts. Two separate guards apply there:
+**Inside an agent step.** Two variables mark a step, each with its own job:
+
+| Variable | Set on | What reads it |
+|---|---|---|
+| `GOALS_RUNNER_STEP` | every step but a reply step | The reply hook: while it is set, nothing typed is recorded as your reply. A reply step drops it, so your words are recorded. |
+| `GOALS_IN_RUN` | every step, a reply step included | The command: starting, resuming or answering a run is refused while it (or `GOALS_RUNNER_STEP`) is set. |
+
+Everything a step starts inherits them. Two separate guards apply there:
 
 | Typed in a step | The command | The session's Bash tool |
 |---|---|---|
 | `goals run --status` | Works: it only reads. | Refused by the `goals run` deny rule. |
 | `goals run --stop` | Works: it leaves the stop file. | Refused by the `goals run` deny rule. |
-| `goals run --unattended` (start) | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
-| `goals run --unattended --resume` | Refused: `GOALS_RUNNER_STEP` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended` (start) | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
+| `goals run --unattended --resume` | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
+| `goals run --reply "..."` | Refused: `GOALS_IN_RUN` is set. | Refused by the `goals run` deny rule. |
 
 So a session's own Bash tool runs none of them. The command's refusal is what holds
 where the deny rule does not: a check command `goals phase verify` runs, a script the
@@ -725,7 +747,8 @@ runs on the goal spent against their caps, and `--status` what all of them did. 
 shown only: no limit spans runs.
 
 **The end.** A short report: why the run ended, spend against the cap, steps, active
-time, where the ledger is, and what to do next. After exit 2, 5 or 130 that is the whole
+time, where the ledger is, `waiting.md` when the run wrote one, and what to do next.
+After exit 2, 5 or 130 that is the whole
 `--resume` command, repeating the options that are not saved with the run
 (`--step-share`, `--model`, `--allow`, `--pass-env`); its limits are saved. When less
 than one cent is left under the money cap, resuming cannot start a session, so the
@@ -736,18 +759,255 @@ nothing (`is_empty_check`). The exit code is the loop's.
 | Exit | Meaning |
 |---|---|
 | 0 | The goal is complete. |
-| 1 | Refused before any session started (or `--stop` and `--status` failed). Nothing was spent. |
-| 2 | The goal needs you. A new goal's first phase needs your yes on record, so a first run ends here: answer in an attended session, then `--resume`. A command line Typer cannot parse also exits 2. |
+| 1 | Refused before any session started, a `--reply` that was not sent, or `--stop` and `--status` failed. No session was started. |
+| 2 | The goal needs you. A new goal's first phase needs your yes on record, so a first run ends here and leaves `waiting.md`: answer with `--reply`, or in an attended session, then `--resume`. A command line Typer cannot parse also exits 2. |
 | 3 | A limit was reached. |
 | 4 | Stuck: failed reviews or stalls. |
 | 5 | An agent or tool error. |
 | 130 | Stopped: the stop file, Ctrl-C, SIGTERM or SIGHUP. |
 
-**Not a sandbox.** The deny rules and the refusal inside a step are defence in depth.
-A deny rule matches the command as it is written: Claude Code's docs say `git -C . push`
-(other than the goal folder's own spellings), `/usr/bin/curl` and `sh -c` get past one,
-and a session that may run Python, or a check command `goals phase verify` runs, may run
-anything and write anywhere, the event store and `runs/` included.
+**Not a sandbox.** The deny rules, the refusal inside a step and the goal's lock are
+defence in depth. A deny rule matches the command as it is written: Claude Code's docs
+say `git -C . push` (other than the goal folder's own spellings), `/usr/bin/curl` and
+`sh -c` get past one, and a session that may run Python, or a check command
+`goals phase verify` runs, may run anything and write anywhere, the event store and
+`runs/` included. Such a session can also clear `GOALS_IN_RUN` and `GOALS_RUNNER_STEP`
+before it starts a program, and the lock refuses a second run on the same goal at the
+same time, not a run on another goal.
+
+## Your reply
+
+```
+goals run --reply "yes, tags under each title"                      # answer, and go on
+goals run --unattended --resume --notify-cmd './tell-me.sh'          # be told when it ends
+```
+
+Every new goal's first phase needs your recorded yes, so a first run ends with exit 2.
+Three pieces take it from there: `waiting.md` says what is asked, `--notify-cmd` tells
+you the run ended, and `--reply` gives your answer to the run as a step of its own. All
+of it is tested with stand-in agents and stand-in `claude` scripts only: **reply
+delivery is unproven live until a paid run** (see the probes at the end).
+
+### `waiting.md`
+
+- Written in the run's own folder, beside its ledger (`runs/<run id>/waiting.md`), when
+  the run ends waiting on you. It says what is asked: each question put to you that no
+  reply answers yet, in the words it was put to you (`open_questions` in
+  `src/goals/run_state.py`), then the brief's other items for you, such as a decision
+  (`other_asks`: title, plain summary, why it matters, and for a decision the brief's
+  suggested reply). It leaves out questions you already answered and the brief's notes to
+  the agent ("Ask the user to answer ..."). Then the exact `--reply` command when the run
+  would take it, otherwise that it cannot, why, and where to answer instead, and the
+  `--resume` command with the options that are not saved with the run. When the run cannot
+  take a reply, the report says so too, instead of pointing to `--reply`.
+- Written through a temp file and a rename, private to you (mode 0600), after the ledger
+  is saved and while the lock is held. Sessions may not edit anything under `runs/`
+  (the deny rules), and nothing secret goes in it: never the `--notify-cmd` command.
+- The goal's own text is flattened to one line each with no backticks or control
+  characters, which makes it harder for it to pose as a command; it is still text an
+  agent wrote, so read it as such. An asking session is named (`claude --resume <id>`) only when
+  its id is a UUID: a session can stamp a question with any id it likes.
+- Removed before the first step a later start runs, replaced by a start that ends waiting
+  again, removed by one that ends any other way, and left as it was by a start that
+  never read the goal (refused first, or a `--reply` refused because of a stop file).
+- The report names it, and the notify command gets its path.
+
+### `goals run --reply`
+
+`--reply "<text>"` goes on with a run as `--resume` does (it implies `--unattended
+--resume`; `--run-id`, `--goal` and the options that are not saved work the same), and it
+spends money. Refused before anything is made (exit 1):
+
+- inside a run's session (`GOALS_IN_RUN` or `GOALS_RUNNER_STEP` set), like a start or a
+  resume, or with an objective;
+- text that is empty; that starts with `/` (Claude Code reads it as a command, and the
+  reply hook skips it); that starts with `-` (the prompt follows `-p`, and `claude
+  --help` names no `--` that ends the options, so `claude` could read it as an option);
+  that reads like a notice the host sends on its own (the hook skips those too); or that
+  holds a NUL. Blank space around it is dropped (`check_reply`).
+
+Then a normal start, exactly as `--resume`: the lock (a second run on the goal at the
+same time is refused, exit 5), the clean-up of sessions left running, the ledger, and
+charging a step a crash left open. Only then, under the lock, the loop reads the goal
+and decides as before any step (`reply_route` in `src/goals/run_state.py` picks where
+your words go):
+
+| The goal | What happens |
+|---|---|
+| Waits on you, and the open question was asked in one of this run's sessions (a step's session id in its ledger) | That session gets your words: `claude -p "<text>" --resume <id>`, with no `--session-id` (whether the two combine is unproven) and no `GOALS_RUNNER_STEP`, so the reply hook records them as your answer, tied to that session. `GOALS_IN_RUN`, `GOALS_UNATTENDED` and every other rule of a step stay. |
+| Waits on you, but no question is open (a decision, or another item the brief names) | A new session gets your words as its prompt, with `--append-system-prompt` "The message above is the person's reply to the question or decision that `goals brief` lists as waiting on them. Record their answer with the goals command for that kind of item, then go on to the next step as `/goals:next` says." and `GOALS_RUNNER_STEP=1`: the hook records nothing, the agent records it. |
+| Waits on you, but the question was asked in a session that is not this run's, in no known session, in several sessions, or the hook records nothing for the goal (it is paused) | Refused (exit 1): answer in an attended session (`claude --resume <id>` in the goal's folder, or in the project), then `--resume`. An id that is not one of this run's could be any conversation on this machine. |
+| A question you already answered is still open | Refused (exit 1): your answer is recorded; `--resume`, and the next step closes it. |
+| Anything else: waits on the agent, a cap reached, done, stuck, a stop file there | Refused (exit 1) with the reason. Nothing is sent; a stop file stays for the next start. |
+
+The open questions are the checkpoints put to you (`checkpoint_is_asked`) that no reply
+recorded since answers (`replies_since_asked`), in any phase, as the reply hook sees
+them. The asking session is the checkpoint's `asked_session`, which the engine stamps
+from `CLAUDE_CODE_SESSION_ID` when the question is asked (`record_checkpoint` in
+`src/goals/checkpoint_workflows.py`). After the reply step the run goes on with fresh
+sessions and `/goals:next` until a rule stops it.
+
+**Answered, not yet closed.** The engine has no state of its own for a question you
+answered that the agent has not closed: the checkpoint stays asked, and the brief (so
+`goals check` and a session's start hook) still says the goal waits on you, until the
+agent closes it citing your reply. Any session may close it: the reply is found
+whichever session closes it. So the goal reader (`read_run_state`) says the goal waits
+on the agent when every reason it waits on you is such a question (`answered_questions`),
+and a start neither asks you again nor sends a reply twice. Since a fresh session is still
+told the goal waits on you, each normal step in that state carries a note
+(`--append-system-prompt`) quoting your words (one line, at most as long as the hook keeps),
+with the question, the reply id and what to do: if they say yes, close the question citing
+them; if they say no or ask for a change, act on that and do not close it as passed.
+Whether a real session follows that note is unproven.
+
+**Money.** A resumed session's result record gives totals since the session began, so the
+Claude Code agent charges a reply step only what it grew by since the ledger's earlier
+figure for that session (`session_spend` in `src/goals/runner/ledger.py`: the sum of what
+the ledger charged that session's earlier steps):
+
+| Earlier figure | The session's new total | Charged |
+|---|---|---|
+| Known | At or above it | The growth |
+| Known | Lower | The step's whole allotment |
+| Unknown: a step of that session was charged its allotment (cut off, or it reported no figure; a charge equal to the allotment counts as unknown too, which can only charge more) | Any | The step's whole allotment |
+| Any | Reported under another session id than the one resumed | The whole allotment, money and tokens |
+| Any | Not shown to cover the conversation: this run's `usage` is more than the `modelUsage` totals grew by, or either is missing, or the earlier token figure is unknown | The whole allotment, money and tokens |
+
+Tokens go the same way, from `modelUsage` alone (it covers the conversation; `usage`
+covers only this run, and is used to check that premise). `--max-budget-usd` is the
+step's allotment, never the allotment plus earlier spend: if the tool counts earlier
+spend against it, the session stops early, which costs little; the other way round could
+spend past the share. A reply step's pid file names the resumed session, so a crash in it
+is cleaned up like any other step's.
+
+**One guard fewer in that session, and the tripwire.** A reply step has no
+`GOALS_RUNNER_STEP`, which has two consequences. The nested-run guard rests on
+`GOALS_IN_RUN` alone there (it is still set, so `goals run` is still refused). And the
+reply hook is live for the whole resumed session, so the session itself could record words
+as yours (`goals hooks user-prompt` is allowed by `Bash(goals:*)`). A normal step could do
+the same by clearing the variable with Python, so this is no new power, but the run checks
+for it. When a start begins it notes the replies the goal's log holds (`recorded_replies`
+in `src/goals/run_state.py`: every `user_message_recorded` event, whoever wrote it, since
+the engine counts each as yours); replies from before then, such as your answer in an
+attended session before `--resume`, are fine. After every step that ends on its own, by
+its budget, its clock, an error, or Ctrl-C (or SIGTERM or SIGHUP), and again before the
+next one, it reads them
+from the same read of the log as the goal's state, and compares them with what it has
+accounted for so far. After a step that delivered no reply, and between steps, there must
+be no new one (a process a session left running could record one later); after a reply
+step at most one, exactly as the hook records the words sent (whole, or for a reply longer
+than it keeps, the hook's own shortened form, from its own code) and from the session
+resumed. Anything else ends the run with exit 5 after the step is charged and saved, saying
+that a reply was recorded that the run did not deliver, so it may not be yours, and naming
+the goal's `events.jsonl` to check. That includes a reply you type yourself in an attended
+session while a step runs: the run cannot tell it from a forged one, hence "may not be".
+
+The reason begins `Stopped by the reply check: ` (`TRIPPED` in `src/goals/run_loop.py`),
+in the saved ledger too, and such a run is never started again: `--resume` and `--reply`
+of it are refused (exit 1, nothing written). Check the replies in `events.jsonl`. If one
+is not yours, put the question to you again (`goals checkpoint record <phase>
+<checkpoint> --status needs_user`: replies recorded before that stop counting). Then start
+a new run with a new `--run-id`: it counts replies recorded before it starts as already
+there, and its header shows what earlier runs spent. The check is a warning and a refusal
+to go on; it does not take the reply back.
+
+It does not run when the runner is killed hard, or when a save or a read fails right after
+the agent returned: the next start counts the replies recorded then as already there. A
+reply step that recorded
+nothing is not an error by itself (whether a resumed session's hook records the prompt is
+unproven): the question stays open and the run goes on, or stops waiting on you, as the
+rules say. The code decides this, not a model.
+
+Both variables are only environment variables: a session that runs Python can clear them,
+and the goal's lock refuses a second run on the same goal at the same time, not a run on
+another goal. `goals run` also refuses to start, resume or answer a run where
+`CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
+sessions' shells. That is a convenience check against an agent typing the command by
+accident, not proof: the caller controls its environment, and a session that clears the
+variables passes it. What holds is the tripwire, which warns and refuses to go on with the
+run but does not take a reply back, and the goal's lock. Not a sandbox.
+
+### `--notify-cmd`
+
+`--notify-cmd "<command>"` runs once `goals run` has gone as far as starting, resuming or
+answering a run, whatever exit code that gives (a start refused at once included). It does
+not run inside a run's session or an agent's shell, when it is empty, or when the command
+line is refused before that: Typer cannot parse it (exit 2), or it combines options that do
+not fit, such as `goals run --unattended --adapter codex --notify-cmd ...` (exit 1, no
+notify).
+
+- Through the shell, exactly as you typed it, in its own process group, with stdin
+  closed. Nothing goes on its command line.
+- Its environment holds only `BASE_ENV` and `GOALS_ENV` from yours (not Claude Code's
+  login variables, not `--pass-env` names), and `GOALS_RUN_MESSAGE` (the run's status
+  line: run, goal, exit code, what it means, why), `GOALS_RUN_EXIT` and `GOALS_RUN_FILE`
+  (the `waiting.md` path, only when the run wrote one). Anything else it needs, such as a
+  webhook address or a token, keep in a script it runs, not on its command line: other
+  programs on the machine can see a command line (`ps`).
+- After `NOTIFY_SECONDS` (30: an engineering value, not a limit the owner approved), or on
+  Ctrl-C, SIGTERM or SIGHUP, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
+  start, fails or is stopped is said on stderr; the run's exit code does not change.
+- Never saved: not in the goal's folder, the ledger or `waiting.md`, and not in the
+  printed resume command: a session can write in the goal's folder, and the command
+  runs as you, outside every tool rule. `--resume` and `--reply` take it again.
+
+### Left for the owner
+
+Choices made here that the owner has not been asked about:
+
+- A `--reply` that is not sent exits 1, and the notify command runs after exit-1 refusals
+  too (but never in a run's session or an agent's shell).
+- The notify command gets `BASE_ENV` and `GOALS_ENV` only, and `NOTIFY_SECONDS` is 30.
+- Open questions asked from more than one session are refused, not sent to one of them.
+- A step after an answered, unclosed question gets a note quoting the reply; whether a
+  real session acts on it is unproven.
+- `--reply` refuses a reply that reads like a host notice or holds a NUL, and works
+  without `--unattended`.
+- A charge equal to a step's allotment counts as unknown when a resumed step is charged.
+- Checking that `--reply` is typed at a terminal (stdin is a TTY) would be stronger than
+  the agent-shell check, but would block replies sent by a script. Not done.
+
+### What saved runs show, and what needs a paid probe
+
+Saved bench runs of the vague-goal case (git-ignored; field names and shapes only) deliver
+each reply by resuming the asking session. They resume sessions that ended by themselves,
+first started without `--session-id`, under the bench's own flags:
+
+- A resumed session keeps its id: every start record of it has the same `session_id`, and
+  its SessionStart hook is `SessionStart:resume` (`SessionStart:startup` the first time).
+- `total_cost_usd` and the `modelUsage` counters grow across resumes: each is a running
+  total since the session began. `usage` covers only that run (the growth in `modelUsage` matched it).
+  Each result record also has `model_usage_since_last_result`, per model with a
+  `costUSD` that matched the growth in `total_cost_usd`; it was empty in the second
+  result record of a run, so the agent does not use it.
+- The asking checkpoint's `asked_session` was that session's id. Each reply was recorded as
+  a `user_message_recorded` event from `user-prompt-hook`, whose `message` holds
+  `message_id`, `recorded_at`, `session_id` (the asking session), `source` and `text`;
+  the `text` equalled the words sent, every time.
+- Several runs ended with a reply recorded and its question still open: the "answered,
+  not yet closed" case above.
+
+Needs a paid probe:
+
+- That a resumed session reports cost and token totals since it began, earlier runs
+  included, under the run's own flags: the saved runs show it under the bench's flags
+  only. If it reported only its own run, charging the growth would record each reply step
+  as less than it spent, by up to what the ledger charged that session before. The check
+  above (this run's `usage` no more than the totals' growth) charges the whole allotment
+  in most such cases, but not all: if `modelUsage` covered only this run and this run's
+  helper agents used at least as many tokens as the earlier charge, or if the cost
+  covered only this run while `modelUsage` kept running totals, the step is still charged
+  too little, by at most the earlier charge, and only if this premise is false.
+- Whether a resumed session's `--max-budget-usd` counts what it spent before.
+- Whether the hook sees the raw reply text under the run's own flags
+  (`--disallowedTools`, `GOALS_UNATTENDED`, a session first started with `--session-id`):
+  the saved runs show it under the bench's flags only.
+- Whether `claude -p ... --resume <id>` works for a session that was stopped or cut off,
+  not one that ended by itself.
+- Whether `--` ends `claude`'s options, so a reply could start with `-`.
+- The whole flow end to end: a question asked, exit 2, `--reply`, the question closed and
+  the run going on; and whether the note sent after an answered question leads a real
+  session to close it.
 
 ## `goals run`, both ways
 
@@ -760,7 +1020,7 @@ flowchart LR
     loop["run_loop.py<br/>the loop"]
     agent["run_claude.py<br/>the Claude Code agent"]
     starter["runner/claude.py<br/>used by the bench and run_claude.py"]
-    env["GOALS_RUNNER_STEP and GOALS_UNATTENDED<br/>on every step"]
+    env["GOALS_IN_RUN and GOALS_UNATTENDED on every step;<br/>GOALS_RUNNER_STEP on all but a reply step"]
     hook["Reply hook records nothing<br/>while GOALS_RUNNER_STEP is set"]
     gate["GOALS_UNATTENDED proof rules"]
     codex["PLANNED: a Codex agent"]
@@ -781,6 +1041,7 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
   (SIGINT first, SIGTERM for a session deaf to it), the pid file, and stopping a
   session left running by a runner killed hard.
 - `tests/test_run_claude.py` tests the Claude Code agent: the session it starts,
+  a reply step that resumes one and a table of what it is charged,
   the budget rounding, the steps it refuses, a table of how a session's end becomes
   a step's outcome, and four runs of the real loop with stand-in `claude` scripts
   (a stop asked for mid-step, a missing plugin, and a loop killed hard, then
@@ -789,7 +1050,7 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
   with no process and no model; its only files are ledgers in a temp folder.
 - `tests/test_run_goal_state.py` tests the goal reader on real goals in temp
   folders, the hooks called as plain functions, and checks that a read changes no
-  file. `tests/test_run_lock.py` and `tests/test_run_stop.py` test the lock and
+  file; also a table of questions asked, answered and closed, and where a reply goes. `tests/test_run_lock.py` and `tests/test_run_stop.py` test the lock and
   the stop file; a few lock tests start small Python processes that take the lock,
   never an agent.
 - `tests/test_run_loop.py` tests the loop on real goals in temp folders, driven by
@@ -797,15 +1058,19 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
   a review, accept a phase). It covers each cap, each kind of end and starting
   again after it, the failures that end a run with exit 5, a goal log damaged five
   ways, a lock removed or taken mid-step, Ctrl-C, crashes at three points in a step,
-  and one run in a child process that is killed mid-step and then resumed. No model
-  and no agent process.
+  and one run in a child process that is killed mid-step and then resumed; and your
+  reply: where it goes, each state that refuses it, a reply step cut off, an answered
+  question closed by the next step, and `waiting.md`. No model and no agent process.
 - `tests/test_run_command.py` tests the command on real goals in temp git repositories:
   the approved defaults and each option, the refusals before anything is made, the
   environment and tool lists, the plugin folder, the secrets pre-flight, that it sets
   `GOALS_UNATTENDED` and passes `cleanup` and `recover`, `--stop`, `--status` and
   `--resume` against ledgers made by real runs, signals (in a child process too), the
-  old `goals run`, full runs to done and to a cap with a stand-in agent, and one run
-  through the Claude Code agent with a stand-in `claude` script.
+  old `goals run`, full runs to done and to a cap with a stand-in agent, runs through the
+  Claude Code agent with stand-in `claude` scripts (one asks, then takes a `--reply` by
+  `--resume` and is charged the growth), `--reply` and its refusals, `waiting.md`, and
+  `--notify-cmd` (its environment, every exit, a failing, missing and slow command, and
+  that it is never saved).
 - `tests/test_bench.py` tests the check functions and the runner on saved runs
   in `tests/fixtures/bench/`, with no model call. These run in CI; the live
   bench does not.
@@ -821,14 +1086,14 @@ The dashed arrow is planned. The Stop gate (`GOALS_ENFORCE`) is not set on a ste
 | Judge | `bench/run.py` | `judge`, `recheck`, `CHECKS`, `verdict`, `runner_faults` |
 | Report | `bench/report.py` | `main`, `render` |
 | Session starter | `src/goals/runner/claude.py` | `run_session`, `build_command`, `session_ending`, `stop_leftover` |
-| Claude Code agent | `src/goals/run_claude.py` | `claude_agent`, `step_outcome`, `stop_leftover_sessions`, `stop_leftover_session`, `_check_pid_file` |
-| Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `save_ledger` |
+| Claude Code agent | `src/goals/run_claude.py` | `claude_agent`, `step_outcome`, `resumed_outcome`, `stop_leftover_sessions`, `stop_leftover_session`, `_check_pid_file` |
+| Run ledger | `src/goals/runner/ledger.py` | `Caps`, `Ledger`, `start_step`, `charge_interrupted`, `session_spend`, `save_ledger` |
 | Decision core | `src/goals/runner/decide.py` | `decide`, `after_step` (`close_with_outcome`, `count_progress`), `Decision` |
-| Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `event_offset`, `step_state` |
+| Goal reader | `src/goals/run_state.py` | `find_goal`, `read_run_state`, `answered_questions`, `reply_route`, `event_offset`, `step_state` |
 | Run lock | `src/goals/runner/lock.py` | `acquire_lock`, `hold_lock`, `release_lock` |
 | Stop file | `src/goals/runner/stop.py` | `request_stop`, `stop_requested`, `clear_stop` |
-| Run loop | `src/goals/run_loop.py` | `run_loop`, `StepRequest`, `RunResult` |
+| Run loop | `src/goals/run_loop.py` | `run_loop`, `StepRequest`, `RunResult`, `check_reply`, `REPLY_NOTE`, `IN_RUN_ENV` |
 | `goals run` | `src/goals/cli.py`, `src/goals/mode_a.py` | `run`, `build_mode_a_plan` |
-| The command | `src/goals/run_command.py` | `start_run`, `stop_or_status`, `DEFAULT_LIMITS`, `ALLOWED_TOOLS`, `DENIED_TOOLS`, `EVENT_STORE_FILES`, `CLAUDE_LOGIN_ENV`, `untracked_secrets`, `signals_as_ctrl_c` |
+| The command | `src/goals/run_command.py` | `start_run`, `stop_or_status`, `waiting_text`, `run_notify`, `NOTIFY_SECONDS`, `DEFAULT_LIMITS`, `ALLOWED_TOOLS`, `DENIED_TOOLS`, `EVENT_STORE_FILES`, `CLAUDE_LOGIN_ENV`, `untracked_secrets`, `signals_as_ctrl_c` |
 | Reply-hook seam | `src/goals/agent_hooks.py` | `RUNNER_STEP_ENV`, `record_user_prompt` |
 | Unattended seam | `src/goals/gates.py` | `unattended_run` |

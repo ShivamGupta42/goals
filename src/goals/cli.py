@@ -956,8 +956,9 @@ _UNATTENDED_PANEL = "Unattended run (--unattended)"
     "--unattended spends real money, so --max-usd is required. It is not a sandbox: for any "
     "project whose files you would not give to someone you do not know, run it in a "
     "disposable copy. A new goal's first "
-    "phase needs your yes, so a first run stops there (exit 2): answer in an attended "
-    "session, then --resume.\n\n"
+    "phase needs your yes, so a first run stops there (exit 2) and leaves waiting.md beside "
+    "its ledger, saying what is asked: answer with --reply, or in an attended session, then "
+    "--resume.\n\n"
     "Exit codes: 0 the goal is done; 1 refused before any session started; 2 the goal "
     "waits for you; 3 a limit was reached; 4 the run is stuck; 5 the agent or the tool failed; "
     "130 you stopped it. A command line Typer cannot parse also exits 2.",
@@ -984,6 +985,20 @@ def run(
     status: bool = typer.Option(
         False, "--status", rich_help_panel=_UNATTENDED_PANEL,
         help="Show the goal's runs, its lock and its stop file. Changes nothing.",
+    ),
+    reply: Optional[str] = typer.Option(
+        None, "--reply", rich_help_panel=_UNATTENDED_PANEL,
+        help="Answer what a run waits on with these words, then go on with it, as --resume "
+        "does (it spends money). Its waiting.md says when this works; otherwise answer in an "
+        "attended session, then --resume.",
+    ),
+    notify_cmd: Optional[str] = typer.Option(
+        None, "--notify-cmd", rich_help_panel=_UNATTENDED_PANEL,
+        help="A shell command to run when the run ends, whatever its exit code (not when this "
+        "command line itself is refused), with "
+        "GOALS_RUN_MESSAGE, GOALS_RUN_EXIT and GOALS_RUN_FILE (its waiting.md) in its "
+        "environment. It gets only PATH, HOME and a few such variables, no secrets. Never "
+        "saved: give it again with --resume or --reply.",
     ),
     max_usd: Optional[float] = typer.Option(
         None, "--max-usd", rich_help_panel=_UNATTENDED_PANEL,
@@ -1052,21 +1067,21 @@ def run(
     used = [name for name, given in (
         ("an objective", objective is not None), ("--resume", resume), ("--model", model),
         ("--allow", bool(allow)), ("--pass-env", bool(pass_env)), ("a limit", bool(limits.typed())),
-        ("--claude-bin", claude_bin != "claude"),
+        ("--claude-bin", claude_bin != "claude"), ("--notify-cmd", notify_cmd is not None),
     ) if given]
     if stop or status:
-        if stop and status or used:
+        if stop and status or used or reply is not None:
             _refuse("--stop and --status take only --goal (and --run-id for --status)")
         code = run_command.stop_or_status(stop=stop, cwd=Path.cwd(), goal_id=goal, run_id=run_id,
                                           out=typer.echo, err=_echo_err)
         raise typer.Exit(code)
-    if unattended:
+    if unattended or reply is not None:  # --reply goes on with a run, as --resume does
         if adapter != "auto":
             _refuse("--adapter is for the printed instruction; an unattended run uses Claude Code")
         options = run_command.RunOptions(
             objective=objective, goal_id=goal, run_id=run_id, resume=resume, limits=limits,
             model=model, allow=tuple(allow or ()), pass_env=tuple(pass_env or ()),
-            claude_bin=claude_bin,
+            claude_bin=claude_bin, reply=reply, notify_cmd=notify_cmd,
         )
         code = run_command.start_run(options, cwd=Path.cwd(), environ=os.environ,
                                      out=typer.echo, err=_echo_err)

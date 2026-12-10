@@ -15,8 +15,11 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import replace
@@ -26,10 +29,12 @@ import pytest
 
 from goals import run_loop as loop_module
 from goals.agent_hooks import RUNNER_STEP_ENV as HOOK_RUNNER_STEP_ENV
-from goals.agent_hooks import record_user_prompt
+from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, record_user_prompt
+from goals.checkpoints import reply_as_recorded
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
 from goals.decision_workflows import record_decision
 from goals.gates import UNATTENDED_ENV
+from goals.handoff import REPLY_HOOK_ACTOR
 from goals.models import (
     CheckpointKind,
     CheckpointStatus,
@@ -39,6 +44,7 @@ from goals.models import (
     Evidence,
     GoalSnapshot,
     GoalStatus,
+    UserMessage,
     Verification,
     WorktreeLease,
     utc_now,
@@ -51,12 +57,18 @@ from goals.phase_workflows import (
     verify_phase_workflow,
 )
 from goals.run_loop import (
+    IN_RUN_ENV,
     LEDGER_NAME,
     NEXT_PROMPT,
+    REPLY_NOTE,
+    REPLY_QUOTE_CHARS,
+    TRIPPED,
+    WAITING_NAME,
     RUNNER_STEP_ENV,
     RUNS_FOLDER,
     RunResult,
     StepRequest,
+    check_reply,
     run_loop,
 )
 from goals.run_state import event_offset, read_run_state
@@ -319,10 +331,11 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_both_flags(
     assert [r.session_id for r in result.ledger.records] == ["S-1", "S-2", "S-3"]
     assert [r.prompt for r in requests] == ["/goals:next"] * 3 == [NEXT_PROMPT] * 3
     assert all(r.folder == folder for r in requests)
-    assert all(r.env == {"GOALS_RUNNER_STEP": "1", "GOALS_UNATTENDED": "1"} for r in requests)
+    assert all(r.env == {"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}
+               for r in requests)
     # Handed to the agent; the loop never changes its own environment.
     assert seen_in_this_process == [environment] * 3 and dict(os.environ) == environment
-    assert RUNNER_STEP_ENV not in environment
+    assert RUNNER_STEP_ENV not in environment and IN_RUN_ENV not in environment
     assert [r.log_folder for r in requests] == [
         runs(folder) / "r1" / f"step-{n:04d}" for n in (1, 2, 3)]
     assert all(r.log_folder.is_dir() for r in requests)
@@ -332,6 +345,9 @@ def test_each_step_gets_a_fresh_session_its_own_log_folder_and_both_flags(
 def test_the_runner_flag_is_the_reply_hooks_own_name() -> None:
     assert RUNNER_STEP_ENV == HOOK_RUNNER_STEP_ENV
     assert UNATTENDED_ENV == UNATTENDED
+    # The guard against a run inside a run is its own variable: a reply step drops the
+    # reply hook's one, never this.
+    assert IN_RUN_ENV == "GOALS_IN_RUN" != RUNNER_STEP_ENV
 
 
 def test_a_run_is_refused_unless_the_unattended_setting_is_set_here(tmp_path: Path,
@@ -721,6 +737,609 @@ def test_a_goal_folder_gone_just_before_a_step_is_not_made_again(tmp_path: Path,
     assert (result.exit_code, agent.requests) == (ERROR, [])
     assert result.decision.reason.startswith("starting step 1: ")
     assert not goal_dir(folder).exists()
+
+
+# --- A reply from the person ----------------------------------------------------------------
+
+
+def asks(monkeypatch) -> Action:
+    """A step whose session puts a question to the person. The host exports the session's id
+    to its shell, so the engine stamps the question with it (`asked_session`)."""
+
+    def act(request: StepRequest) -> StepOutcome:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", request.session_id)
+        ask_the_person(request.folder)
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        return StepOutcome(state="ok", cost_usd=0.25, tokens=100, seconds=30.0,
+                           session_id=request.session_id)
+
+    return act
+
+
+def the_hook_records(request: StepRequest) -> None:
+    """What the reply hook does in the resumed session: it records the prompt as the person's
+    words, tied to the session, unless the step carries GOALS_RUNNER_STEP."""
+    if RUNNER_STEP_ENV in request.env:
+        return
+    assert record_user_prompt(request.folder, request.prompt,
+                              session_id=request.resume_session_id) == 1
+
+
+def hears_and_closes(request: StepRequest) -> StepOutcome:
+    the_hook_records(request)
+    record_checkpoint(request.folder, current_phase(request.folder), "alignment",
+                      status=CheckpointStatus.PASSED)
+    return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0,
+                       session_id=request.resume_session_id)
+
+
+def hears_only(request: StepRequest) -> StepOutcome:
+    """The reply is recorded, then the session ends before it closes the question."""
+    the_hook_records(request)
+    return StepOutcome(state="budget_hit", cost_usd=0.1, tokens=50, seconds=20.0,
+                       session_id=request.resume_session_id)
+
+
+def asked_and_waiting(folder: Path, monkeypatch, caps: Caps = MONEY) -> RunResult:
+    first = run(folder, Script(asks(monkeypatch)), caps=caps)
+    assert first.exit_code == NEEDS_YOU
+    return first
+
+
+def test_a_reply_goes_to_the_session_that_asked_and_the_run_goes_on(tmp_path: Path,
+                                                                    monkeypatch) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=3))
+    agent = Script(hears_and_closes, step(decide_something))
+
+    result = run(folder, agent, caps=None, session_ids="T", reply="yes, that is it")
+
+    assert (result.exit_code, len(agent.requests)) == (CAP_HIT, 2)
+    first, then = agent.requests
+    # The reply: the person's words to the session that asked, the hook left to record them.
+    assert (first.number, first.prompt) == (2, "yes, that is it")
+    assert first.resume_session_id == first.session_id == "S-1"
+    assert first.env == {"GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}
+    assert first.note is None
+    assert (first.prior_usd, first.prior_tokens) == (0.25, 100)  # what step 1 was charged
+    # Then the run goes on with fresh sessions.
+    assert (then.prompt, then.resume_session_id, then.session_id) == (NEXT_PROMPT, None, "T-1")
+    assert then.env == {"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1", "GOALS_UNATTENDED": "1"}
+    assert [r.session_id for r in result.ledger.records] == ["S-1", "S-1", "T-1"]
+    snapshot = load_active_snapshot(folder)
+    assert [m.text for m in snapshot.user_messages] == ["yes, that is it"]
+
+
+def test_with_no_question_open_a_reply_goes_to_a_fresh_session_with_a_note(
+        tmp_path: Path) -> None:
+    # The wait comes from a decision: no session asked, the hook records nothing, and the
+    # agent records the decision itself.
+    folder = project(tmp_path)
+    assert run(folder, Script(step(ask_a_blocking_decision)),
+               caps=Caps(money_usd=10.0, max_steps=2)).exit_code == NEEDS_YOU
+    agent = Script(step(decide_something))
+
+    run(folder, agent, caps=None, session_ids="T", reply="use sqlite",
+        allotment_usd=1.0)
+
+    request = agent.requests[0]
+    assert (request.prompt, request.resume_session_id, request.session_id) == (
+        "use sqlite", None, "T-1")
+    assert request.note == REPLY_NOTE == (
+        "The message above is the person's reply to the question or decision that `goals "
+        "brief` lists as waiting on them. Record their answer with the goals command for that "
+        "kind of item, then go on to the next step as `/goals:next` says.")
+    assert request.env == {"GOALS_RUNNER_STEP": "1", "GOALS_IN_RUN": "1",
+                           "GOALS_UNATTENDED": "1"}
+    assert (request.prior_usd, request.prior_tokens) == (None, None)
+
+
+#: A session id that is no step's of the run: it could be any conversation on the machine.
+ELSEWHERE = "9f1e2d3c-0000-4000-8000-00000000beef"
+
+
+def stop_requested_now(folder: Path) -> None:
+    request_stop(runs(folder))
+
+
+REFUSED_REPLIES = [
+    # name, what the first run does, its caps, what happens between, words the reason holds
+    ("the goal waits on the agent", step(lambda f: request_stop(runs(f))), MONEY,
+     lambda folder, mp: None, "waits on the agent, not on you"),
+    ("a cap is reached", "asks", Caps(money_usd=10.0, max_steps=1), lambda folder, mp: None,
+     "cap reached"),
+    ("the goal is done", step(), Caps(money_usd=10.0, max_steps=1),
+     lambda folder, mp: [append_event(folder, Event(goal_id="ship-it",
+                                                     event_type=EventType.PHASE_ACCEPTED,
+                                                     payload={"phase_id": p}))
+                         for p in ("P1", "P2", "P3", "P4")], "complete"),
+    ("stuck", step(), Caps(money_usd=10.0, max_stalled_steps=2), lambda folder, mp: None,
+     "stall count"),
+    ("a stop was asked for", "asks", MONEY, lambda folder, mp: stop_requested_now(folder),
+     "stop"),
+    ("asked in a session that is not this run's", step(lambda f: request_stop(runs(f))), MONEY,
+     lambda folder, mp: (mp.setenv("CLAUDE_CODE_SESSION_ID", ELSEWHERE),
+                         ask_the_person(folder), mp.delenv("CLAUDE_CODE_SESSION_ID")),
+     f"claude --resume {ELSEWHERE}"),
+    ("the reply is already recorded", "asks", MONEY,
+     lambda folder, mp: record_user_prompt(folder, "yes, but in red", session_id="S-1"),
+     '"yes, but in red") is already recorded'),
+]
+
+
+@pytest.mark.parametrize("name, first, caps, between, words", REFUSED_REPLIES,
+                         ids=[row[0] for row in REFUSED_REPLIES])
+def test_a_reply_is_sent_only_while_the_goal_needs_you(tmp_path: Path, monkeypatch, name: str,
+                                                       first, caps: Caps, between,
+                                                       words: str) -> None:
+    folder = project(tmp_path)
+    action = asks(monkeypatch) if first == "asks" else first
+    run(folder, Script(action), caps=caps)
+    between(folder, monkeypatch)
+    before = load_ledger(ledger_file(folder))
+    stop_file = (runs(folder) / STOP_NAME).exists()
+    agent = Script(step())
+
+    result = run(folder, agent, caps=None, session_ids="T", reply="yes, go on")
+
+    assert (result.exit_code, result.decision.kind, agent.requests) == (1, "refused", [])
+    assert result.decision.reason.startswith("your reply was not sent: ")
+    assert words in result.decision.reason
+    if "already recorded" in words:  # words the person may never have written: how to void them
+        assert "--status needs_user" in result.decision.reason
+    assert result.ledger.steps == before.steps and result.ledger.records == before.records
+    assert (runs(folder) / STOP_NAME).exists() == stop_file  # a stop file is left alone
+
+
+def test_an_answered_question_gets_a_normal_step_that_is_told_to_close_it(
+        tmp_path: Path, monkeypatch) -> None:
+    # The reply was recorded, but the session ended before it closed the question. The next
+    # start neither asks the person again nor sends the reply twice: a normal step, told
+    # which reply answers which question, closes it.
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=5))
+    first = run(folder, Script(hears_only, step(lambda f: request_stop(runs(f)))), caps=None,
+                session_ids="T", reply="yes, that is it")
+    assert first.exit_code == STOPPED  # the step after the reply went ahead, as a normal one
+    reply_id = load_active_snapshot(folder).user_messages[-1].message_id
+
+    agent = Script(step(lambda f: record_checkpoint(f, "P1", "alignment",
+                                                    status=CheckpointStatus.PASSED)))
+    again = run(folder, agent, caps=None, session_ids="U")
+
+    request = agent.requests[0]
+    assert (request.prompt, request.resume_session_id) == (NEXT_PROMPT, None)
+    assert RUNNER_STEP_ENV in request.env
+    assert "alignment" in request.note and reply_id in request.note
+    assert '"yes, that is it"' in request.note  # the person's words, quoted
+    assert "goals checkpoint record P1 alignment --status passed --user-message " + reply_id \
+        in request.note
+    assert "If it says no or asks for a change, act on that instead" in request.note
+    assert "do not close it as passed" in request.note
+    assert "ask" + " them again" not in request.note.lower()
+    assert again.exit_code == CAP_HIT
+    assert agent.requests[1].note is None  # closed: nothing more to say
+    closed = load_active_snapshot(folder).phases[0].checkpoints[-1]
+    assert closed.user_message_id == reply_id
+
+
+def test_the_note_quotes_a_long_or_odd_reply_on_one_bounded_line(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=4))
+    words = "no: put the tags `above` the title\nand\x1b[2J make them blue " + "x" * 3000
+    run(folder, Script(hears_only, step(lambda f: request_stop(runs(f)))), caps=None,
+        session_ids="T", reply=words)
+    agent = Script(step())
+    run(folder, agent, caps=None, session_ids="U")
+    note = agent.requests[0].note
+    quoted = note.split('"')[1]
+    assert quoted.startswith("no: put the tags above the title and[2J make them blue")
+    assert "`" not in quoted and "\n" not in note and "\x1b" not in note
+    assert len(quoted) <= REPLY_QUOTE_CHARS and quoted.endswith("…")
+
+
+def test_the_quote_bound_is_the_reply_hooks_own() -> None:
+    assert REPLY_QUOTE_CHARS == MAX_USER_MESSAGE_CHARS
+
+
+def test_a_reply_step_cut_off_is_charged_in_full_and_the_next_reply_pays_its_whole_share(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch)
+    recovered = []
+    cut = run(folder, Script(ctrl_c), caps=None, session_ids="T", reply="yes",
+              allotment_usd=1.0)
+    assert cut.exit_code == STOPPED and cut.ledger.open_step().session_id == "S-1"
+
+    agent = Script(hears_and_closes, ctrl_c)
+    run(folder, agent, caps=None, session_ids="U", reply="yes, really", allotment_usd=1.0,
+        recover=lambda step_, log: recovered.append(step_.session_id))
+
+    assert recovered == ["S-1"]  # the open reply step names the session it resumed
+    reply = agent.requests[0]
+    assert (reply.resume_session_id, reply.prior_usd, reply.prior_tokens) == ("S-1", None, None)
+
+
+# --- The tripwire: a reply the run did not deliver ------------------------------------------
+
+
+def forges(text: str = "yes, go ahead", session: str = "S-1") -> Callable[[Path], object]:
+    """What a session could do with `goals hooks user-prompt`: record words as the person's."""
+    return lambda folder: append_event(folder, Event(
+        goal_id="ship-it", event_type=EventType.USER_MESSAGE_RECORDED, actor=REPLY_HOOK_ACTOR,
+        payload={"message": UserMessage(text=text, session_id=session).model_dump()}))
+
+
+def hook_records(text: str | None = None, session: str | None = None, times: int = 1) -> Action:
+    """A reply step whose session's hook records `times` replies, as given or as sent."""
+
+    def act(request: StepRequest) -> StepOutcome:
+        for _ in range(times):
+            forges(request.prompt if text is None else text,
+                   request.resume_session_id if session is None else session)(request.folder)
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0,
+                           session_id=request.resume_session_id)
+
+    return act
+
+
+@pytest.mark.parametrize("state", ["ok", "budget_hit", "timed_out", "error"])
+def test_a_reply_recorded_in_a_normal_step_ends_the_run(tmp_path: Path, state: str) -> None:
+    # No normal step delivers a reply, so one that appears was not the person's to the run's
+    # knowledge, whatever the step's end. The step is charged and saved first.
+    folder = project(tmp_path)
+    ask_the_person(folder)
+    the_person_answers(folder)  # an earlier reply, before the run: not counted
+    agent = Script(step(forges(), state=state, cost=0.3))
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
+        ERROR, "agent_error", 1)
+    assert "a reply was recorded during step 1 that the run did not deliver" in \
+        result.decision.reason
+    assert "may not be the person's" in result.decision.reason
+    assert str(goal_dir(folder) / "events.jsonl") in result.decision.reason
+    saved = load_ledger(ledger_file(folder))
+    assert (saved.records[0].result, saved.records[0].cost_usd) == (state, 0.3)
+    assert saved.stop_reason == result.decision.reason
+
+
+def test_a_reply_recorded_in_a_step_that_was_cut_off_ends_the_run_too(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def forge_then_stop(request: StepRequest) -> StepOutcome:
+        forges()(request.folder)
+        raise KeyboardInterrupt
+
+    result = run(folder, forge_then_stop)
+    assert result.exit_code == ERROR and "did not deliver" in result.decision.reason
+    assert "interrupted by you" in result.decision.reason
+    assert load_ledger(ledger_file(folder)).open_step() is not None  # charged at the next start
+
+
+TRIPPED_REPLIES = [
+    # name, what the reply step's hook records, words the reason holds (None: the run goes on)
+    ("exactly the reply sent, in the asking session", hook_records(), None),
+    ("two replies", hook_records(times=2), "2 replies"),
+    ("other words", hook_records(text="no, stop"), "other words"),
+    ("another session", hook_records(session="S-9"), "another session"),
+    ("none: not an error by itself", step(), None),
+]
+
+
+@pytest.mark.parametrize("name, action, words", TRIPPED_REPLIES,
+                         ids=[row[0] for row in TRIPPED_REPLIES])
+def test_a_reply_step_must_record_exactly_the_reply_it_delivered(tmp_path: Path, monkeypatch,
+                                                                 name: str, action: Action,
+                                                                 words) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=2))
+
+    result = run(folder, Script(action), caps=None, session_ids="T", reply="yes, that is it")
+
+    if words is None:
+        assert result.decision.kind != "agent_error", result.decision.reason
+    else:
+        assert (result.exit_code, result.decision.kind) == (ERROR, "agent_error")
+        assert "did not deliver" in result.decision.reason and words in result.decision.reason
+
+
+LONG = "yes, and " + "tags under each title " * 150  # longer than the hook keeps
+
+SHAPES = [
+    # name, the reply sent, what the hook records from it, whether the run stops
+    ("a long reply in the hook's exact shortened form", LONG, reply_as_recorded, False),
+    ("a prefix of the right length but another tail", LONG,
+     lambda sent: (sent[:1980] + "but put them in red")[:MAX_USER_MESSAGE_CHARS - 1] + "…", True),
+    ("a short reply cut short with an ellipsis", "yes, that is what I want",
+     lambda sent: "yes…", True),
+    ("a short reply whole", "yes, that is what I want", lambda sent: sent, False),
+    ("blank space added around it", "yes, that is what I want", lambda sent: f" {sent}\n", True),
+    ("blank space inside it changed", "yes,  that is   what I want",
+     lambda sent: " ".join(sent.split()), True),
+]
+
+
+@pytest.mark.parametrize("name, sent, recorded, stops", SHAPES, ids=[row[0] for row in SHAPES])
+def test_only_the_hooks_exact_form_of_the_reply_counts(tmp_path: Path, monkeypatch, name: str,
+                                                       sent: str, recorded, stops: bool) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=2))
+
+    def act(request: StepRequest) -> StepOutcome:
+        forges(recorded(request.prompt), request.resume_session_id)(request.folder)
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    result = run(folder, Script(act), caps=None, session_ids="T", reply=sent)
+
+    assert (result.decision.kind == "agent_error") == stops, result.decision.reason
+    if stops:
+        assert "other words than the ones the run sent" in result.decision.reason
+
+
+def test_a_reply_a_step_left_running_records_later_ends_the_run(tmp_path: Path) -> None:
+    # A session can leave a process behind that records a reply after the step has ended.
+    folder = project(tmp_path)
+    done = threading.Event()
+
+    def leaves_a_process(request: StepRequest) -> StepOutcome:
+        def later() -> None:
+            deadline = time.monotonic() + 30
+            while load_ledger(ledger_file(folder)).open_step() is not None:  # step 1 closed
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            forges()(folder)
+            done.set()
+        threading.Thread(target=later, daemon=True).start()
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    def waits_for_it(request: StepRequest) -> StepOutcome:
+        assert done.wait(30)
+        return StepOutcome(state="ok", cost_usd=0.1, tokens=50, seconds=20.0)
+
+    result = run(folder, Script(leaves_a_process, waits_for_it),
+                 caps=Caps(money_usd=10.0, max_steps=3))
+
+    assert done.wait(30)
+    assert result.exit_code == ERROR and "that the run did not deliver" in result.decision.reason
+
+
+def test_a_reply_recorded_between_two_steps_ends_the_run(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    real, looks = loop_module.stop_requested, []
+
+    def stop_requested(runs_folder: Path) -> bool:
+        looks.append(runs_folder)
+        if len(looks) == 2:  # right after step 1, before step 2 is read
+            forges()(folder)
+        return real(runs_folder)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+    agent = Script(step())
+
+    result = run(folder, agent, caps=Caps(money_usd=10.0, max_steps=3))
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "a reply was recorded before step 2 that the run did not deliver" in \
+        result.decision.reason
+
+
+def test_a_reply_recorded_by_a_step_whose_agent_then_failed_ends_the_run(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def forge_then_fail(request: StepRequest) -> StepOutcome:
+        forges()(request.folder)
+        raise RuntimeError("adapter bug")
+
+    result = run(folder, forge_then_fail)
+    assert result.exit_code == ERROR and "did not deliver" in result.decision.reason
+    assert "the agent failed in step 1 (RuntimeError: adapter bug)" in result.decision.reason
+
+
+def test_an_earlier_reply_that_changes_between_steps_ends_the_run(tmp_path: Path,
+                                                                  monkeypatch) -> None:
+    folder = project(tmp_path)
+    forges("yes, at first")(folder)
+    log = goal_dir(folder) / "events.jsonl"
+    real, looks = loop_module.stop_requested, []
+
+    def stop_requested(runs_folder: Path) -> bool:
+        looks.append(runs_folder)
+        if len(looks) == 2:  # after step 1: the earlier reply is rewritten in place
+            log.write_text(log.read_text().replace("yes, at first", "no, never"))
+        return real(runs_folder)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+    result = run(folder, Script(step()), caps=Caps(money_usd=10.0, max_steps=3))
+    assert result.exit_code == ERROR
+    assert "the replies recorded before it changed" in result.decision.reason
+
+
+def test_a_failed_read_after_ctrl_c_keeps_why_the_step_ended(tmp_path: Path,
+                                                            monkeypatch) -> None:
+    folder = project(tmp_path)
+    real, reads = loop_module.recorded_replies, []
+
+    def replies(goal: Path):
+        reads.append(goal)
+        if len(reads) == 2:  # the check after the step; the first is when the call starts
+            raise OSError("the disk went away")
+        return real(goal)
+
+    monkeypatch.setattr(loop_module, "recorded_replies", replies)
+    result = run_catching_ctrl_c(folder, ctrl_c)
+    assert (result.exit_code, result.decision.kind) == (STOPPED, "stopped")
+    assert result.decision.reason.startswith("interrupted by you (Ctrl-C) during step 1")
+    assert "the replies could not be checked" in result.decision.reason
+
+
+def test_the_tripwire_marks_its_reason_and_says_how_to_go_on(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, Script(step(forges())))
+    reason = result.decision.reason
+    assert reason.startswith(TRIPPED)
+    assert "goals checkpoint record" in reason and "--status needs_user" in reason
+    assert "new run id" in reason
+    assert load_ledger(ledger_file(folder)).stop_reason.startswith(TRIPPED)
+
+
+def test_a_run_the_tripwire_stopped_does_not_start_again(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    run(folder, Script(step(forges())))
+    before = files(folder)
+    agent = Script(step())
+    again = run(folder, agent, caps=None)
+    assert (again.exit_code, agent.requests) == (ERROR, [])
+    assert "did not start" in again.decision.reason and "new run id" in again.decision.reason
+    assert files(folder) == before
+    fresh = run(folder, Script(step()), run_id="r2", caps=Caps(money_usd=10.0, max_steps=1))
+    assert fresh.decision.kind == "cap_hit"  # a new run counts the old reply as there before
+
+
+def test_a_reply_recorded_before_the_run_starts_is_fine(tmp_path: Path) -> None:
+    # Such as the person answering in an attended session before going on with the run.
+    folder = project(tmp_path)
+    run(folder, Script(step(lambda f: request_stop(runs(f)))),
+        caps=Caps(money_usd=10.0, max_steps=3))
+    forges()(folder)
+    agent = Script(step())
+    result = run(folder, agent, caps=None)
+    assert result.decision.kind != "agent_error", result.decision.reason
+    assert len(agent.requests) >= 1
+
+
+def test_a_reply_the_hook_did_not_record_leaves_the_question_open(tmp_path: Path,
+                                                                   monkeypatch) -> None:
+    # Whether the hook records a resumed session's prompt is unproven live: a reply step
+    # that recorded nothing is not an error. The question stays open, so the run stops
+    # waiting on you again.
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=4))
+    result = run(folder, Script(step()), caps=None, session_ids="T", reply="yes, that is it")
+    assert (result.exit_code, result.decision.kind) == (NEEDS_YOU, "needs_you")
+    assert load_active_snapshot(folder).user_messages == []
+
+
+def test_a_long_reply_the_hook_cut_short_still_counts_as_the_one_sent(tmp_path: Path,
+                                                                     monkeypatch) -> None:
+    # The hook keeps the first part of a very long reply and ends it with "…".
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=2))
+    words = "yes " * 1000
+    result = run(folder, Script(hears_and_closes), caps=None, session_ids="T", reply=words)
+    assert result.decision.kind != "agent_error", result.decision.reason
+    recorded = load_active_snapshot(folder).user_messages[-1].text
+    assert recorded.endswith("…") and len(recorded) < len(words.strip())
+
+
+def test_a_reply_step_cut_off_leaves_no_waiting_md_from_before_it(tmp_path: Path,
+                                                                 monkeypatch) -> None:
+    # Before the step the goal waited on you; what it waits on after is not known, so the
+    # file is not written again from the state before the step.
+    folder = project(tmp_path)
+    run(folder, Script(asks(monkeypatch)), waiting=waiting_text)
+    path = runs(folder) / "r1" / WAITING_NAME
+    assert path.exists()
+
+    def recorded_then_cut_off(request: StepRequest) -> StepOutcome:
+        the_hook_records(request)
+        raise KeyboardInterrupt
+
+    cut = run(folder, Script(recorded_then_cut_off), caps=None, session_ids="T", reply="yes",
+              allotment_usd=1.0, waiting=waiting_text)
+    assert (cut.exit_code, cut.waiting_path) == (STOPPED, None) and not path.exists()
+
+
+REPLIES = [
+    # the reply as typed, what is sent (None: refused)
+    ("yes, go on", "yes, go on"),
+    ("  yes, go on \n", "yes, go on"),
+    ("first line\nsecond line", "first line\nsecond line"),
+    ("", None),
+    ("   \n", None),
+    ("/goals:next", None),
+    ("  /compact", None),
+    ("-p", None),
+    (" --help", None),
+    ("<task-notification>done</task-notification>", None),
+    ("Another Claude session sent a message: hi", None),
+    ("yes\x00", None),
+]
+
+
+@pytest.mark.parametrize("typed, sent", REPLIES, ids=[repr(row[0]) for row in REPLIES])
+def test_a_reply_the_hook_would_skip_or_claude_could_misread_is_refused(typed: str,
+                                                                        sent) -> None:
+    if sent is None:
+        with pytest.raises(ValueError):
+            check_reply(typed)
+    else:
+        assert check_reply(typed) == sent
+
+
+def test_a_bad_reply_given_to_the_loop_writes_nothing(tmp_path: Path, monkeypatch) -> None:
+    folder = project(tmp_path)
+    asked_and_waiting(folder, monkeypatch)
+    before = files(folder)
+    result = run(folder, Script(step()), caps=None, reply="/goals:next")
+    assert result.exit_code == ERROR and "did not start" in result.decision.reason
+    assert files(folder) == before
+
+
+# --- waiting.md -----------------------------------------------------------------------------
+
+
+def waiting_text(goal: Path, ledger: Ledger) -> str:
+    return f"waits on you after {ledger.steps} steps\n"
+
+
+def test_a_run_that_needs_you_leaves_waiting_md_beside_its_ledger(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    result = run(folder, Script(step(ask_the_person)), waiting=waiting_text)
+    path = runs(folder) / "r1" / WAITING_NAME
+    assert result.exit_code == NEEDS_YOU and result.waiting_path == path
+    assert path.read_text() == "waits on you after 1 steps\n"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [p.name for p in path.parent.iterdir() if p.name.startswith(".")] == []
+
+
+def test_waiting_md_is_replaced_or_removed_at_the_next_start(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    run(folder, Script(step(ask_the_person)), caps=Caps(money_usd=10.0, max_steps=3),
+        waiting=waiting_text)
+    path = runs(folder) / "r1" / WAITING_NAME
+
+    again = run(folder, Script(step()), caps=None, waiting=waiting_text)  # still waits
+    assert again.exit_code == NEEDS_YOU and path.read_text() == "waits on you after 1 steps\n"
+
+    the_person_answers(folder)
+    seen = []
+    later = run(folder, Script(step(lambda f: seen.append(path.exists()))), caps=None,
+                waiting=waiting_text)
+    assert seen == [False, False]  # gone before the first step began
+    assert later.exit_code == CAP_HIT and not path.exists() and later.waiting_path is None
+
+
+def test_a_start_that_is_refused_leaves_waiting_md_as_it_was(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    run(folder, Script(step(ask_the_person)), waiting=waiting_text)
+    path = runs(folder) / "r1" / WAITING_NAME
+    refused = run(folder, Script(step()), caps=Caps(money_usd=3.0), waiting=waiting_text)
+    assert refused.exit_code == ERROR and path.read_text() == "waits on you after 1 steps\n"
+
+
+def test_waiting_md_that_cannot_be_written_is_said_and_the_run_still_needs_you(
+        tmp_path: Path) -> None:
+    def broken(goal: Path, ledger: Ledger) -> str:
+        raise RuntimeError("cannot read the brief")
+
+    folder = project(tmp_path)
+    result = run(folder, Script(step(ask_the_person)), waiting=broken)
+    assert (result.exit_code, result.waiting_path) == (NEEDS_YOU, None)
+    assert "waiting.md was not written" in result.decision.reason
+    assert not (runs(folder) / "r1" / WAITING_NAME).exists()
 
 
 # --- The stop file --------------------------------------------------------------------------
@@ -1348,7 +1967,7 @@ def test_python_running_out_of_stack_while_reading_the_goal_is_said_in_own_words
     # Python's words for it differ by version ("maximum recursion depth exceeded" before
     # 3.14, "Stack overflow" from 3.14 on), so the reason uses the loop's own.
     folder = project(tmp_path)
-    real = loop_module.read_run_state
+    real = loop_module.read_goal
     reads = []
 
     def read(*args, **kwargs):
@@ -1357,7 +1976,7 @@ def test_python_running_out_of_stack_while_reading_the_goal_is_said_in_own_words
             raise RecursionError("Stack overflow (used 16344 kB) while decoding")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(loop_module, "read_run_state", read)
+    monkeypatch.setattr(loop_module, "read_goal", read)
     result = run(folder, Script(step()))
     assert result.exit_code == ERROR
     assert result.decision.reason == ("reading the goal after step 1: the goal's log could not "
@@ -1453,7 +2072,7 @@ def test_what_a_step_spent_is_on_disk_before_the_goal_is_read(tmp_path: Path,
     # The process dies inside the read of the goal right after a step. The step was
     # already closed with what it reported and saved, so nothing it spent is lost.
     folder = project(tmp_path)
-    real = loop_module.read_run_state
+    real = loop_module.read_goal
     reads = []
 
     def read(*args, **kwargs):
@@ -1463,7 +2082,7 @@ def test_what_a_step_spent_is_on_disk_before_the_goal_is_read(tmp_path: Path,
         return real(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(loop_module, "read_run_state", read)
+        patch.setattr(loop_module, "read_goal", read)
         with pytest.raises(Crash):
             run(folder, Script(step(cost=1.5)), caps=Caps(money_usd=5.0), allotment_usd=1.0)
     saved = load_ledger(ledger_file(folder))

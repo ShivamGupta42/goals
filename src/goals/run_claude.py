@@ -20,10 +20,18 @@ One step, from the loop's `StepRequest`:
    as `did_not_start`, cost 0.0, tokens 0, and says why.
 2. Start the session (`runner.claude.run_session`): the step's prompt, its folder as
    the working folder, the session id the loop chose, the budget, the step's clock,
-   `StepRequest.env` laid over `base_env`, and `session.jsonl` (the record) and
-   `session.pid` (see `stop_leftover_session`) in the step's log folder. The loop's
-   stop check is asked every `poll_seconds`; a yes stops the session (SIGINT first).
+   `StepRequest.env` laid over `base_env`, the step's note (`--append-system-prompt`)
+   when it has one, and `session.jsonl` (the record) and `session.pid` (see
+   `stop_leftover_session`) in the step's log folder. The loop's stop check is asked
+   every `poll_seconds`; a yes stops the session (SIGINT first).
 3. Turn how it ended into a `StepOutcome` (`step_outcome`).
+
+A step that delivers your reply to the session that asked (`resume_session_id`) resumes
+it with `--resume` and no `--session-id` (whether the two combine is unproven), and
+without `GOALS_RUNNER_STEP` in its environment, even when `base_env` has it, so the reply
+hook records the reply as your words. Its id must be a UUID: `--resume` also takes a
+name or a search term. Its session reports running totals since it began, so it is
+charged only what they grew by (`resumed_outcome`).
 
 The step's token allotment is not passed on: the tool has no flag for one. Tokens are
 counted from what the session reports, after it ends.
@@ -36,10 +44,11 @@ import os
 import stat
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
 
-from goals.run_loop import LEDGER_NAME, Agent, StepRequest
+from goals.run_loop import LEDGER_NAME, RUNNER_STEP_ENV, Agent, StepRequest
 from goals.run_state import step_state
 from goals.runner import claude
 from goals.runner.decide import StepOutcome
@@ -103,19 +112,25 @@ def claude_agent(
         if refusal:
             return StepOutcome(state="did_not_start", cost_usd=0.0, tokens=0, seconds=0.0,
                                session_id=None, detail=refusal)
+        resume = request.resume_session_id
+        session_env = {**env, **request.env}
+        if resume is not None:  # the reply hook must record the reply as the person's words
+            session_env.pop(RUNNER_STEP_ENV, None)
         session = claude.SessionRequest(
             prompt=request.prompt, cwd=request.folder, model=model, plugin_dir=plugin,
             add_dir=extra, allowed_tools=allowed, budget_usd=float(_whole_cents(
                 request.allotment_usd)), timeout_seconds=request.seconds,
-            log_path=request.log_folder / SESSION_LOG, env={**env, **request.env},
-            claude_bin=claude_bin, session_id=request.session_id, disallowed_tools=denied,
+            log_path=request.log_folder / SESSION_LOG, env=session_env,
+            claude_bin=claude_bin, session_id=None if resume else request.session_id,
+            resume_id=resume, note=request.note, disallowed_tools=denied,
             should_stop=request.should_stop, poll_seconds=poll_seconds,
             pid_path=request.log_folder / PID_FILE)
         try:
             ended = claude.run_session(session)
         except OSError as exc:
             ended = _could_not_run(session, exc)
-        return step_outcome(ended, plugin)
+        outcome = step_outcome(ended, plugin)
+        return outcome if resume is None else resumed_outcome(outcome, ended, request)
 
     return run_step
 
@@ -301,6 +316,48 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
                        session_id=session_id, detail=detail or ended.state)
 
 
+def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,
+                    request: StepRequest) -> StepOutcome:
+    """The outcome of a step that resumed a session, charged only what the session grew by.
+
+    A resumed session's result record gives totals since it began: `total_cost_usd` and
+    `modelUsage` include its earlier runs (`usage` covers only this turn, so it is not
+    used here, but to check them). The step's figures are those totals less what the ledger
+    charged the session before (`request.prior_usd`, `request.prior_tokens`). A kind is
+    unknown (None, so the loop charges the step's whole allotment of it) when its earlier
+    figure is unknown or the new total is lower than the earlier one. Both are unknown
+    when the session reports an id other than the one resumed (its totals cannot be tied
+    to the earlier ones), and when the totals cannot be shown to cover the conversation:
+    the token totals' growth is unknown, `usage` is missing, or this run's `usage` is more
+    than the totals grew by (totals that covered only this run would be charged too little). A figure `step_outcome` already
+    left unknown stays so, and a step that never began still costs nothing.
+    """
+    if not ended.ending.get("result_last"):
+        return outcome  # unknown, or nothing began: not a total
+    if outcome.session_id is not None and outcome.session_id != request.resume_session_id:
+        return replace(outcome, cost_usd=None, tokens=None, detail=(
+            f"{outcome.detail}; the session reported id {outcome.session_id}, not "
+            f"{request.resume_session_id}, the one resumed, so its totals cannot be tied to "
+            "the earlier ones and the step is charged its whole allotment"))
+    grown = _growth(ended.ending.get("model_usage_tokens"), request.prior_tokens)
+    this_run = ended.ending.get("usage_tokens")
+    # The premise, checked where it can be: the per-model totals cover the whole
+    # conversation, so they grew by at least what this run used. Totals that cover only
+    # this run would grow by less, and charging the growth would charge too little.
+    covers_all = grown is not None and this_run is not None and this_run <= grown
+    cost = outcome.cost_usd
+    if cost is not None:
+        cost = _growth(cost, request.prior_usd) if covers_all else None
+    tokens = grown if outcome.tokens is not None and covers_all else None
+    return replace(outcome, cost_usd=cost, tokens=tokens)
+
+
+def _growth(total: float | None, prior: float | None) -> float | None:
+    if total is None or prior is None or total < prior:
+        return None
+    return total - prior
+
+
 def _tool_names(name: str, tools: object) -> tuple[str, ...]:
     if isinstance(tools, (str, bytes)) or not isinstance(tools, Sequence) or not all(
             isinstance(tool, str) and tool and not tool.startswith("-") for tool in tools):
@@ -344,6 +401,11 @@ def _refusal(request: StepRequest) -> str | None:
     if not _is_uuid(request.session_id):
         return (f"not started: the session id {request.session_id!r} is not a UUID, the only "
                 "kind --session-id takes")
+    resume = request.resume_session_id
+    if resume is not None and (not _is_uuid(resume) or resume != request.session_id):
+        return (f"not started: the session to resume, {resume!r}, must be a UUID and the "
+                "step's own session id (--resume also takes a name or a search term, so "
+                "nothing else is sent)")
     return None
 
 

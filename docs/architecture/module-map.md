@@ -74,8 +74,9 @@ flowchart TB
   workspace check in `runtime.py`, and the ledger, decision core, lock and stop
   file. The Claude Code agent, `run_claude.py`, uses the loop's request type, the
   reader's state names and the session starter. The command, `run_command.py`, reads the
-  ledger, lock and stop file for `goals run --status` and `--stop`, and is the only caller
-  of the loop and the agent; `cli.py` calls it. Nothing else in `src/goals/` imports
+  ledger, lock and stop file for `goals run --status` and `--stop`, uses the session
+  starter's group stop for the `--notify-cmd` command, and is the only caller of the loop
+  and the agent; `cli.py` calls it. Nothing else in `src/goals/` imports
   `runner/`. See [runner and bench](runner-and-bench.md).
 
 ## Layers in one line each
@@ -124,10 +125,10 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `rubric.py` | views | gate words | Maps the gate's typed facts to the words people see (gap, bug, verification miss). |
 | `audit.py` | views | audit | `goals validate` and `goals lineage`: replays the log and walks the cause links between events. |
 | `journey.py` | views | journey | The building journey: assumptions and breakdowns as plain text. |
-| `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log (failed reviews by the engine's own rule), and maps the session starter's end states to the decision core's. Writes nothing to the goal or `GOALS_HOME`. |
-| `run_loop.py` | views | runner | The unattended run's loop: holds the goal's lock, keeps the run's ledger in the goal's `runs/` folder, and starts agent steps one after another (the agent is passed in) until the decision core says stop; every expected failure ends it with exit 5 and a reason. Each step's request carries a stop check; a `cleanup` hook sees the goal's `runs/` folder before any ledger is read, and a `recover` hook a step a crash left open. Only `run_command.py` calls it. |
-| `run_claude.py` | views | runner | The Claude Code agent for the loop: one headless session per step through `runner/claude.py`, with every policy (model, tools, environment, folders) passed in. Refuses a step with no budget or clock, maps how the session ended to the step's outcome (cost, tokens, `plugin_missing`, `hooks_missing`, `stopped`), and stops sessions any dead run of the goal left running. Only `run_command.py` calls it. |
-| `run_command.py` | views | runner | `goals run --unattended`, `--resume`, `--stop` and `--status`: the approved default limits (`DEFAULT_LIMITS`), the tools and environment a session gets (edits of the event store and `runs/` denied, no `goals run` inside a step), the plugin folder, the secrets pre-flight, creating the goal for an objective, signals, and the report. Runs the loop with the Claude Code agent. |
+| `run_state.py` | views | runner | Reads a goal for an unattended run: finds the goal to run (refusing when it is not clear which), builds the decision core's `RunState` from one read of its log (failed reviews by the engine's own rule; a question the person answered that the agent has not closed reads as the agent's turn), says where the person's reply goes (`reply_route`), lists the replies the log holds for the loop's tripwire (`recorded_replies`) and what is still asked of the person (`open_questions`, `other_asks`), and maps the session starter's end states to the decision core's. Writes nothing to the goal or `GOALS_HOME`. |
+| `run_loop.py` | views | runner | The unattended run's loop: holds the goal's lock, keeps the run's ledger in the goal's `runs/` folder, and starts agent steps one after another (the agent is passed in) until the decision core says stop; every expected failure ends it with exit 5 and a reason. Each step's request carries a stop check; a `cleanup` hook sees the goal's `runs/` folder before any ledger is read, and a `recover` hook a step a crash left open. Sends the person's reply as a step of its own, only while the goal waits on them, stops the run when a step leaves a reply it did not deliver (the tripwire), and leaves `waiting.md` when a run ends waiting on them. Only `run_command.py` calls it. |
+| `run_claude.py` | views | runner | The Claude Code agent for the loop: one headless session per step through `runner/claude.py`, with every policy (model, tools, environment, folders) passed in. Refuses a step with no budget or clock, maps how the session ended to the step's outcome (cost, tokens, `plugin_missing`, `hooks_missing`, `stopped`), resumes the session that asked for a reply step and charges only what its totals grew by, and stops sessions any dead run of the goal left running. Only `run_command.py` calls it. |
+| `run_command.py` | views | runner | `goals run --unattended`, `--resume`, `--reply`, `--stop` and `--status`, `waiting.md`'s text and the `--notify-cmd` command: the approved default limits (`DEFAULT_LIMITS`), the tools and environment a session gets (edits of the event store and `runs/` denied, no `goals run` inside a step), the plugin folder, the secrets pre-flight, creating the goal for an objective, signals, and the report. Runs the loop with the Claude Code agent. |
 | `metrics.py` | views | metrics | `goals metrics`: read-only counts across this repo's past goals. |
 | `decisions.py` | features | decisions | The rule for when a decision must go to the user (`should_surface_decision`), plus the decision brief and explanations. |
 | `permission_policy.py` | features | permissions | Matches a tool or action against `registries/permissions.yml` and answers allow, agent_decide, ask_user or deny. |
@@ -154,7 +155,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the `GOALS_UNATTENDED` rules. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
 | `empty_checks.py` | core | empty checks | Says whether a check command always succeeds (`true`, `echo ok`, `cmd \|\| true`), so a pass proves nothing. Pure text rule: no model, no file, nothing stored. |
-| `checkpoints.py` | core | checkpoint rules | Which checkpoints block a phase, which wait on the user, which replies came after a question. |
+| `checkpoints.py` | core | checkpoint rules | Which checkpoints block a phase, which wait on the user, which replies came after a question, and the words the reply hook records for a prompt (`reply_as_recorded`). |
 | `git_ops.py` | core | git | Repo root, branches, worktrees, clean-tree checks, slugs, and the one-call `cd` and `git -C` forms goals prints. |
 | `token_budget.py` | core | token budget | Sums the token usage in a Claude Code transcript, for the Stop gate. |
 | `schemas/core.py` | core | schema re-exports | Re-exports the core types from `models.py` (events, snapshot, phases). |
@@ -167,9 +168,9 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `schemas/permissions.py` | core | schema re-exports | Re-exports the permission types from `models.py`. |
 | `schemas/sources.py` | core | schema re-exports | Re-exports the source types from `models.py`. |
 | `schemas/workflows.py` | core | schema re-exports | Re-exports workflow result types from `models.py`. |
-| `runner/claude.py` | runner | session runner | Starts one headless Claude Code session (`claude -p`) with a clock and a budget, and reports how it ended (cost, tokens, plugins, hook outcomes). For an unattended run it can also stop a session on request (SIGINT first), write a pid file, and stop a session a dead run left running. |
-| `runner/ledger.py` | runner | runner | An unattended run's caps and saved ledger (spend, time, steps, stalls, one record per step), written atomically; charges a step cut off by a crash its whole allotment. |
-| `runner/decide.py` | runner | runner | The pure rule for an unattended run's next move (continue, done, needs you, cap hit, stuck, tool error, stopped), with exit codes, and the ledger update after each step. |
+| `runner/claude.py` | runner | session runner | Starts one headless Claude Code session (`claude -p`) with a clock and a budget, and reports how it ended (cost, tokens, plugins, hook outcomes). For an unattended run it can also stop a session on request (SIGINT first), write a pid file (naming a resumed session by the id it resumes), and stop a session a dead run left running. |
+| `runner/ledger.py` | runner | runner | An unattended run's caps and saved ledger (spend, time, steps, stalls, one record per step), written atomically; charges a step cut off by a crash its whole allotment, and sums what a session was charged (`session_spend`) for a step that resumes it. |
+| `runner/decide.py` | runner | runner | The pure rule for an unattended run's next move (continue, done, needs you, cap hit, stuck, tool error, stopped), with exit codes (and exit 1 for a reply the loop refuses), and the ledger update after each step. |
 | `runner/lock.py` | runner | runner | One lock per goal (`runner.lock`: pid, host, start time), taken with an exclusive create, so two unattended runs never work one goal at once; a dead owner's lock is taken over under a guard file. |
 | `runner/stop.py` | runner | runner | The stop file: a person leaves `STOP` in the run's folder to ask an unattended run to stop; only whether it exists counts. |
 

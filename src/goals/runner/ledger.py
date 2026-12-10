@@ -24,6 +24,8 @@ from pathlib import Path
 #: How far a money total may fall short of a cap and still count as reaching it.
 #: Sums of cents drift in floating point: ten steps of 0.1 add up to just under 1.0.
 FLOAT_SLACK = 1e-9
+#: The result of a step a crash cut off (`charge_interrupted`).
+INTERRUPTED = "interrupted"
 
 
 def _usable(value: object) -> bool:
@@ -100,7 +102,7 @@ class Ledger:
     stalled_steps: int = 0
     failed_reviews: dict[str, int] = field(default_factory=dict)  # phase id -> count
     last_session_id: str | None = None
-    asking_session_id: str | None = None  # the session that asked; set by a later slice
+    asking_session_id: str | None = None  # reserved; not used yet
     stop_reason: str | None = None  # why the run last ended; the loop saves it as it stops
     # Where the run began in the goal's log: the log's length when the run was created.
     # Failed reviews are counted from here, so ones from before the run cannot stop it.
@@ -208,8 +210,34 @@ def charge_interrupted(ledger: Ledger, detail: str | None = None) -> Ledger:
     """
     if ledger.open_step() is None:
         return ledger
-    return close_step(ledger, result="interrupted", cost_usd=None, tokens=None, seconds=None,
+    return close_step(ledger, result=INTERRUPTED, cost_usd=None, tokens=None, seconds=None,
                       detail=detail)
+
+
+def session_spend(ledger: Ledger, session_id: str) -> tuple[float | None, int | None]:
+    """What the ledger charged for the closed steps that ran under `session_id`: money, tokens.
+
+    A session that is resumed reports totals since it began, earlier runs included, so a step that
+    resumes it is charged only what they grew by since this. A kind is None, not known,
+    when no closed step ran under the session or one of them was charged its allotment of
+    that kind instead of a figure it reported: cut off by a crash, or it reported none.
+    The ledger does not keep which, so a charge equal to the step's allotment counts as
+    unknown too; that can only charge the next step more, never less.
+    """
+    steps = [record for record in ledger.records
+             if record.session_id == session_id and record.result is not None]
+    if not steps:
+        return None, None
+    usd = None if any(_charged_in_full(r, r.cost_usd, r.allotment_usd) for r in steps) \
+        else sum(r.cost_usd for r in steps)
+    tokens = None if any(_charged_in_full(r, r.tokens, r.allotment_tokens) for r in steps) \
+        else sum(r.tokens for r in steps)
+    return usd, tokens
+
+
+def _charged_in_full(record: StepRecord, charged: float | None, allotment: float | None) -> bool:
+    return (record.result == INTERRUPTED or charged is None
+            or (allotment is not None and charged == allotment))
 
 
 def to_json(ledger: Ledger) -> str:
