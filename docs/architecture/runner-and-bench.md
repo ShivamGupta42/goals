@@ -1056,8 +1056,8 @@ The first run, under a $0.50 cap with a hand-set $0.10 per step:
   is looked up with the user name, so a run started from cron, launchd or `env -i` needs
   `USER` set; `USER` is in `BASE_ENV`, so the command passes it when set. The report
   showed only `the last step ended with 'error': success (API status None)`:
-  `session_ending` builds the error from the result's subtype and `api_error_status`, not
-  from its `result` text.
+  `session_ending` then built the error from the result's subtype and `api_error_status`
+  alone. It now adds the first line of the `result` text.
 
 The second batch:
 
