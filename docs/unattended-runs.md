@@ -369,13 +369,13 @@ What you see: the run ends with exit 5 after a few seconds, having spent $0.00, 
 report says:
 
 ```
-Run <run id> ended: the last step ended with 'error': success (API status None)
+Run <run id> ended: the last step ended with 'error': success (API status None): Not logged in · Please run /login
 ```
 
-The plain reason is in the session's own record. In the goal's folder, open
+The words after the API status are the session's own. The report shows only their first
+line, cut to 200 characters. The full record is in the goal's folder:
 `.agent-workflow/goals/<goal id>/runs/<run id>/step-0001/session.jsonl` (the last step's
-folder, `step-0001` for the first) and look at its last line: it holds
-`Not logged in · Please run /login`.
+folder, `step-0001` for the first), on its last line.
 
 Why: the session could not find your Claude Code login. On macOS, Claude Code looks up
 the stored login with your user name, from `USER`. A run started from cron, launchd or

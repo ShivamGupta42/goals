@@ -106,7 +106,7 @@ own checkout even when another `goals` is installed.
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
 | Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
 | Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
-| Read the end | `session_ending` | session id, cost, models used, budget hit, error; the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
+| Read the end | `session_ending` | session id, cost, models used, budget hit, error (the result record's subtype and API status, then the first line of its own `result` text, flattened and cut to 200 characters, so "Not logged in" shows in the run's reason); the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
 ## Decision core
@@ -955,6 +955,12 @@ notify).
   (the `waiting.md` path, only when the run wrote one). Anything else it needs, such as a
   webhook address or a token, keep in a script it runs, not on its command line: other
   programs on the machine can see a command line (`ps`).
+- A character the terminal cannot encode (or, in `GOALS_RUN_MESSAGE`, the filesystem
+  encoding) is shown as an ASCII escape such as `\xb7`, so a session's own words in the
+  reason, such as "Not logged in · Please run /login", cannot end the report before this
+  command runs (`echo_safely` in `src/goals/cli.py`, `encodable` in
+  `src/goals/run_command.py`). A character is kept only when the encoding turns it into
+  bytes and back: euc_kr encodes U+3164 but cannot decode it, so that one is escaped too.
 - After `NOTIFY_SECONDS` (30: an engineering value, not a limit the owner approved), or on
   Ctrl-C, SIGTERM or SIGHUP, its whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
   start, fails or is stopped is said on stderr; the run's exit code does not change.
@@ -1050,8 +1056,8 @@ The first run, under a $0.50 cap with a hand-set $0.10 per step:
   is looked up with the user name, so a run started from cron, launchd or `env -i` needs
   `USER` set; `USER` is in `BASE_ENV`, so the command passes it when set. The report
   showed only `the last step ended with 'error': success (API status None)`:
-  `session_ending` builds the error from the result's subtype and `api_error_status`, not
-  from its `result` text.
+  `session_ending` then built the error from the result's subtype and `api_error_status`
+  alone. It now adds the first line of the `result` text.
 
 The second batch:
 

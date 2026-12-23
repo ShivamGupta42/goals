@@ -7,7 +7,9 @@ with a stand-in `claude` script. No model, no real `claude`, no network.
 
 from __future__ import annotations
 
+import encodings.aliases
 import hashlib
+import io
 import json
 import os
 import re
@@ -24,10 +26,11 @@ import pytest
 from typer.main import get_command
 from typer.testing import CliRunner
 
+from goals import cli as goals_cli
 from goals import run_command
 from goals.agent_hooks import record_user_prompt
 from goals.checkpoint_workflows import record_checkpoint
-from goals.cli import app
+from goals.cli import app, echo_safely
 from goals.decision_workflows import record_decision
 from goals.mode_a import build_mode_a_plan
 from goals.models import (
@@ -58,10 +61,12 @@ from goals.run_command import (
     RunOptions,
     ask_to_stop,
     check_resume_limits,
+    encodable,
     find_plugin_dir,
     new_caps,
     new_run_id,
     recover_session,
+    run_notify,
     session_env,
     signals_as_ctrl_c,
     start_run,
@@ -79,6 +84,7 @@ from goals.runtime import append_event, create_goal, load_active_snapshot
 
 #: Written out here, not read from the code, so a change there must change the tests too.
 DONE, REFUSED, NEEDS_YOU, CAP_HIT, STUCK, STOPPED = 0, 1, 2, 3, 4, 130
+AGENT_ERROR = 5
 UNATTENDED = "GOALS_UNATTENDED"
 SRC = Path(run_command.__file__).resolve().parents[1]
 REPO = SRC.parent
@@ -2081,3 +2087,203 @@ def test_waiting_md_flattens_everything_the_goal_wrote(tmp_path, monkeypatch) ->
     assert "Which store? rm -r ~" in asked and "Pick one. rm -r ~" in asked
     assert "Suggested reply: I choose: sqlite rm -r ~" in asked
     assert asked.count("Is this it?") == 1 and "Checkpoint needs you" not in asked
+
+
+# --- Text the terminal cannot show -------------------------------------------------------------
+
+#: What Claude Code says when it is not logged in. The "\u00b7" is in no Japanese encoding.
+SAID = "Not logged in \u00b7 Please run /login"
+SAID_ESCAPED = "Not logged in \\xb7 Please run /login"  # what a stream without it shows
+#: The same with U+3164 (HANGUL FILLER), which euc_kr encodes but cannot decode again.
+SAID_KO = "Not logged in \u3164 \u00b7 Please run /login"
+SAID_KO_ESCAPED = "Not logged in \\u3164 \u00b7 Please run /login"
+#: A stand-in `claude` whose session fails before it does anything, with that text.
+LOGIN_FAILS = '''#!{python}
+import json, sys
+argv = sys.argv[1:]
+plugin = argv[argv.index("--plugin-dir") + 1]
+session = argv[argv.index("--session-id") + 1]
+for record in (
+    {{"type": "system", "subtype": "hook_response", "hook_event": "SessionStart",
+      "outcome": "success", "session_id": session}},
+    {{"type": "system", "subtype": "init", "session_id": session, "model": "m",
+      "plugins": [{{"name": "goals", "path": plugin}}]}},
+    {{"type": "result", "subtype": "success", "is_error": True, "total_cost_usd": 0,
+      "session_id": session, "result": {text!r}}},
+):
+    print(json.dumps(record), flush=True)
+sys.exit(1)
+'''
+
+
+@pytest.mark.parametrize("encoding", [None, "no-such-encoding", "rot13"])
+def test_text_is_fitted_to_an_encoding_that_is_unknown_or_unstated(encoding) -> None:
+    assert encodable(SAID, encoding) == (SAID if encoding is None else SAID_ESCAPED)
+
+
+@pytest.mark.parametrize("to_err", [False, True], ids=["stdout", "stderr"])
+@pytest.mark.parametrize("encoding, text, expected", [
+    ("utf-8", SAID, SAID),
+    ("latin-1", SAID, SAID),  # the "\u00b7" is in Latin-1: left as it is
+    ("euc_jp", SAID, SAID_ESCAPED),
+    ("euc_jp", "\u65e5\u672c \u00b7 ok", "\u65e5\u672c \\xb7 ok"),  # what it can encode stays
+    ("ascii", SAID, SAID_ESCAPED),
+    ("ascii", "plain", "plain"),
+    ("ascii", "caf\u00e9 \U0001f600", "caf\\xe9 \\U0001f600"),
+    ("utf-8", "a\ud800b", "a\\ud800b"),
+    # euc_kr encodes U+3164 but cannot decode it again: shown as an escape, never as U+FFFD.
+    ("euc_kr", SAID_KO, SAID_KO_ESCAPED),
+    # Stateful and wide encodings.
+    ("iso2022_jp", SAID, SAID_ESCAPED),
+    ("iso2022_jp", "\u65e5\u672c \u00b7 ok", "\u65e5\u672c \\xb7 ok"),
+    ("utf-16", SAID, SAID),
+    ("utf-16", "a\ud800b", "a\\ud800b"),
+    ("utf-32", SAID, SAID),
+])
+def test_text_is_printed_whatever_the_stream_can_encode(monkeypatch, to_err, encoding, text,
+                                                       expected) -> None:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    monkeypatch.setattr(sys, "stderr" if to_err else "stdout", stream)
+    echo_safely(text, err=to_err)
+    stream.flush()
+    assert raw.getvalue() == (expected + "\n").encode(encoding)
+
+
+def test_the_notify_message_is_fitted_to_the_filesystem_encoding(tmp_path, monkeypatch) -> None:
+    # Where it cannot encode the message, starting the command would raise, and it would not run.
+    command, seen = notify_cmd(tmp_path)
+    monkeypatch.setattr(sys, "getfilesystemencoding", lambda: "euc_jp")
+    errors: list[str] = []
+
+    run_notify(command, code=5, message=f"Run r1 ended: {SAID}", waiting=None,
+               environ={"PATH": os.environ["PATH"]}, err=errors.append)
+
+    assert errors == []
+    assert json.loads(seen.read_text())["env"]["GOALS_RUN_MESSAGE"] == f"Run r1 ended: {SAID_ESCAPED}"
+
+
+def text_codecs() -> list[str]:
+    """Every codec Python names in `encodings.aliases` that this system has and that turns
+    text into bytes (not base64, rot13 and the like)."""
+    names = []
+    for name in sorted(set(encodings.aliases.aliases.values())):
+        try:
+            "a".encode(name)
+        except (LookupError, UnicodeError):
+            continue
+        names.append(name)
+    return names
+
+
+#: Characters that have broken a replacement before: U+3164 (euc_kr encodes it but cannot
+#: decode it), the middle dot, a lone surrogate, an emoji, U+FFFD, and a mix.
+AWKWARD = ["\u3164", "\u00b7", "\ud800", "\U0001f600", "\ufffd", "\xe9",
+           "a\u3164b\ud800c\u00b7\U0001f600\ufffd d\xe9", "\n\t"]
+
+
+def test_the_sweep_has_the_codecs_it_should() -> None:
+    names = text_codecs()
+    assert len(names) > 80
+    assert {"ascii", "utf_8", "euc_jp", "euc_kr", "iso2022_jp", "utf_16", "utf_32"} <= set(names)
+
+
+@pytest.mark.parametrize("codec", text_codecs())
+def test_text_fitted_to_any_codec_can_be_encoded_by_it(codec) -> None:
+    for text in AWKWARD:
+        encodable(text, codec).encode(codec)  # raises UnicodeEncodeError when it cannot
+
+
+def test_text_fitted_to_utf_8_is_unchanged_except_for_what_it_cannot_encode() -> None:
+    assert encodable("\u3164\u00b7\U0001f600\ufffd\xe9 \u65e5\u672c", "utf-8") == (
+        "\u3164\u00b7\U0001f600\ufffd\xe9 \u65e5\u672c")
+    assert encodable("a\ud800b", "utf-8") == "a\\ud800b"
+
+
+def test_text_an_encoding_cannot_carry_even_with_escapes_is_given_in_ascii_alone() -> None:
+    # Each character of it passes by itself, but the whole is too long a label for IDNA.
+    text = "caf\u00e9 " + "a" * 100
+    assert encodable(text, "idna") == "caf\\xe9 " + "a" * 100
+
+
+def echo_to(monkeypatch, which: str, encoding: str) -> tuple[io.TextIOWrapper, io.BytesIO]:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+    monkeypatch.setattr(sys, which, stream)
+    return stream, raw
+
+
+def test_the_error_writer_of_goals_run_is_the_safe_one(monkeypatch) -> None:
+    # euc_jp, not ASCII: click wraps an ASCII stream again on its own, so only another
+    # encoding shows a writer that skips `echo_safely`.
+    stream, raw = echo_to(monkeypatch, "stderr", "euc_jp")
+    goals_cli._echo_err(SAID)
+    stream.flush()
+    assert raw.getvalue() == (SAID_ESCAPED + "\n").encode("euc_jp")
+
+
+@pytest.mark.parametrize("args, command", [(["--unattended"], "start_run"),
+                                           (["--status"], "stop_or_status")])
+def test_goals_run_hands_the_safe_writers_to_the_command(monkeypatch, tmp_path, args,
+                                                         command) -> None:
+    handed = {}
+
+    def stand_in(*positional, **keywords) -> int:
+        handed.update(keywords)
+        return 0
+
+    monkeypatch.setattr(run_command, command, stand_in)
+    monkeypatch.chdir(tmp_path)
+    assert cli.invoke(app, ["run", *args]).exit_code == 0
+
+    for name, which in (("out", "stdout"), ("err", "stderr")):
+        stream, raw = echo_to(monkeypatch, which, "euc_jp")
+        handed[name](SAID)
+        stream.flush()
+        assert raw.getvalue() == (SAID_ESCAPED + "\n").encode("euc_jp"), name
+
+
+def locale_exists(name: str) -> bool:
+    code = f"import locale; locale.setlocale(locale.LC_ALL, {name!r})"
+    return subprocess.run([sys.executable, "-c", code], capture_output=True).returncode == 0
+
+
+@pytest.mark.parametrize("terminal, codec, said, shown", [
+    ({"PYTHONIOENCODING": "euc_jp"}, "euc_jp", SAID, SAID_ESCAPED),
+    ({"LC_ALL": "ja_JP.eucJP"}, "euc_jp", SAID, SAID_ESCAPED),
+    ({"PYTHONIOENCODING": "euc_kr"}, "euc_kr", SAID_KO, SAID_KO_ESCAPED),
+    ({"LC_ALL": "ko_KR.eucKR"}, "euc_kr", SAID_KO, SAID_KO_ESCAPED),
+    ({"PYTHONIOENCODING": "iso2022_jp"}, "iso2022_jp", SAID, SAID_ESCAPED),
+], ids=["euc_jp output", "euc_jp locale", "euc_kr output", "euc_kr locale",
+        "iso-2022-jp output"])
+def test_a_run_that_fails_to_log_in_ends_whole_in_a_terminal_that_cannot_show_its_reason(
+        tmp_path, terminal, codec, said, shown) -> None:
+    # The command's own end report, its notify command, and `--status` afterwards, in a
+    # process whose stdout raises on a character it cannot encode.
+    if "LC_ALL" in terminal and not locale_exists(terminal["LC_ALL"]):
+        pytest.skip(f"this machine has no {terminal['LC_ALL']} locale")
+    folder = goal_repo(tmp_path)
+    claude = tmp_path / "bin" / "claude"
+    claude.parent.mkdir()
+    claude.write_text(LOGIN_FAILS.format(python=sys.executable, text=said), encoding="utf-8")
+    claude.chmod(0o755)
+    command, seen = notify_cmd(tmp_path)
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("PYTHONIOENCODING", "PYTHONUTF8", "LC_ALL", "LC_CTYPE", "LANG")}
+    env.update(terminal, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1")
+    goals = [sys.executable, "-c", "from goals.cli import app; app()", "run"]
+
+    ran = subprocess.run([*goals, "--unattended", "--max-usd", "2", "--max-steps", "1",
+                          "--claude-bin", str(claude), "--notify-cmd", command],
+                         cwd=folder, env=env, capture_output=True)
+    status = subprocess.run([*goals, "--status"], cwd=folder, env=env, capture_output=True)
+
+    for done in (ran, status):
+        assert b"Traceback" not in done.stderr, done.stderr.decode("utf-8", "replace")
+    assert ran.returncode == AGENT_ERROR, ran.stderr
+    assert f"success (API status None): {shown}" in ran.stdout.decode(codec)
+    notified = json.loads(seen.read_text())["env"]  # the command ran, with the loop's exit code
+    assert notified["GOALS_RUN_EXIT"] == str(AGENT_ERROR)
+    assert "Not logged in" in notified["GOALS_RUN_MESSAGE"]
+    assert status.returncode == 0, status.stderr
+    assert f"success (API status None): {shown}" in status.stdout.decode(codec)

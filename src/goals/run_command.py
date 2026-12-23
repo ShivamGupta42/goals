@@ -43,6 +43,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1272,6 +1273,46 @@ def waiting_text(goal_dir: Path, ledger: Ledger, folder: Path, run_id: str,
     return "\n".join(lines)
 
 
+def encodable(text: str, encoding: str | None) -> str:
+    """`text` as `encoding` can carry it: a character it cannot encode, or encodes into
+    bytes it cannot decode again (euc_kr does that for U+3164), is shown as an ASCII escape
+    (`\\xb7`, `\\u3164`, `\\U0001f600`, `\\ud800`); every other character stays as it is, so
+    what the encoding can carry is printed byte for byte. None means UTF-8. A name Python
+    does not know as a text encoding, or an encoding that cannot carry even the escapes,
+    gives the text in ASCII escapes alone.
+
+    The run's reason holds text from a session (Claude Code's own words, such as
+    "Not logged in \u00b7 Please run /login"), so it may hold a character the terminal or
+    the filesystem encoding of this machine lacks. Writing it raised UnicodeEncodeError,
+    which ended the report before the notify command ran. Everything that prints it, or
+    hands it to a command, goes through here. The escape is not "?" or U+FFFD: some
+    encodings cannot encode that, and an escape keeps what the character was."""
+    name = encoding or "utf-8"
+    if _carries(text, name):
+        return text
+    shown: dict[str, str] = {}
+    for ch in set(text):
+        shown[ch] = ch if _carries(ch, name) else _escaped(ch)
+    fitted = "".join(shown[ch] for ch in text)
+    try:
+        fitted.encode(name)
+    except (UnicodeError, LookupError):  # not even the escapes fit
+        return _escaped(text)
+    return fitted
+
+
+def _carries(text: str, name: str) -> bool:
+    """Whether the encoding turns `text` into bytes and those bytes back into `text`."""
+    try:
+        return text.encode(name).decode(name) == text
+    except (UnicodeError, LookupError):
+        return False
+
+
+def _escaped(text: str) -> str:
+    return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
 def run_notify(command: str, *, code: int, message: str, waiting: Path | None,
                environ: Mapping[str, str], err: Writer) -> None:
     """Run the `--notify-cmd` command once a run has ended, as you typed it, through the shell.
@@ -1282,10 +1323,13 @@ def run_notify(command: str, *, code: int, message: str, waiting: Path | None,
     variables, not `--pass-env` ones, nothing else. Nothing goes on its command line, and
     its stdin is closed. It gets its own process group; after `NOTIFY_SECONDS`, or on
     Ctrl-C, that whole group is stopped (SIGTERM, then SIGKILL). A command that cannot
-    start, fails or is stopped is said on `err`; the run's exit code never changes.
+    start, fails or is stopped is said on `err`; the run's exit code never changes. The
+    message goes in as the filesystem encoding can carry it (`encodable`): a command that
+    could not be given its environment would not start.
     """
     env = {name: environ[name] for name in (*BASE_ENV, *GOALS_ENV) if name in environ}
-    env.update({NOTIFY_MESSAGE: message, NOTIFY_EXIT: str(code)})
+    env.update({NOTIFY_MESSAGE: encodable(message, sys.getfilesystemencoding()),
+                NOTIFY_EXIT: str(code)})
     if waiting is not None:
         env[NOTIFY_FILE] = str(waiting)
     unchanged = "the run's exit code is unchanged"
