@@ -9,6 +9,9 @@ This directory holds deeper design notes and long-lived project context.
 
 ## Guides
 
+- `unattended-runs.md` - running a goal with nobody watching
+  (`goals run --unattended`): quick start, limits, what a session may run, exit
+  codes, troubleshooting, and how far to trust it.
 - `subsystems.md` - behavior reference for the durable subsystems: the
   self-evolution memory loop, the decision rule, and the enforced stop gate.
 - `GOAL_EXECUTION_MEMORY.md` - the private, hand-editable goal-execution memory
