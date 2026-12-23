@@ -157,6 +157,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--results", type=Path, default=RESULTS, help="folder of saved runs")
     args = parser.parse_args(argv)
+    # A reason can hold a session's own words: escape what the terminal cannot encode.
+    sys.stdout.reconfigure(errors="backslashreplace")
     print(render(load_results(args.results)))
     return 0
 
