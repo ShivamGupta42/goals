@@ -355,8 +355,11 @@ A small script to start from (make it executable with `chmod +x tell-me.sh`):
 ```sh
 #!/bin/sh
 # tell-me.sh: add the run's status line to a file in your home folder
-echo "$GOALS_RUN_MESSAGE" >> "$HOME/goals-runs.log"
+printf '%s\n' "$GOALS_RUN_MESSAGE" >> "$HOME/goals-runs.log"
 ```
+
+Use `printf '%s\n'`, not `echo`: the message can hold a session's own words, and some shells'
+`echo` turns a backslash sequence in them, such as `\n`, into another character.
 
 In live tests the notify command ran at the end of every run. A notify command that
 hangs has not been seen live.

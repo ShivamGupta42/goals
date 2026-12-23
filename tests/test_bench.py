@@ -8,6 +8,7 @@ script that replays one of those saved runs.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -1650,6 +1651,35 @@ def test_report_prints_one_table_and_warns_when_the_cli_is_other_code(tmp_path: 
     assert "WARNING: the `goals` CLI these runs called is not the code in the plugin folder" in text
     assert "fail  clear-goal  run-1: the hidden test failed" in text
     assert report.render([]).startswith("No saved runs")
+
+
+@pytest.mark.parametrize("script", ["report", "run"])
+def test_a_reason_the_terminal_cannot_encode_is_escaped_not_raised(
+        script: str, tmp_path: Path, monkeypatch) -> None:
+    # A void reason holds a session's own words. In `run.py` an error here would end a paid
+    # bench pass before its other runs.
+    said = "session 1 ended with an error: Not logged in \u00b7 Please run /login"
+    result = fake_result(None)
+    result.update(seconds=1, cost_usd=0.0)
+    result["checks"][0].update(verdict="void", reasons=[said])
+    folder = tmp_path / "run-1"
+    folder.mkdir()
+    (folder / "result.json").write_text(json.dumps(result))
+    printed = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(printed, encoding="euc_jp"))
+    if script == "report":
+        code = report.main(["--results", str(tmp_path)])
+    else:
+        monkeypatch.setattr(bench.shutil, "which", lambda name: "/BIN/claude")
+        monkeypatch.setattr(bench, "code_under_test", lambda *_: {
+            "plugin_dir": "/REPO", "plugin_commit": "abc1234",
+            "goals_cli": {"path": "/BIN/goals", "source": "/REPO/src", "source_commit": "abc1234",
+                          "matches_plugin_dir": True}})
+        monkeypatch.setattr(bench, "run_instance", lambda *_, **__: folder)
+        code = bench.main(["--instance", "clear-goal"])
+    sys.stdout.flush()
+    assert code == 0
+    assert "Not logged in \\xb7 Please run /login" in printed.getvalue().decode("euc_jp")
 
 
 def test_saved_runs_hold_no_private_paths_ids_or_addresses() -> None:

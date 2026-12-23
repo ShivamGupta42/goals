@@ -1776,6 +1776,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recheck", nargs="*", type=Path, metavar="RESULT_DIR",
                         help="judge saved runs again, no model call (default: all of them)")
     args = parser.parse_args(argv)
+    # A reason can hold a session's own words: escape what the terminal cannot encode, so
+    # that printing one does not end the pass before its other runs.
+    sys.stdout.reconfigure(errors="backslashreplace")
 
     if args.recheck is not None:
         folders = args.recheck or sorted(p.parent for p in RESULTS.glob("*/result.json"))

@@ -7,6 +7,7 @@ that sets it, so a change the guide does not follow fails here:
 - the exit code table: each code with the meaning the run's report prints for it
   (`EXIT_MEANINGS`), so two meanings swapped fail;
 - the notify command's time limit (`NOTIFY_SECONDS`, in seconds);
+- the sample notify script, run as the guide gives it: the message arrives unchanged;
 - the stall counts, from the decision core's own `count_progress`;
 - the worked examples: one session's share of a $5 cap (`step_shares`), and the example
   command whose caps the sentence before it names;
@@ -23,6 +24,7 @@ still right.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 from typer.main import get_command
@@ -108,6 +110,17 @@ def test_exit_code_table_gives_each_code_the_meaning_the_report_prints() -> None
 def test_notify_time_limit_is_the_code_one_in_seconds() -> None:
     said = f"It gets {run_command.NOTIFY_SECONDS:g} seconds."
     assert said in _flat(), f"the notify section should say {said!r}"
+
+
+def test_the_sample_notify_script_writes_the_message_unchanged(tmp_path: Path) -> None:
+    # `echo` in /bin/sh turns a backslash sequence into the character it names, so a session's
+    # own words could add a line or a terminal control code to the log.
+    script = tmp_path / "tell-me.sh"
+    script.write_text(_between("```sh\n", "```"), encoding="utf-8")
+    message = r"Run r1 ended: boom\nRun r9: exit 0, done\033[2K 100% -n"
+    subprocess.run(["/bin/sh", str(script)], check=True, cwd=tmp_path,
+                   env={"GOALS_RUN_MESSAGE": message, "HOME": str(tmp_path)})
+    assert (tmp_path / "goals-runs.log").read_text(encoding="utf-8") == message + "\n"
 
 
 def test_stall_counts_are_the_decision_core_ones() -> None:
