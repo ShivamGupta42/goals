@@ -384,6 +384,18 @@ class GateFinding(BaseModel):
         return self
 
 
+#: Fact types added after the first eight. An older Goals refuses to load a review that
+#: lists one under ``findings``, but drops a field it does not know, so these are saved apart.
+_ADDED_FACTS = frozenset(
+    {
+        GateFactType.STALE_PROOF,
+        GateFactType.NO_DECISION,
+        GateFactType.NO_BUDGET,
+        GateFactType.PRECONDITION_FAILED,
+    }
+)
+
+
 class GateResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -394,8 +406,24 @@ class GateResult(BaseModel):
     p1: list[str] = Field(default_factory=list)
     p2: list[str] = Field(default_factory=list)
     findings: list[GateFinding] = Field(default_factory=list)
+    added_findings: list[GateFinding] = Field(default_factory=list)
     attempts: int = 1
     created_at: str = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _keep_added_facts_apart(self) -> GateResult:
+        if any(finding.fact_type in _ADDED_FACTS for finding in self.findings):
+            self.added_findings = [
+                *self.added_findings,
+                *[f for f in self.findings if f.fact_type in _ADDED_FACTS],
+            ]
+            self.findings = [f for f in self.findings if f.fact_type not in _ADDED_FACTS]
+        return self
+
+    @property
+    def all_findings(self) -> list[GateFinding]:
+        """Every typed finding: read this, not one of the two saved lists."""
+        return [*self.added_findings, *self.findings]
 
 
 class DecisionOption(BaseModel):

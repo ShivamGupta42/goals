@@ -2617,8 +2617,8 @@ def phase_review(phase_id: str) -> None:
         _echo_unverified_closes(phase_id)
         _echo_empty_checks(phase_id)
         if result.verdict != GateVerdict.PASS:
-            if result.findings:
-                for finding in result.findings:
+            if result.all_findings:
+                for finding in result.all_findings:
                     typer.echo(f"  [{category_for(finding.fact_type)}] {finding.message}")
             else:
                 for issue in result.p0:

@@ -61,7 +61,9 @@ Step by step:
    120-second limit each. It records `ran`, `passed` (exit code 0), the exit
    code, the final 600 characters printed, and a SHA-256 hash of the full
    output. A command that could not start counts as not run. It also hashes each
-   file listed in `changed_files`. The command exits 1 when any check failed.
+   file listed in `changed_files`, and, just before each check runs, each of the
+   check's inputs (`--input`, or an `inputs` list in the evidence). The command
+   exits 1 when any check failed.
 3. **Review** (`goals phase review`). `run_gate` counts earlier failed reviews,
    then `review_phase` in `src/goals/gates.py` returns a verdict with typed
    findings. The CLI prints each finding with a plain category from
@@ -88,6 +90,13 @@ The phase passes only when the list is empty.
 | `no_passing_check` | no check counts as proof at all (and none failed) |
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
 | `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
+| `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran; the check counts for nothing until it is run again |
+
+`review_phase` can add three findings about the goal itself, not its evidence:
+`no_decision`, `no_budget` and `precondition_failed` (see
+[goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These three
+and `stale_proof` are saved under `added_findings`, not `findings`: an older
+Goals refuses a type it does not know there, but drops a field it does not know.
 
 ## When does a check count as proof?
 
@@ -156,6 +165,7 @@ is wrong (see [skills](skills.md)).
 | Evidence command | `src/goals/cli.py` | `phase_evidence`, `_load_json_model` |
 | Record evidence | `src/goals/phase_workflows.py` | `record_phase_evidence` |
 | Evidence shape | `src/goals/models.py` | `Evidence`, `Verification`, `EvidenceArtifact` |
+| Stale proof | `src/goals/proof_inputs.py`, `src/goals/gates.py` | `input_hashes`, `stale_reason`, `stale_proof` |
 | Run the checks | `src/goals/runtime.py` | `verify_phase`, `_hash_evidence_artifacts` |
 | Review | `src/goals/runtime.py`, `src/goals/gates.py` | `run_gate`, `review_phase`, `_evidence_findings`, `_criterion_coverage_findings` |
 | Plain categories | `src/goals/rubric.py` | `category_for` |

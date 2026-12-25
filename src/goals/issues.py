@@ -254,7 +254,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
             )
         if phase.reviews:
             latest = phase.reviews[-1]
-            category = representative_category(latest.findings)
+            category = representative_category(latest.all_findings)
             if latest.verdict == GateVerdict.NEEDS_HUMAN and not any(
                 checkpoint_waits_on_user(checkpoint) for checkpoint in phase.checkpoints
             ):

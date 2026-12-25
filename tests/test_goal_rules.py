@@ -499,3 +499,30 @@ def test_an_open_checkpoint_does_not_hide_that_the_question_cannot_be_decided(re
     out = _fails("phase", "review", "P2")
 
     assert "needs_human" in out and "cannot decide here: are the figures here?" in out
+
+
+#: The finding types a Goals from before these gates knows. It refuses to load a goal
+#: whose review lists any other under `findings`, but drops a field it does not know.
+_FIRST_FACT_TYPES = {
+    "no_evidence", "acceptance_not_met", "ambiguous", "verification_unrunnable",
+    "check_failed", "no_passing_check", "missing_falsifier", "criterion_unverified",
+}  # fmt: skip
+
+
+def test_an_older_goals_can_still_load_a_review_with_the_new_findings(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": []}))
+    _ok("phase", "evidence", "P2", "--file", str(path))
+
+    out = _fails("phase", "review", "P2")
+
+    log = next(repo.glob(".agent-workflow/goals/*/events.jsonl"))
+    saved = json.loads(log.read_text().splitlines()[-1])["payload"]["gate_result"]
+    assert {f["fact_type"] for f in saved["findings"]} <= _FIRST_FACT_TYPES
+    assert {f["fact_type"] for f in saved["added_findings"]} == {
+        "no_decision", "no_budget", "precondition_failed",
+    }  # fmt: skip
+    for shown in ("goals assess decision", "goals assess budget", "cannot decide here", "P2.C1"):
+        assert shown in out
