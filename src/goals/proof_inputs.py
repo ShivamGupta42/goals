@@ -43,12 +43,16 @@ def file_sha256(path: Path) -> str:
 
 
 def input_hashes(worktree: Path, paths: list[str]) -> dict[str, str]:
-    """``{path: sha256}`` for the inputs that are there; one that is not has no entry."""
+    """``{path: sha256}`` for the inputs that can be read; any other has no entry."""
     hashes: dict[str, str] = {}
     for raw in paths:
         resolved, _ = resolve_input(worktree, raw)
-        if resolved is not None:
+        if resolved is None:
+            continue
+        try:
             hashes[raw] = file_sha256(resolved)
+        except OSError:
+            continue  # no hash, so the gate reports the check as stale
     return hashes
 
 
@@ -61,8 +65,12 @@ def stale_reason(check: Verification, worktree: Path) -> str:
         resolved, why = resolve_input(worktree, raw)
         if resolved is None:
             return f"input `{raw}` is {why}" if why == "missing" else f"input `{raw}`: {why}"
+        try:
+            current = file_sha256(resolved)
+        except OSError:
+            return f"input `{raw}` could not be read"
         if recorded is None:
-            return f"input `{raw}` was not there when the check ran"
-        if file_sha256(resolved) != recorded:
+            return f"input `{raw}` could not be read when the check ran"
+        if current != recorded:
             return f"input `{raw}` changed since the check ran"
     return ""

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from goals import proof_inputs
 from goals.cli import app
 from goals.issues import analyze_goal_issues
 from goals.runtime import create_goal, load_active_snapshot
@@ -151,6 +152,18 @@ def test_a_declared_input_outside_the_goal_folder_is_not_recorded(repo: Path, ba
 
     assert bad in _fails("phase", "evidence", "P2", "--file", str(path))
     assert next(p for p in load_active_snapshot(repo).phases if p.phase_id == "P2").evidence is None
+
+
+def test_an_input_that_cannot_be_read_is_stale_not_a_crash(repo: Path, monkeypatch) -> None:
+    _proven_on_data(repo)
+
+    def refuse(path: Path) -> str:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(proof_inputs, "file_sha256", refuse)
+
+    assert "could not be read" in _fails("phase", "review", "P2")
+    _ok("phase", "verify", "P2")  # records no hash for it, and does not crash
 
 
 def test_inputs_are_only_tracked_for_auto_checks(repo: Path) -> None:
