@@ -64,8 +64,8 @@ def goal_findings(
     """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
 
     ``checked`` holds the precondition results to judge: the ones just run for a review,
-    or the ones recorded on the phase for an accept. ``in_run`` means a step of
-    `goals run`, whose caps stand in for the budget.
+    or the ones recorded on the phase for an accept. ``in_run`` means a step of a live
+    `goals run` (see ``goals.runtime.in_a_run``), whose caps stand in for the budget.
     """
     if not goal_rules_apply(snapshot, phase_id):
         return []

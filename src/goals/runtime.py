@@ -65,7 +65,7 @@ from goals.proof_inputs import (
     resolve_input,
     text_sha256,
 )
-from goals.runner.lock import LockError, hold_lock
+from goals.runner.lock import RUNS_FOLDER, LockError, held_by_a_live_run, hold_lock
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -89,6 +89,19 @@ CHECK_TIMEOUT_SECONDS = 120
 #: reach is "not rechecked", which blocks finishing, so a small value can't skip anything.
 RERUN_CAP_ENV = "GOALS_RERUN_CAP_SECONDS"
 DEFAULT_RERUN_CAP_SECONDS = 600.0
+
+
+def in_a_run(snapshot: GoalSnapshot) -> bool:
+    """Whether this command is a step of a live `goals run` on this goal.
+
+    The mark in the environment proves nothing by itself (any shell can set it), so the
+    run's own lock must also be held by a live process on this machine. The mark only
+    narrows that: without it, another shell is held to the goal's rules while a run works.
+    """
+    if not os.environ.get(IN_RUN_ENV):
+        return False
+    goal_dir = Path(snapshot.topology.worktree_path) / ".agent-workflow" / "goals"
+    return held_by_a_live_run(goal_dir / snapshot.goal_id / RUNS_FOLDER)
 
 
 def resolve_max_phase_attempts() -> int:
@@ -434,7 +447,7 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             snapshot,
             phase_id,
             phase.precondition_results,
-            in_run=bool(os.environ.get(IN_RUN_ENV)),
+            in_run=in_a_run(snapshot),
         )
         lacking += stale_proof(phase, Path(snapshot.topology.worktree_path))
         if lacking:
@@ -501,7 +514,7 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     # A command can run for minutes: judge what is on record now, not before it ran.
     snapshot, phase = _reviewable(cwd, phase_id)
     attempt = _failed_review_count(cwd, phase_id) + 1
-    goal = goal_findings(snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV)))
+    goal = goal_findings(snapshot, phase_id, checked, in_run=in_a_run(snapshot))
     notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
     if rerun is not None:
         agreed = accepted_unrechecked(cwd, snapshot)

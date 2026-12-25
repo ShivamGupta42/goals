@@ -7,6 +7,7 @@ where the person says what they want. (Round 4 improvement plan.)
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 from pathlib import Path
 
@@ -16,7 +17,8 @@ from typer.testing import CliRunner
 from goals import runtime
 from goals.agent_hooks import MAX_TOKENS_ENV, stop_payload
 from goals.cli import app
-from goals.runtime import create_goal, load_active_snapshot
+from goals.runner.lock import hold_lock
+from goals.runtime import active_goal_dir, create_goal, load_active_snapshot
 
 runner = CliRunner()
 
@@ -223,11 +225,44 @@ def test_budget_needs_all_three_values(repo: Path, left_out: str) -> None:
     assert load_active_snapshot(repo).budget is None
 
 
+def _the_runs_lock(repo: Path):
+    """The lock `goals run` holds on the goal while its sessions work."""
+    return hold_lock(active_goal_dir(repo) / "runs", started_at="2026-01-01T00:00:00+00:00")
+
+
 def test_a_step_of_goals_run_is_bounded_by_the_runs_own_caps(repo: Path, monkeypatch) -> None:
     monkeypatch.setenv("GOALS_IN_RUN", "1")
     _prove(repo, "P2")
 
-    _ok("phase", "review", "P2")
+    with _the_runs_lock(repo):
+        _ok("phase", "review", "P2")
+
+
+def test_the_in_run_mark_alone_does_not_waive_the_budget(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_IN_RUN", "1")  # any shell can set it
+    _prove(repo, "P2")
+
+    assert "no budget" in _fails("phase", "review", "P2")
+
+
+def test_a_live_run_does_not_waive_the_budget_for_another_shell(repo: Path) -> None:
+    _prove(repo, "P2")
+
+    with _the_runs_lock(repo):
+        assert "no budget" in _fails("phase", "review", "P2")
+
+
+def test_the_lock_a_dead_run_left_waives_nothing(repo: Path, monkeypatch) -> None:
+    finished = subprocess.Popen(["true"])
+    finished.wait()
+    runs = active_goal_dir(repo) / "runs"
+    runs.mkdir()
+    (runs / "runner.lock").write_text(json.dumps(
+        {"pid": finished.pid, "host": socket.gethostname(), "started_at": "x"}))
+    monkeypatch.setenv("GOALS_IN_RUN", "1")
+    _prove(repo, "P2")
+
+    assert "no budget" in _fails("phase", "review", "P2")
 
 
 # --- the Stop hook warns at 25% and 50% of the budget ----------------------- #

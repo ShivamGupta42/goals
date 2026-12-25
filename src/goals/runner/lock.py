@@ -41,6 +41,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+#: Where in a goal's folder of records an unattended run keeps its lock and its runs.
+RUNS_FOLDER = "runs"
 LOCK_NAME = "runner.lock"
 TAKEOVER_NAME = "runner.lock.takeover"
 #: Bound on retries when the lock changes hands while this process looks at it.
@@ -95,6 +97,19 @@ def release_lock(folder: Path, mine: LockOwner) -> bool:
         return False
     (folder / LOCK_NAME).unlink(missing_ok=True)
     return True
+
+
+def held_by_a_live_run(folder: Path) -> bool:
+    """True only when a process on this machine that is still running holds the lock.
+
+    For a rule that a run relaxes: a lock that cannot be read, or one from another host,
+    which this one cannot check, counts as not held.
+    """
+    try:
+        owner = read_lock(folder)
+    except LockError:
+        return False
+    return owner is not None and owner.host == socket.gethostname() and _alive(owner)
 
 
 @contextmanager

@@ -200,6 +200,7 @@ from goals.runner.ledger import (
 )
 from goals.runner.lock import (
     LOCK_NAME,
+    RUNS_FOLDER,
     TAKEOVER_NAME,
     LockError,
     LockOwner,
@@ -220,8 +221,7 @@ RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
 #: starts: `goals run` refuses to start, resume or answer a run where it (or
 #: `RUNNER_STEP_ENV`) is set, so a session cannot start a run of its own that spends past
 #: this one's cap. Its own variable, because a reply step must drop `RUNNER_STEP_ENV`.
-#: Defined in `goals.gates`, which reads it too: a step needs no budget of its own.
-RUNS_FOLDER = "runs"
+#: Defined in `goals.gates`; `goals.runtime.in_a_run` reads it too: a step needs no budget of its own.
 LEDGER_NAME = "ledger.json"
 #: Beside the ledger when the run ends waiting on you: what is asked and how to answer.
 WAITING_NAME = "waiting.md"

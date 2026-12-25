@@ -151,7 +151,7 @@ phase order, so every later phase is held to them.
 | Rule | Recorded with | When it fails |
 |---|---|---|
 | A research goal names the decision that changes with the answer | `goals assess kind research`, `goals assess decision` | Review and accept refuse |
-| A budget: tokens, hours and the finishing condition | `goals assess budget` | Review and accept refuse a goal made by `goals start` or `goals create`. A goal from before budgets, or made by `goals run`, gets a warning. A step of `goals run` is bounded by the run's caps |
+| A budget: tokens, hours and the finishing condition | `goals assess budget` | Review and accept refuse a goal made by `goals start` or `goals create`. A goal from before budgets, or made by `goals run`, gets a warning. A step of a live `goals run` is bounded by the run's caps: it carries `GOALS_IN_RUN` and the run holds the goal's lock. The variable alone waives nothing |
 | Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
 
