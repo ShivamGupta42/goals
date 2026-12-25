@@ -433,11 +433,8 @@ def _evidence_findings(
 
     stale = stale_proof(phase, worktree)
     findings.extend(stale)
-    verifications = [
-        v
-        for v in evidence.verifications
-        if not (v.rerun_failed or (worktree is not None and stale_reason(v, worktree)))
-    ]
+    outdated = {finding.ref for finding in stale}  # each input is hashed once per review
+    verifications = [v for v in evidence.verifications if v.verification_id not in outdated]
     for v in verifications:
         if v.kind == "auto" and not v.command.strip():
             findings.append(

@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from goals import proof_inputs
 from goals.cli import app
+from goals.gates import review_phase
 from goals.issues import analyze_goal_issues
 from goals.models import Event, EventType, Evidence
 from goals.runtime import append_event, create_goal, load_active_snapshot
@@ -264,3 +265,16 @@ def test_a_document_the_agent_writes_in_the_goal_folder_can_be_an_input(
     _ok("phase", "verify", "P2")
     _ok("phase", "review", "P2")
     _ok("phase", "accept", "P2")
+
+
+def test_a_review_hashes_each_input_once(repo: Path, monkeypatch) -> None:
+    _proven_on_data(repo)  # two checks, each reading data.csv
+    hashed: list[Path] = []
+    real = proof_inputs.file_sha256
+    monkeypatch.setattr(
+        proof_inputs, "file_sha256", lambda path: hashed.append(path) or real(path)
+    )
+    phase = next(p for p in load_active_snapshot(repo).phases if p.phase_id == "P2")
+
+    assert review_phase(phase, worktree=repo).verdict == "pass"
+    assert len(hashed) == 2
