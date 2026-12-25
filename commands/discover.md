@@ -30,7 +30,7 @@ cheaper to fix a misunderstanding now than after it's built.
    via `goals assess breakdown`; your recommended approach via
    `goals decision record --by agent --phase P1`; and the alignment question as an
    `understanding` checkpoint that needs the user
-   (`goals checkpoint record P1 alignment --kind understanding --status needs_user --needs-user`).
+   (`goals checkpoint record P1 alignment --kind understanding --status needs_user --needs-user --summary "<the question the user is to answer>"`).
    Keep private details (health, family, money, names) out of the breakdown (copied
    into the committable `.goals/` spec); pain points and desired properties stay on
    this goal. Goals writes `DISCOVERY.md` next to the goal's dashboard for you (kept

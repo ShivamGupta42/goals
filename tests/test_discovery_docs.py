@@ -79,3 +79,17 @@ def test_command_extraction_sees_multiline_and_inline_forms() -> None:
     skill = DISCOVERY_DOCS[2]
     assert any("--proof auto --phase P3" in c for c in _commands(skill, "goals assess want"))
     assert any("--by agent" in c for c in _commands(skill, "goals decision record"))
+
+
+def test_a_question_for_the_user_says_what_it_asks() -> None:
+    # A needs_user checkpoint with no words shows the user only its id.
+    for path in DISCOVERY_DOCS:
+        for command in _commands(path, "goals checkpoint record"):
+            if "--status needs_user" in command:
+                assert "--summary " in command, f"{path.name}: no --summary: {command}"
+
+
+def test_create_command_records_what_is_missing_before_answering() -> None:
+    text = " ".join((REPO / "commands" / "create.md").read_text(encoding="utf-8").split())
+    assert "If something the goal needs is missing (a file, data, access)" in text
+    assert '--status needs_user --needs-user --summary "<what is missing>"' in text
