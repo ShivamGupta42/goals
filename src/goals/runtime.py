@@ -506,11 +506,70 @@ class _CheckRefused(Exception):
 _BEFORE_A_COMMAND = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
 
 
+def _commands_in(text: str, at: int = 0, end: str = "") -> tuple[list[str], int]:
+    """The commands in a shell text, as typed, and where the reading stopped.
+
+    Cut at ``;``, ``&``, ``|`` and new lines outside quotes. Comments are left out. The
+    body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
+    listed too. ValueError for a quote or a substitution that is never closed.
+    """
+    import re
+
+    commands: list[str] = []
+    command, quoted, depth = "", False, 0
+    word_may_start = True
+    while at < len(text):
+        char, two, could_start = text[at], text[at : at + 2], word_may_start
+        word_may_start = False
+        if two == "\\\n":  # the line goes on
+            at += 2
+            word_may_start = could_start
+        elif char == "\\":
+            command += two
+            at += 2
+        elif char == "'" and not quoted:
+            close = text.index("'", at + 1) + 1
+            command += text[at:close]
+            at = close
+        elif two == "$(":
+            inner, at = _commands_in(text, at + 2, ")")
+            commands += inner
+            command += "$"  # stands for its output
+        elif char == "`":
+            body = re.compile(r"`((?:\\.|[^`\\])*)`", re.DOTALL).match(text, at)
+            if body is None:
+                raise ValueError("a backtick is not closed")
+            escaped = r'\\([\\$`"])' if quoted else r"\\([\\$`])"
+            commands += _commands_in(re.sub(escaped, r"\1", body[1]))[0]
+            command += "$"
+            at = body.end()
+        elif char == '"' or quoted:
+            quoted ^= char == '"'
+            command += char
+            at += 1
+        elif char == "#" and could_start:
+            at = (text + "\n").index("\n", at)
+        elif char in ";&|\n":
+            commands.append(command)
+            command, word_may_start = "", True
+            at += 1
+        elif char == end and not depth:
+            return [*commands, command], at + 1
+        else:
+            depth += (char == "(") - (char == ")")
+            word_may_start = char in " \t<>()"
+            command += char
+            at += 1
+    if quoted or end:
+        raise ValueError("a quote or a substitution is not closed")
+    return [*commands, command], at
+
+
 def _refused_prefix(command: str) -> str | None:
     """The refused command (``DENIED_TOOLS``) the check holds, typed plainly, or None.
 
     As narrow as the session's own deny rules: an absolute path, ``sh -c`` or a script
-    gets past it, and a command with an open quote is not judged.
+    gets past it. ValueError (or RecursionError) when the command cannot be read.
     """
     import re
     import shlex
@@ -519,26 +578,19 @@ def _refused_prefix(command: str) -> str | None:
 
     rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
     prefixes = [rule[1] for rule in rules if rule]
-    command = command.replace("\\\n", "")  # a line that goes on, as the shell joins it
-    # Cut at ; & | and new lines, but not at a quoted or escaped one.
-    pieces = re.findall(r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^;&|\n])+""", command)
-    try:
-        shlex.split(command)  # an open quote anywhere
-        for piece in pieces:
-            lexer = shlex.shlex(piece, posix=True, punctuation_chars="<>()")  # these end a word
-            lexer.whitespace_split, lexer.commenters = True, ""
-            words = list(lexer)
-            while words and (words[0] in _BEFORE_A_COMMAND or not words[0].strip("(")):
-                words.pop(0)
-            while words and re.match(r"[A-Za-z_]\w*=", words[0]):
-                words.pop(0)
-            while words[:1] == ["git"] and words[1:2] == ["-C"]:
-                del words[1:3]  # `git -C <folder> push` is `git push`, whatever the folder
-            for prefix in prefixes:
-                if words[: len(prefix.split())] == prefix.split():
-                    return prefix
-    except ValueError:
-        pass
+    for piece in _commands_in(command)[0]:
+        lexer = shlex.shlex(piece, posix=True, punctuation_chars="<>()")  # these end a word
+        lexer.whitespace_split, lexer.commenters = True, ""
+        words = list(lexer)
+        while words and (words[0] in _BEFORE_A_COMMAND or not words[0].strip("(")):
+            words.pop(0)
+        while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+            words.pop(0)
+        while words[:1] == ["git"] and words[1:2] == ["-C"]:
+            del words[1:3]  # `git -C <folder> push` is `git push`, whatever the folder
+        for prefix in prefixes:
+            if words[: len(prefix.split())] == prefix.split():
+                return prefix
     return None
 
 
@@ -551,7 +603,13 @@ def _run_check(command: str, cwd: Path, timeout: int):
     """
     import subprocess
 
-    refused = _refused_prefix(command) if unattended_run() else None
+    try:
+        refused = _refused_prefix(command) if unattended_run() else None
+    except (ValueError, RecursionError):
+        raise _CheckRefused(
+            "refused: the command cannot be read, so it cannot be held to the refused list "
+            "in an unattended run"
+        ) from None
     if refused:
         raise _CheckRefused(f"refused: {refused} is not allowed in an unattended run")
     options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace"}

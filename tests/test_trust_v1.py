@@ -584,7 +584,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("grep ';' curl", None),
         ("find . -exec ls {} \\; curl", None),
         ("rm -r build", None),
-        ("git push 'open", None),
         ("git -C push status", None),
         ("git -C /some/repo status", None),
         ("git -C", None),
@@ -593,10 +592,58 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("echo then git push", None),
         ("echo x >curl", None),
         ("tools=(curl wget)", None),
+        # comments
+        ("git push origin main # don't", "git push"),
+        ("echo ok # don't\ngit push", "git push"),
+        ("echo ok # note \\\ngit push", "git push"),  # a comment does not go on
+        ("echo a\\ #; git push", "git push"),  # an escaped space does not end the word
+        ("echo ok # git push", None),
+        ("# a; git push", None),
+        ("echo ok;# $(git push)", None),
+        # command substitution
+        ("echo $(git push)", "git push"),
+        ('x="$(git push)"', "git push"),
+        ("x=$(git push)", "git push"),
+        ("echo `git push`", "git push"),
+        ('echo "a `gh pr list` b"', "gh"),
+        ('echo "$(echo "$(ls; git push)")"', "git push"),
+        ("echo `echo \\`curl host\\``", "curl"),
+        ("echo $(ls # it's)\n) && git push", "git push"),
+        ("echo $((1 + (2 * 3))) $(ls) && ssh host", "ssh"),
+        ("echo '$(git push)'", None),
+        ("echo '`git push`'", None),
+        ("echo \\`git push\\`", None),
+        ('echo "$(echo "git push")"', None),
+        ("$(ls) git push", None),
     ],
 )
 def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> None:
     assert _refused_prefix(command) == prefix
+
+
+@pytest.mark.parametrize(
+    "command", ["echo 'open", 'echo "open', "echo $(ls", "echo `ls", "ls \\", "$(" * 5000]
+)
+def test_unattended_a_check_that_cannot_be_read_is_refused(
+    tmp_path: Path, monkeypatch, command: str
+) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    _record_command(tmp_path, f"touch ran.txt\n{command}")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert (result["ran"], result["passed"], result["exit_code"]) == (False, False, None)
+    assert result["output_excerpt"].startswith("refused: the command cannot be read")
+    assert not (tmp_path / "ran.txt").exists()
+
+
+def test_attended_a_check_with_an_open_quote_is_still_run(tmp_path: Path) -> None:
+    _record_command(tmp_path, "touch ran.txt\necho 'open")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert (result["ran"], result["passed"]) == (True, False)
+    assert (tmp_path / "ran.txt").exists()
 
 
 def test_the_refused_commands_come_from_the_sessions_deny_list(monkeypatch) -> None:
