@@ -38,7 +38,7 @@ from goals.checkpoint_workflows import (
     waive_checkpoint as waive_checkpoint_workflow,
 )
 from goals.decisions import render_decision_brief
-from goals.empty_checks import empty_check_warnings, empty_checks
+from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,
@@ -2247,6 +2247,12 @@ def assess_precondition(
     def run():
         if not command.strip() or not question.strip():
             raise GoalsError("A precondition needs a command and the question it serves (--for).")
+        if is_empty_check(command):
+            raise GoalsError(
+                "That command always succeeds, so it would wave the question through. A "
+                "precondition must fail when the data or tool is missing, for example "
+                "`test -f sales.csv`."
+            )
         snapshot = load_active_snapshot(Path.cwd())
         if precondition_id is not None and precondition_id not in {
             p.precondition_id for p in snapshot.preconditions

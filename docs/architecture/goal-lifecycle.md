@@ -155,6 +155,9 @@ phase order, so every later phase is held to them.
 | Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
 
+A command that always succeeds (`true`, `cmd \|\| true`; `is_empty_check`) is
+refused as a precondition, so a failing one cannot be swapped for it.
+
 A precondition is run by the same function as a phase check (`run_check`). Of a
 run, only the id, a hash of the command, whether it passed, the exit code and a
 hash of the output are kept, on the reviewed phase. A result counts only while

@@ -361,7 +361,7 @@ def test_a_later_failure_replaces_the_recorded_pass(repo: Path) -> None:
 def test_nothing_a_precondition_runs_or_prints_is_kept_or_exported(repo: Path, ending: str) -> None:
     _budget()
     # The secret is in the command and, spelled another way, only in what it prints.
-    command = f"echo SECRET-XYZ; printf 'PRINTED-%s' ONLY{ending}"
+    command = f"test -f README.md && echo SECRET-XYZ && printf 'PRINTED-%s' ONLY{ending}"
     _ok("assess", "precondition", command, "--for", "does the source answer?")
     _prove(repo, "P2")
     runner.invoke(app, ["phase", "review", "P2"])
@@ -421,7 +421,7 @@ def test_precondition_refuses_bad_input(repo: Path) -> None:
     _fails("assess", "precondition", "  ", "--for", "a question")
     _fails("assess", "precondition", "true", "--for", "  ")
     assert "Unknown precondition id" in _fails(
-        "assess", "precondition", "true", "--for", "q", "--id", "PC-none"
+        "assess", "precondition", "test -f x", "--for", "q", "--id", "PC-none"
     )
     assert load_active_snapshot(repo).preconditions == []
 
@@ -534,3 +534,22 @@ def test_an_older_goals_can_still_load_a_review_with_the_new_findings(repo: Path
     }  # fmt: skip
     for shown in ("goals assess decision", "goals assess budget", "cannot decide here", "P2.C1"):
         assert shown in out
+
+
+# --- the gates cannot be talked round -------------------------------------- #
+@pytest.mark.parametrize(
+    "command", ["true", "exit 0", ":", "test -f missing.csv || true", "echo ok"]
+)
+def test_a_precondition_cannot_be_swapped_for_one_that_cannot_fail(
+    repo: Path, command: str
+) -> None:
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    (precondition,) = load_active_snapshot(repo).preconditions
+
+    out = _fails(
+        "assess", "precondition", command, "--for", "are the figures here?",
+        "--id", precondition.precondition_id,
+    )
+
+    assert "always succeeds" in out
+    assert load_active_snapshot(repo).preconditions == [precondition]
