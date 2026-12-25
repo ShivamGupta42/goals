@@ -108,12 +108,13 @@ event; older logs may still hold one.
 
 1. A Discovery revision is still open and this is not the first phase: refused
    with an error, no review is recorded.
-2. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
+2. From the second phase on, the goal's preconditions are run (see below).
+3. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
    on the user, otherwise `FAIL` (or `BLOCKED` at the cap).
-3. No evidence recorded: `FAIL` (or `BLOCKED`).
-4. The evidence is not proven by execution: `FAIL` (or `BLOCKED`). See
-   [proof](proof.md) for the exact findings.
-5. Otherwise `PASS`.
+4. The goal lacks something (see below), no evidence is recorded, or the evidence
+   is not proven by execution: `FAIL` (or `BLOCKED`). All that applies is listed
+   together. See [proof](proof.md) for the findings about evidence.
+5. Otherwise `PASS`. Notes that block nothing are listed with any verdict.
 
 **Accept** (`transition_phase(..., "accept")` in `src/goals/runtime.py`)
 refuses unless all of these hold:
@@ -124,8 +125,34 @@ refuses unless all of these hold:
 4. Every load-bearing assumption and every `--proof auto` desired property bound
    to this phase has an automated check that ran and passed. This catches one
    bound to the phase after its review passed.
-5. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
+5. From the second phase on, nothing the goal needs (below) has gone missing
+   since that review, such as a new precondition.
+6. No passing check is stale: every input it read is unchanged.
+7. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
    was closed on a reply the hook recorded (see below).
+
+## What the goal itself must have
+
+These rules hold for every phase after the first one (with one phase, for that
+one). The first phase is where you say what you want; reviews do not enforce
+phase order, so every later phase is held to them.
+
+| Rule | Recorded with | When it fails |
+|---|---|---|
+| A research goal names the decision that changes with the answer | `goals assess kind research`, `goals assess decision` | Review and accept refuse |
+| A budget: tokens, hours and the finishing condition | `goals assess budget` | Review and accept refuse a goal made by `goals start` or `goals create`. A goal from before budgets, or made by `goals run`, gets a warning. A step of `goals run` is bounded by the run's caps |
+| Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
+| A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
+
+A precondition is run by the same function as a phase check (`run_check`). A
+passing one is kept in the reviewed phase's evidence, but does not count as proof
+of any criterion.
+
+**Stale proof.** `goals phase verify --input PATH` (or an `inputs` list on a
+check in the evidence) stores each file's sha256 with the check, taken just
+before it runs. If the file later changes or goes missing, the check no longer
+counts: review and accept refuse until it is run again, and `goals check` reports
+it, for accepted phases too.
 
 ## The failed-review cap
 
@@ -204,6 +231,8 @@ it says nothing about run time or empty output.
 | Alignment checkpoint | `src/goals/cli.py`, `src/goals/checkpoint_workflows.py` | `_ensure_alignment_check`, `record_checkpoint`, `_closing_provenance` |
 | Checkpoint rules | `src/goals/checkpoints.py` | `phase_checkpoint_blockers`, `checkpoint_waits_on_user` |
 | Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
+| Goal rules | `src/goals/gates.py`, `src/goals/runtime.py` | `goal_rules_apply`, `goal_findings`, `goal_notes`, `_check_preconditions`, `run_check` |
+| Stale proof | `src/goals/proof_inputs.py`, `src/goals/gates.py` | `input_hashes`, `stale_reason`, `stale_proof` |
 | Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 
 ## Terms

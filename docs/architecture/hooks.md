@@ -123,10 +123,12 @@ the bench's scripted "yes" must be recorded like a real reply. See
 
 ## 3. Stop: keep the agent working, within limits
 
-Runs when the agent is about to end its turn. It is **off unless
-`GOALS_ENFORCE` is set** to a non-empty value. When on, it blocks the stop only
-while the current phase still has work for the agent, and two circuit breakers
-hand control back to you so the loop cannot run forever.
+Runs when the agent is about to end its turn. It does two things. **Blocking is
+off unless `GOALS_ENFORCE` is set** to a non-empty value; when on, it blocks the
+stop only while the current phase still has work for the agent, and two circuit
+breakers hand control back to you so the loop cannot run forever. **The budget
+warning** needs no setting: a goal with a budget gets one "still worth it?"
+message per session at a quarter and at half of its tokens.
 
 ```mermaid
 sequenceDiagram
@@ -137,15 +139,16 @@ sequenceDiagram
     participant TR as session transcript
     CC->>CLI: JSON on stdin with transcript_path, session_id
     CLI->>AH: stop_payload(cwd, transcript_path, session_id)
+    AH->>Log: _goal_to_guard replays the goal
+    AH->>TR: transcript_token_usage, if there is a budget or GOALS_MAX_TOKENS
+    Note over AH: systemMessage if a mark of the budget was just passed
     alt GOALS_ENFORCE is not set
-        AH-->>CC: empty, the stop is allowed
+        AH-->>CC: the warning, or empty, and the stop is allowed
     else enforced
-        AH->>Log: _goal_to_guard replays the goal
         Note over AH: allow if there is no goal to guard
         Note over AH: allow if the goal is complete, failed, paused or blocked
         Note over AH: allow unless build_goal_brief says waiting on the agent
-        AH->>TR: transcript_token_usage, only if GOALS_MAX_TOKENS is set
-        Note over AH: allow if the token total reached GOALS_MAX_TOKENS
+        Note over AH: allow if the token total reached the ceiling
         Note over AH: allow if _circuit_breaker_tripped for the current phase
         AH-->>CC: decision block, with a reason naming the phase
     end
@@ -160,10 +163,15 @@ The checks run in exactly that order. Details:
   not guarded either.
 - **Waiting on you** means the brief has something for you to answer. Then the
   agent must be free to stop and ask.
-- **Token budget** (`GOALS_MAX_TOKENS`, no default): `transcript_token_usage` in
-  `src/goals/token_budget.py` adds up input, output and cache tokens over every
-  turn in the transcript file. A missing or unreadable transcript, or a value
-  that is not a positive whole number, means "no budget".
+- **Token ceiling** (`GOALS_MAX_TOKENS`, else the goal's budget, else none):
+  `transcript_token_usage` in `src/goals/token_budget.py` adds up input, output
+  and cache tokens over every usage line in the transcript file. A missing or
+  unreadable transcript, or a `GOALS_MAX_TOKENS` that is not a positive whole
+  number, means no ceiling.
+- **Budget warning** (`_budget_warning`): at 25% and 50% of the goal's budget,
+  once each per session; which were said is kept in `budget-warned.json` beside
+  the goal's log. A new budget warns again. The count is this session's
+  transcript, not the sum of all sessions, and hours are not measured.
 - **Review breaker** (`GOALS_MAX_PHASE_ATTEMPTS`, default 3): trips when the
   latest review is `BLOCKED`, or the latest is `FAIL` and the attempt count has
   reached the cap. See [goal lifecycle](goal-lifecycle.md#the-failed-review-cap).
@@ -181,7 +189,7 @@ The checks run in exactly that order. Details:
 | Context block | `src/goals/portability.py` | `render_context_block` |
 | Handoff excerpt | `src/goals/handoff.py` | `handoff_excerpt` |
 | Reply recording | `src/goals/agent_hooks.py` | `record_user_prompt`, `_candidate_goal_dirs`, `_might_be_waiting` |
-| Stop gate | `src/goals/agent_hooks.py` | `stop_payload`, `_goal_to_guard`, `_token_budget_exceeded`, `_circuit_breaker_tripped` |
+| Stop gate and budget warning | `src/goals/agent_hooks.py` | `stop_payload`, `_goal_to_guard`, `_block_reason`, `_max_tokens`, `_budget_warning`, `_circuit_breaker_tripped` |
 | Token count | `src/goals/token_budget.py` | `transcript_token_usage` |
 | Codex reply hook | `src/goals/setup.py` | `_install_codex_user_prompt_hook` |
 
@@ -190,7 +198,7 @@ The checks run in exactly that order. Details:
 | Setting | Read by | Effect |
 |---|---|---|
 | `GOALS_ENFORCE` | `stop_payload` | Turns the Stop gate on |
-| `GOALS_MAX_TOKENS` | `_max_tokens` | Token budget for the Stop gate |
+| `GOALS_MAX_TOKENS` | `_max_tokens` | Token ceiling for the Stop gate, in place of the goal's budget |
 | `GOALS_MAX_PHASE_ATTEMPTS` | `resolve_max_phase_attempts` | Failed-review cap, shared by the gate and the Stop hook |
 | `GOALS_RUNNER_STEP` | `record_user_prompt` | While set, no reply is recorded |
 | `GOALS_UNATTENDED` | `unattended_run` | Stricter proof rules; see [goal lifecycle](goal-lifecycle.md) |

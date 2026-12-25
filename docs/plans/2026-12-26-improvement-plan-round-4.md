@@ -60,3 +60,23 @@ action in the user's terms. It needs no code.
 - The case did not use Goals, so it is not a recorded event in a real goal (the round-2 rule). That is why item 0
   comes first: the bench decides whether Goals would have caught each error.
 - All test goals and examples stay generic. Nothing from the case's domain goes into this public repository.
+
+## Built: gates 1 to 5, and what the budget hook cannot see
+
+The five gates are built without the bench runs of item 0, so no test goal has yet
+shown that Haiku makes the error. The bench is still the way to find that out.
+See `docs/architecture/goal-lifecycle.md`, "What the goal itself must have".
+
+Known gaps of the budget (gate 2):
+
+- **One session at a time.** The Stop hook reads the transcript of the session that
+  is stopping. Tokens are not added up across sessions, so a goal worked in many
+  short sessions can pass its budget without a warning.
+- **The count runs high.** `transcript_token_usage` adds every usage line, and a
+  Claude Code transcript can repeat one reply's usage on several lines (one per
+  content block). In three local transcripts the total was 2.4 to 3.0 times the
+  total with one line per message id. So warnings and the ceiling come early. This
+  was already true of `GOALS_MAX_TOKENS`; it is not changed here.
+- **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
+- **Only at the end of a turn, and only with a Stop hook.** A single long turn is
+  not interrupted, and Codex has no hook that runs this.

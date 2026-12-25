@@ -253,7 +253,11 @@ facts, not a transcript guess. Turn it on with `GOALS_ENFORCE=1`, and it hands
 control back to you when either guard trips:
 
 - a phase fails review too many times — `GOALS_MAX_PHASE_ATTEMPTS` (default 3); or
-- the session crosses a token budget you set — `GOALS_MAX_TOKENS` (off unless set).
+- the session crosses a token budget — `GOALS_MAX_TOKENS`, or else the goal's own
+  budget (`goals assess budget`).
+
+A goal with a budget also asks "still worth it?" at a quarter and at half of it,
+with or without the gate. A new goal cannot pass the P2 review without a budget.
 
 It never traps a finished, paused, or waiting-on-you goal, and fails open if
 anything goes wrong (a stuck hook never blocks you). Details:

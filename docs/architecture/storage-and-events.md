@@ -116,7 +116,7 @@ sequenceDiagram
 
 ## Event types
 
-All 20 types are in `EventType` in `src/goals/models.py`. New types are added at
+All 25 types are in `EventType` in `src/goals/models.py`. New types are added at
 the end, and a type this version does not know is skipped on replay, so an
 older Goals can still open a newer goal.
 
@@ -125,7 +125,7 @@ older Goals can still open a newer goal.
 | `goal_created` | `runtime.create_goal` | Holds the starting snapshot; must be the first line |
 | `phase_started` | `runtime.transition_phase` (start) | Phase becomes in progress and current |
 | `phase_evidence` | `phase_workflows.record_phase_evidence` | Stores evidence, wipes any agent-set check results, status becomes needs review, reviews cleared |
-| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code and output hash onto each check; hashes changed files; reviews cleared |
+| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code, output hash and input hashes onto each check; hashes changed files; reviews cleared |
 | `phase_reviewed` | `runtime.run_gate` | Appends the gate result to the phase's reviews |
 | `phase_accepted` | `runtime.transition_phase` (accept) | Phase accepted; current phase moves on; goal complete when none is left |
 | `phase_checkpoint_recorded` | `checkpoint_workflows.record_checkpoint`, `waive_checkpoint` | Adds or replaces a checkpoint; notes which reply it cites |
@@ -142,6 +142,11 @@ older Goals can still open a newer goal.
 | `tool_health_recorded` | `tools.record_tool_health` | Replaces the tool-health list |
 | `learning_captured` | no current writer | Adds a learning (older logs) |
 | `session_note_recorded` | `handoff.record_session_note` (`goals note`) | Nothing in the snapshot; `HANDOFF.md` and `goals next` read the latest note from the log |
+| `goal_kind_recorded` | `goals assess kind` in `cli.py` | Sets the goal to `research` or `build` |
+| `decision_at_stake_recorded` | `goals assess decision` in `cli.py` | Sets the decision the answer supports |
+| `budget_recorded` | `goals assess budget` in `cli.py` | Sets or replaces the budget |
+| `precondition_recorded` | `goals assess precondition` in `cli.py` | Adds or replaces a precondition |
+| `preconditions_checked` | `runtime.run_gate` | Adds the passing preconditions to the reviewed phase's evidence and drops the failing ones |
 
 ## How the state, the handoff and the brief are rebuilt
 
