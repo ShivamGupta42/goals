@@ -10,6 +10,7 @@ from goals.decisions import should_surface_decision
 from goals.empty_checks import empty_checks, shown_command
 from goals.gates import (
     auto_check_proves,
+    goal_findings,
     proof_targets,
     review_phase,
     revision_blocks,
@@ -33,6 +34,7 @@ from goals.models import (
     SourceFreshnessReport,
 )
 from goals.rubric import representative_category
+from goals.runtime import in_a_run
 from goals.sources import analyze_source_freshness, unresolved_claims
 
 # Category-aware next step for a failing gate issue. The text renders in `goals check`
@@ -64,6 +66,7 @@ def analyze_goal_issues(
     issues: list[GoalIssue] = []
     issues.extend(_state_issues(snapshot))
     issues.extend(_phase_issues(snapshot))
+    issues.extend(_goal_rule_issues(snapshot))
     issues.extend(_decision_issues(snapshot))
     issues.extend(_source_issues(snapshot, analyzer_results.source_freshness))
     issues.extend(_capability_issues(snapshot, analyzer_results.capability))
@@ -188,6 +191,32 @@ def _stale_proof_issues(snapshot: GoalSnapshot, phase: Phase, refs: list[str]) -
             ),
             evidence_refs=refs,
         )
+    ]
+
+
+def _goal_rule_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
+    """What the gate would say the goal itself lacks, for the phase being worked on.
+
+    Nothing is run here: a precondition is judged on its latest recorded result, from this
+    phase or an earlier one.
+    """
+    ids = [phase.phase_id for phase in snapshot.phases]
+    if snapshot.current_phase not in ids:
+        return []
+    reached = snapshot.phases[: ids.index(snapshot.current_phase) + 1]
+    checked = next(
+        (p.precondition_results for p in reversed(reached) if p.precondition_results), []
+    )
+    phase_id = snapshot.current_phase
+    return [
+        GoalIssue(
+            severity="p1",
+            area="gate",
+            summary=finding.message,
+            suggested_action=f"Settle this, then run `goals phase review {phase_id}`.",
+            evidence_refs=[f"phase:{phase_id}"],
+        )
+        for finding in goal_findings(snapshot, phase_id, checked, in_run=in_a_run(snapshot))
     ]
 
 

@@ -697,3 +697,34 @@ def test_a_goal_from_before_budgets_need_not_say_its_kind(old_repo: Path) -> Non
 
     assert "goals assess kind" not in _ok("phase", "review", "P2")
 
+
+def test_check_says_what_the_goal_still_lacks(new_repo: Path) -> None:
+    _ok("assess", "decision", "whether to replace module X")
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    _prove(new_repo, "P2")
+
+    out = _ok("check")
+
+    for lack in ("goals assess kind", "goals assess budget", "are the figures here?"):
+        assert lack in out
+
+
+def test_check_says_a_research_goal_still_needs_its_decision(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _prove(repo, "P2")
+
+    assert "goals assess decision" in _ok("check")
+
+
+def test_check_keeps_quiet_about_a_precondition_that_passed_earlier(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f README.md", "--for", "is the project here?")
+    _prove(repo, "P2")
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+
+    assert "is the project here?" not in _ok("check")
+
+
+def test_check_says_nothing_of_these_in_the_first_phase(new_repo: Path) -> None:
+    assert "goals assess budget" not in _ok("check")

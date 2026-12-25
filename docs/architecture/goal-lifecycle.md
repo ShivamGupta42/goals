@@ -156,6 +156,9 @@ phase order, so every later phase is held to them.
 | Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
 
+`goals check` lists what the current phase still lacks of these, without running
+anything: a precondition is shown by its last recorded result.
+
 A command that always succeeds (`true`, `cmd \|\| true`; `is_empty_check`) is
 refused as a precondition, so a failing one cannot be swapped for it.
 
