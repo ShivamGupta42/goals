@@ -112,8 +112,8 @@ new goal cannot pass review without one:
 goals assess budget --tokens <n> --hours <h> --finish "<condition that ends the goal>"
 ```
 
-Record the checkpoint that blocks
-the run until they answer, then stop and wait:
+Record the checkpoint that blocks the run until they answer, then stop and
+wait:
 
 ```bash
 goals checkpoint record P1 alignment --kind understanding --status needs_user \

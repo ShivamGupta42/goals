@@ -257,7 +257,8 @@ control back to you when either guard trips:
   budget (`goals assess budget`).
 
 A goal with a budget also asks "still worth it?" at a quarter and at half of it,
-with or without the gate. A new goal cannot pass the P2 review without a budget.
+with or without the gate. A goal made by `goals start` or `goals create` cannot
+pass the P2 review without one.
 
 It never traps a finished, paused, or waiting-on-you goal, and fails open if
 anything goes wrong (a stuck hook never blocks you). Details:
