@@ -34,6 +34,11 @@ def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
     return resolved, ""
 
 
+def text_sha256(text: str) -> str:
+    """How a command or its output is named where the text itself must not be kept."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:

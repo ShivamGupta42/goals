@@ -24,7 +24,7 @@ from goals.models import (
     PreconditionResult,
     Verification,
 )
-from goals.proof_inputs import stale_reason
+from goals.proof_inputs import stale_reason, text_sha256
 
 #: Set in every step of `goals run`, and so in everything a step starts. Such a session is
 #: bounded by the run's own caps (`--max-usd`, `--max-hours`).
@@ -89,8 +89,10 @@ def goal_findings(
             )
         )
     for precondition in snapshot.preconditions:
+        # A result counts only for the command that is on record now.
+        ran = (precondition.precondition_id, text_sha256(precondition.command))
         result = next(
-            (r for r in checked if r.precondition_id == precondition.precondition_id), None
+            (r for r in checked if (r.precondition_id, r.command_sha256) == ran), None
         )
         if result is not None and result.passed:
             continue

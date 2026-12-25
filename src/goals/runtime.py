@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -50,7 +49,7 @@ from goals.models import (
     WorktreeLease,
     utc_now,
 )
-from goals.proof_inputs import file_sha256, input_hashes, resolve_input
+from goals.proof_inputs import file_sha256, input_hashes, resolve_input, text_sha256
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -430,9 +429,18 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
         event_type = EventType.PHASE_ACCEPTED
     else:
         raise GoalsError(f"Unsupported phase transition: {action}")
-    return append_event(
-        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload={"phase_id": phase_id})
+    payload = {"phase_id": phase_id}
+    if action == "accept":
+        payload["proof_revision"] = phase.proof_revision
+    updated = append_event(
+        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload)
     )
+    if action == "accept" and _find_phase(updated, phase_id).proof_revision != phase.proof_revision:
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while it was being accepted, so it is not accepted. "
+            f"Run `goals phase verify {phase_id}` and `goals phase review {phase_id}` again."
+        )
+    return updated
 
 
 def claim_worktree(cwd: Path) -> WorktreeLease:
@@ -460,19 +468,15 @@ def claim_worktree(cwd: Path) -> WorktreeLease:
 def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> GateResult:
     if max_attempts is None:
         max_attempts = resolve_max_phase_attempts()
-    snapshot = load_active_snapshot(cwd)
-    phase = _find_phase(snapshot, phase_id)
-    blocked = revision_blocks(snapshot, phase_id)
-    if blocked:
-        raise GoalsError(blocked)
-    attempt = _failed_review_count(cwd, phase_id) + 1
-    goal, notes = [], []
+    snapshot, phase = _reviewable(cwd, phase_id)
+    checked: list[PreconditionResult] = []
     if goal_rules_apply(snapshot, phase_id):
         checked = _check_preconditions(cwd, snapshot, phase_id)
-        goal = goal_findings(
-            snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV))
-        )
-        notes = goal_notes(snapshot)
+        # A command can run for minutes: judge what is on record now, not before it ran.
+        snapshot, phase = _reviewable(cwd, phase_id)
+    attempt = _failed_review_count(cwd, phase_id) + 1
+    goal = goal_findings(snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV)))
+    notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
         phase,
@@ -485,7 +489,8 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         goal=goal,
         notes=notes,
     )
-    append_event(
+    result.proof_revision = phase.proof_revision
+    updated = append_event(
         cwd,
         Event(
             goal_id=snapshot.goal_id,
@@ -493,7 +498,25 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
             payload={"phase_id": phase_id, "gate_result": result.model_dump()},
         ),
     )
+    if (
+        result.verdict == GateVerdict.PASS
+        and _find_phase(updated, phase_id).proof_revision != result.proof_revision
+    ):
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while it was being reviewed, so this pass does not "
+            f"count. Run `goals phase review {phase_id}` again."
+        )
     return result
+
+
+def _reviewable(cwd: Path, phase_id: str) -> tuple[GoalSnapshot, Phase]:
+    """The goal as it is on record now, refusing a phase that can't be reviewed."""
+    snapshot = load_active_snapshot(cwd)
+    phase = _find_phase(snapshot, phase_id)
+    blocked = revision_blocks(snapshot, phase_id)
+    if blocked:
+        raise GoalsError(blocked)
+    return snapshot, phase
 
 
 def _failed_review_count(cwd: Path, phase_id: str) -> int:
@@ -572,7 +595,7 @@ def run_check(command: str, cwd: Path, timeout: int | None = None) -> dict:
         "output_excerpt": output,
         "ran_at": utc_now(),
         "exit_code": exit_code,
-        "output_sha256": _text_sha256(full_output),
+        "output_sha256": text_sha256(full_output),
     }
 
 
@@ -627,18 +650,22 @@ def verify_phase(
             }
         )
     artifacts = _hash_evidence_artifacts(worktree, phase.evidence)
-    append_event(
-        cwd,
-        Event(
-            goal_id=snapshot.goal_id,
-            event_type=EventType.PHASE_VERIFIED,
-            payload={
-                "phase_id": phase_id,
-                "verifications": results,
-                "artifacts": [artifact.model_dump() for artifact in artifacts],
-            },
-        ),
+    event = Event(
+        goal_id=snapshot.goal_id,
+        event_type=EventType.PHASE_VERIFIED,
+        payload={
+            "phase_id": phase_id,
+            "proof_revision": phase.proof_revision,
+            "verifications": results,
+            "artifacts": [artifact.model_dump() for artifact in artifacts],
+        },
     )
+    updated = append_event(cwd, event)
+    if _find_phase(updated, phase_id).proof_revision != event.event_id:
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while the checks ran, so their results were not "
+            f"recorded. Run `goals phase verify {phase_id}` again."
+        )
     return results
 
 
@@ -655,6 +682,7 @@ def _check_preconditions(
         results.append(
             PreconditionResult(
                 precondition_id=precondition.precondition_id,
+                command_sha256=text_sha256(precondition.command),
                 passed=run["passed"],
                 exit_code=run["exit_code"],
                 output_sha256=run["output_sha256"],
@@ -715,10 +743,6 @@ def _hash_evidence_artifact(worktree: Path, raw: str) -> EvidenceArtifact | None
         size_bytes=resolved.stat().st_size,
         hashed_at=utc_now(),
     )
-
-
-def _text_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:

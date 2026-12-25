@@ -290,6 +290,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 verification.input_sha256 = {}
             evidence.artifacts = []
             phase.evidence = evidence
+            phase.proof_revision = event.event_id
             phase.status = PhaseStatus.NEEDS_REVIEW
             snapshot.current_phase = phase.phase_id
             _mark_active_if_reopened(snapshot)
@@ -299,7 +300,10 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             phase.reviews.clear()
         elif event.event_type == EventType.PHASE_VERIFIED:
             phase = _phase(snapshot, payload["phase_id"])
+            if _proof_moved_on(phase, payload):
+                continue  # evidence recorded while the checks ran: these results are not its
             if phase.evidence is not None:
+                phase.proof_revision = event.event_id
                 executed = {
                     item["verification_id"]: item for item in payload.get("verifications", [])
                 }
@@ -330,9 +334,14 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             # inside nested models — so an older binary can replay an event a newer one
             # wrote with an added field (e.g. `findings`, or a new field inside a finding).
             # Matches the snapshot-level forward-compat stance above.
-            phase.reviews.append(
-                GateResult.model_validate(_drop_unknown_fields(payload["gate_result"], GateResult))
+            result = GateResult.model_validate(
+                _drop_unknown_fields(payload["gate_result"], GateResult)
             )
+            if result.verdict == GateVerdict.PASS and _proof_moved_on(
+                phase, payload["gate_result"]
+            ):
+                continue  # it judged evidence that has since been replaced: not a pass
+            phase.reviews.append(result)
             if phase.reviews[-1].verdict == GateVerdict.PASS and (
                 phase is snapshot.phases[0] or not _revision_open(snapshot)
             ):
@@ -362,7 +371,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
         elif event.event_type == EventType.PHASE_ACCEPTED:
             phase = _phase(snapshot, payload["phase_id"])
             first = snapshot.phases[0]
-            if phase.phase_id in unreviewed_since_revision:
+            if phase.phase_id in unreviewed_since_revision or _proof_moved_on(phase, payload):
                 continue
             if _revision_open(snapshot):
                 if phase is not first or phase_checkpoint_blockers(first):
@@ -447,13 +456,6 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 _drop_unknown_fields(payload["precondition"], Precondition)
             )
             _upsert_by(snapshot.preconditions, precondition, "precondition_id")
-            # A result belongs to the command that produced it: a replaced one starts over.
-            for phase in snapshot.phases:
-                phase.precondition_results = [
-                    result
-                    for result in phase.precondition_results
-                    if result.precondition_id != precondition.precondition_id
-                ]
         elif event.event_type == EventType.PRECONDITIONS_CHECKED:
             _phase(snapshot, payload["phase_id"]).precondition_results = [
                 PreconditionResult.model_validate(
@@ -469,6 +471,15 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 for item in payload.get("checks", [])
             ]
     return GoalSnapshot.model_validate(snapshot.model_dump())
+
+
+def _proof_moved_on(phase, written: dict) -> bool:
+    """True when ``written`` was worked out from evidence the phase no longer has.
+
+    A record from a Goals that did not say which evidence it used is taken as it is.
+    """
+    used = written.get("proof_revision")
+    return bool(used) and used != phase.proof_revision
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

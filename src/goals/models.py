@@ -206,6 +206,8 @@ class PreconditionResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     precondition_id: str
+    # Which command ran: a result says nothing about a precondition changed since.
+    command_sha256: str = ""
     passed: bool
     exit_code: int | None = None
     output_sha256: str = ""
@@ -225,6 +227,9 @@ class Phase(BaseModel):
     checkpoints: list[PhaseCheckpoint] = Field(default_factory=list)
     # Written by the review gate only, and left out of the portable spec.
     precondition_results: list[PreconditionResult] = Field(default_factory=list)
+    # The id of the last event that recorded or ran this phase's evidence (set on replay).
+    # A verdict, check result or accept that was worked out from an earlier one is refused.
+    proof_revision: str = ""
 
 
 class WorktreeLease(BaseModel):
@@ -407,6 +412,8 @@ class GateResult(BaseModel):
     p2: list[str] = Field(default_factory=list)
     findings: list[GateFinding] = Field(default_factory=list)
     added_findings: list[GateFinding] = Field(default_factory=list)
+    # ``Phase.proof_revision`` of the evidence this review judged.
+    proof_revision: str = ""
     attempts: int = 1
     created_at: str = Field(default_factory=utc_now)
 

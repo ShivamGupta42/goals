@@ -125,7 +125,7 @@ older Goals can still open a newer goal.
 | `goal_created` | `runtime.create_goal` | Holds the starting snapshot; must be the first line |
 | `phase_started` | `runtime.transition_phase` (start) | Phase becomes in progress and current |
 | `phase_evidence` | `phase_workflows.record_phase_evidence` | Stores evidence, wipes any agent-set check results, status becomes needs review, reviews cleared |
-| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code, output hash and input hashes onto each check; hashes changed files; reviews cleared |
+| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code, output hash and input hashes onto each check; hashes changed files; reviews cleared. Ignored if the evidence was replaced while the checks ran; a `PASS` review or an accept of replaced evidence is ignored the same way |
 | `phase_reviewed` | `runtime.run_gate` | Appends the gate result to the phase's reviews |
 | `phase_accepted` | `runtime.transition_phase` (accept) | Phase accepted; current phase moves on; goal complete when none is left |
 | `phase_checkpoint_recorded` | `checkpoint_workflows.record_checkpoint`, `waive_checkpoint` | Adds or replaces a checkpoint; notes which reply it cites |
@@ -146,7 +146,7 @@ older Goals can still open a newer goal.
 | `decision_at_stake_recorded` | `goals assess decision` in `cli.py` | Sets the decision the answer supports |
 | `budget_recorded` | `goals assess budget` in `cli.py` | Sets or replaces the budget |
 | `precondition_recorded` | `goals assess precondition` in `cli.py` | Adds or replaces a precondition |
-| `preconditions_checked` | `runtime.run_gate` | Sets the reviewed phase's precondition results: id, passed, exit code and output hash only |
+| `preconditions_checked` | `runtime.run_gate` | Sets the reviewed phase's precondition results: id, command hash, passed, exit code and output hash only |
 
 ## How the state, the handoff and the brief are rebuilt
 

@@ -131,6 +131,12 @@ refuses unless all of these hold:
 7. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
    was closed on a reply the hook recorded (see below).
 
+**A verdict is only about what it judged.** Checks and preconditions run
+commands, so the evidence can change while they do. Each event that records or
+runs a phase's evidence gives it a new revision, and check results, a passing
+review and an accept name the revision they used. Replay ignores one that names
+an older revision, and the command says to run again.
+
 ## What the goal itself must have
 
 These rules hold for every phase after the first one (with one phase, for that
@@ -145,8 +151,9 @@ phase order, so every later phase is held to them.
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
 
 A precondition is run by the same function as a phase check (`run_check`). Of a
-run, only the id, whether it passed, the exit code and a hash of the output are
-kept, on the reviewed phase. The output is never stored, and neither it nor the
+run, only the id, a hash of the command, whether it passed, the exit code and a
+hash of the output are kept, on the reviewed phase. A result counts only while
+the precondition still has the command that produced it. The output is never stored, and neither it nor the
 command goes into `.goals/`. A precondition does not count as proof of any
 criterion.
 
