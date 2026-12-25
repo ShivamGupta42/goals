@@ -18,12 +18,16 @@ The rule is deliberately narrow. It flags only commands built from:
 - any of those joined with ``;``, ``&&`` or ``||``;
 - or anything at all whose last part always exits 0 (``|| true``, ``; true``, a new
   line then ``true``; also ``:``, ``exit 0`` and ``echo`` or ``printf`` alone), which
-  makes every check before it always pass, unless an earlier part could end the command first (``set -e``,
-  ``exit 1``).
+  makes every check before it always pass;
+- or a chain an earlier part already decided: after ``true ||`` the shell skips the
+  next part, so ``true || false`` exits 0 (a lone ``&`` in the skipped part ends that).
+
+The last two do not apply when an earlier part could end the command first
+(``set -e``, ``exit 1``).
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
-flagged, unless it ends that way. Unknown commands, scripts and test
-runners are never flagged. A rule about run time or missing output is
+flagged, unless it ends that way or the shell skips that part. Unknown commands,
+scripts and test runners are never flagged. A rule about run time or missing output is
 deliberately not included.
 
 This module imports nothing from ``goals``: the bench judge loads it by file
@@ -49,6 +53,8 @@ _PRINTERS = frozenset(
 #: The one-argument form of ``test`` and ``[`` is true for any non-empty word.
 _CONSTANT = re.compile(r"[\w.+-]+")
 _CLOSERS = {"[": "]", "[[": "]]"}
+#: A lone ``&``: not part of ``>&``, ``<&``, ``&>`` or ``|&``.
+_BACKGROUND = re.compile(r"(?<![<>&|])&(?![>&])")
 _SHOWN_COMMAND = 60
 _WARNINGS_SHOWN = 3
 
@@ -63,15 +69,7 @@ def is_empty_check(command: str) -> bool:
     parts = _split(command)
     if not parts:
         return False
-    last_separator, last_text, last_opaque = parts[-1]
-    if (
-        last_separator in {"||", ";", "\n"}
-        and not last_opaque
-        and _exits_zero(last_text)
-        and not _can_stop_early(parts)
-    ):
-        return True
-    return all(not opaque and _is_trivial(text) for _, text, opaque in parts)
+    return _ends_in_zero(parts) and not _can_stop_early(parts)
 
 
 def empty_checks(verifications: Iterable[Verification]) -> list[Verification]:
@@ -104,6 +102,18 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
             f"Warning: {len(checks) - limit} more check(s) always succeed too, so they prove nothing."
         )
     return lines
+
+
+def _ends_in_zero(parts: list[_Part]) -> bool:
+    """True when the exit status is provably 0, reading left to right as a shell does."""
+    zero = False  # False means unknown
+    for separator, text, opaque in parts:
+        if separator == "||" and zero:
+            # Skipped. A lone `&` ends the list, though, and what follows it still runs.
+            zero = not _BACKGROUND.search(text)
+        elif separator != "&&" or zero:
+            zero = not opaque and _is_trivial(text)
+    return zero
 
 
 def _can_stop_early(parts: list[_Part]) -> bool:
@@ -148,13 +158,6 @@ def _errexit_after_set(args: list[str], errexit: bool) -> bool:
             if option == "errexit":
                 errexit = arg[0] == "-"
     return errexit
-
-
-def _exits_zero(text: str) -> bool:
-    tokens = _tokens(text)
-    if not tokens:
-        return False
-    return tokens[0] in _ALWAYS_ZERO or tokens[0] in _PRINTERS or tokens == ["exit", "0"]
 
 
 def _is_trivial(text: str) -> bool:

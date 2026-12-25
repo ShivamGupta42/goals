@@ -175,7 +175,8 @@ def test_judging_a_command_never_runs_it(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
     assert is_empty_check(f"touch {marker}; true") is True  # ends in `true`; still not run
     assert is_empty_check(f"echo ok > {marker}") is False
-    assert is_empty_check(f"true || touch {marker}") is False
+    # The shell skips the `touch`, so this always exits 0; it is still not run.
+    assert is_empty_check(f"true || touch {marker}") is True
     assert not marker.exists()
 
 
@@ -648,3 +649,31 @@ def test_unattended_goal_check_says_an_accepted_property_was_not_proven(
         f"accepted without proving desired property {target}" in i.summary
         for i in analyze_goal_issues(snapshot).issues
     )
+
+
+# --------------------------------------------------------------------------- #
+# A `||` or `&&` chain that an earlier part already decided
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "command",
+    ["true || false", "echo ok || false", "false || true || false", "pytest; true || false"],
+)
+def test_flags_a_chain_an_earlier_part_decides(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "false || false",
+        "true && false",
+        "pytest || false",
+        "true || false; pytest",
+        "true && pytest",
+        "true || false && pytest",
+        # A lone `&` ends the list, so the check after it still runs.
+        "true || false & pytest",
+    ],
+)
+def test_does_not_flag_a_chain_that_can_still_fail(command: str) -> None:
+    assert not is_empty_check(command)

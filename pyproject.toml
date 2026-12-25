@@ -28,6 +28,9 @@ packages = ["src/goals"]
 # ``goals.skill_discovery.bundled_skills_root()``.
 [tool.hatch.build.targets.wheel.force-include]
 "skills" = "goals/bundled_skills"
+# The default permission policies, so an installed wheel still asks and denies;
+# resolved at runtime by ``goals.permission_policy._registry_path()``.
+"registries/permissions.yml" = "goals/bundled_registries/permissions.yml"
 
 [dependency-groups]
 dev = [

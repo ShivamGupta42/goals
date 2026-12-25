@@ -1,8 +1,10 @@
 from pathlib import Path
+import tomllib
 
 import pytest
 
-from goals.permission_policy import decide_permission
+from goals import permission_policy
+from goals.permission_policy import decide_permission, load_permission_policies
 from goals.registry import validate_registry_file
 from goals.storage import GoalsError
 
@@ -97,3 +99,39 @@ permissions:
 
     with pytest.raises(GoalsError):
         validate_registry_file(path)
+
+
+def test_loader_uses_the_packaged_policies_of_an_installed_wheel(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # An installed wheel: the package folder, with no repo `registries/` above it.
+    package_dir = tmp_path / "site-packages" / "goals"
+    bundled = package_dir / "bundled_registries"
+    bundled.mkdir(parents=True)
+    (bundled / "permissions.yml").write_text(
+        """
+version: 1
+kind: permissions
+permissions:
+  packaged-rule:
+    label: Packaged
+    description: Shipped inside the wheel.
+    match: [delete]
+    decision: deny
+    risk: high
+"""
+    )
+    monkeypatch.setattr(permission_policy, "__file__", str(package_dir / "permission_policy.py"))
+    project = tmp_path / "project"  # no registries/ folder of its own
+
+    assert [p.policy_id for p in load_permission_policies(project)] == ["packaged-rule"]
+
+
+def test_wheel_ships_the_default_permission_policies() -> None:
+    root = Path(__file__).resolve().parents[1]
+    config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    wheel = config["tool"]["hatch"]["build"]["targets"]["wheel"]
+
+    assert wheel["force-include"]["registries/permissions.yml"] == (
+        "goals/bundled_registries/permissions.yml"
+    )

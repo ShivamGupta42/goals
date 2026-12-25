@@ -1,7 +1,14 @@
 import json
 from pathlib import Path
 
-from goals.models import GoalSnapshot, WorktreeLease
+from goals.models import (
+    Evidence,
+    EvidenceArtifact,
+    GoalSnapshot,
+    ToolHealthCheck,
+    Verification,
+    WorktreeLease,
+)
 from goals.portability import (
     build_native_goal_emission,
     build_portable_state,
@@ -160,3 +167,84 @@ def test_emit_native_goal_claude_and_codex(tmp_path: Path) -> None:
     assert not codex.command.startswith("codex ")
     assert not codex.command.strip().startswith('codex "')
     assert codex.command == codex.condition
+
+
+def snapshot_with_check(tmp_path: Path, monkeypatch) -> GoalSnapshot:
+    """A verified check whose output and command hold things that must stay local."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    base = home / "code" / "app"
+    worktree = base / ".goals-worktrees" / "demo"
+    snapshot = snapshot_for(worktree)
+    snapshot.topology.base_repo = str(base)
+    command = (
+        f"cd {worktree} && {worktree}/bin/check --config {base}/shared.toml "
+        f"--key {home}/.keys/demo --other {base}-old/data"
+    )
+    snapshot.phases[0].evidence = Evidence(
+        checks_run=[command],
+        verifications=[
+            Verification(
+                verification_id="V-1",
+                covers="P1.C1",
+                command=command,
+                rationale=f"Read the report in {worktree}.",
+                ran=True,
+                passed=True,
+                output_excerpt=f"API_TOKEN=[REDACTED:secret-value] {home}/private/file",
+                exit_code=0,
+                output_sha256="abc123",
+            )
+        ],
+        artifacts=[EvidenceArtifact(path=f"{worktree}/report.txt", error="not hashable")],
+    )
+    snapshot.tool_health = [
+        ToolHealthCheck(tool="browser", capability="ui", detail=f"Found at {home}/bin/browser.")
+    ]
+    return snapshot
+
+
+def test_export_leaves_out_check_output_and_local_paths(monkeypatch, tmp_path: Path) -> None:
+    snapshot = snapshot_with_check(tmp_path, monkeypatch)
+
+    state = build_portable_state(snapshot)
+    exported = json.dumps(state) + render_goal_markdown(snapshot)
+
+    assert "API_TOKEN" not in exported
+    assert snapshot.topology.worktree_path not in exported
+    assert str(tmp_path / "home") not in exported
+    evidence = state["phases"][0]["evidence"]
+    verification = evidence["verifications"][0]
+    assert "output_excerpt" not in verification
+    assert verification["output_sha256"] == "abc123"
+    # The base repo sits under the home folder and holds the worktree: longest path wins,
+    # and a sibling folder that only shares the start of the name is not the base repo.
+    expected = (
+        "cd . && ./bin/check --config <base-repo>/shared.toml "
+        "--key ~/.keys/demo --other ~/code/app-old/data"
+    )
+    assert verification["command"] == expected
+    assert evidence["checks_run"] == [expected]
+    assert verification["rationale"] == "Read the report in .."
+    assert evidence["artifacts"][0]["path"] == "./report.txt"
+    assert state["tool_health"][0]["detail"] == "Found at ~/bin/browser."
+
+
+def test_export_does_not_change_the_stored_snapshot(monkeypatch, tmp_path: Path) -> None:
+    snapshot = snapshot_with_check(tmp_path, monkeypatch)
+    before = snapshot.model_dump(mode="json")
+
+    build_portable_state(snapshot)
+
+    assert snapshot.model_dump(mode="json") == before
+
+
+def test_export_leaves_commands_alone_for_placeholder_paths(tmp_path: Path) -> None:
+    # A loop design has no real folders: its topology paths are ".".
+    snapshot = snapshot_for(tmp_path)
+    snapshot.topology.base_repo = snapshot.topology.worktree_path = "."
+    snapshot.phases[0].evidence = Evidence(checks_run=["pytest ./tests -k a.b"])
+
+    evidence = build_portable_state(snapshot)["phases"][0]["evidence"]
+
+    assert evidence["checks_run"] == ["pytest ./tests -k a.b"]
