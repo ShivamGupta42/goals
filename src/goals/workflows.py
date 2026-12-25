@@ -361,8 +361,9 @@ def render_view_workflow(report: WorkflowView) -> str:
             f"Portable goal spec: `{report.portable_path}`",
             "",
             "Open the dashboard file in a browser for the user-friendly status page.",
-            "The portable spec (`.goals/`) is sanitized and safe to commit so any",
-            "agent can resume this goal.",
+            "The portable spec (`.goals/`) is meant to be committed so any agent can",
+            "resume this goal. Raw check output is left out and some local folders are",
+            "replaced; commands and notes are as written, so a typed secret is exported.",
         ]
     ) + "\n"
 

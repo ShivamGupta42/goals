@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -277,28 +278,30 @@ def _install_one(src: Path, dest: Path, *, force: bool) -> str:
 def _copy_into_place(src: Path, dest: Path) -> None:
     """Replace ``dest`` with a copy of ``src`` as atomically as practical.
 
-    Copy to a temp sibling, then swap via ``os.replace`` with a backup, so an
-    interruption never leaves ``dest`` half-written or missing. The temp/backup
-    names are dot-prefixed, so a crash leftover is ignored by discovery.
+    Copy to a temp folder, then swap via ``os.replace`` with a backup, so an
+    interruption never leaves ``dest`` half-written. Both sit in a folder made by
+    this call beside ``dest``, so nothing another run or the user put there is
+    removed. Its name is dot-prefixed, so a crash leftover is ignored by discovery.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.goals-tmp"
-    backup = dest.parent / f".{dest.name}.goals-bak"
-    for stale in (tmp, backup):
-        if stale.exists():
-            shutil.rmtree(stale)
-    shutil.copytree(src, tmp)
-    if dest.exists():
-        os.replace(dest, backup)
+    work = Path(tempfile.mkdtemp(prefix=f".{dest.name}.goals-", dir=dest.parent))
+    tmp, backup = work / "new", work / "old"
     try:
-        os.replace(tmp, dest)
-    except OSError:
-        if backup.exists():
-            os.replace(backup, dest)  # roll back to the original
-        raise
+        shutil.copytree(src, tmp)
+        if dest.exists():
+            os.replace(dest, backup)
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if backup.exists():
+                os.replace(backup, dest)  # roll back to the original
+            raise
     finally:
-        if backup.exists():
-            shutil.rmtree(backup)
+        if dest.exists() or not backup.exists():
+            shutil.rmtree(work)
+        else:
+            # The roll back failed too: the backup is the only copy of the original.
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def render_skills_list(skills: list[DiscoveredSkill]) -> str:

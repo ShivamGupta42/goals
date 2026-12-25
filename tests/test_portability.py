@@ -44,7 +44,7 @@ def test_build_portable_state_is_sanitized(tmp_path: Path) -> None:
     payload = json.dumps(state)
     # No local machine path leaks into the committable spec.
     assert str(tmp_path) not in payload
-    assert state["spec_version"] == 2
+    assert state["spec_version"] == 3
     assert state["branch"] == "goal/demo"
     assert state["current_phase"] == "P1"
     assert state["phases"], "phases should be exported"
@@ -80,7 +80,7 @@ def test_export_goal_writes_committable_pair(monkeypatch, tmp_path: Path) -> Non
     assert state_path.exists() and markdown_path.exists()
     assert state_path.parent.name == ".goals"
     parsed = json.loads(state_path.read_text())
-    assert parsed["spec_version"] == 2
+    assert parsed["spec_version"] == 3
     assert result.phase_count == len(snapshot.phases)
 
 
@@ -196,10 +196,17 @@ def snapshot_with_check(tmp_path: Path, monkeypatch) -> GoalSnapshot:
                 output_sha256="abc123",
             )
         ],
-        artifacts=[EvidenceArtifact(path=f"{worktree}/report.txt", error="not hashable")],
+        artifacts=[
+            EvidenceArtifact(path=f"{worktree}/report.txt", error=f"cannot read {home}/x.key")
+        ],
     )
     snapshot.tool_health = [
-        ToolHealthCheck(tool="browser", capability="ui", detail=f"Found at {home}/bin/browser.")
+        ToolHealthCheck(
+            tool="browser",
+            capability="ui",
+            detail=f"Found at {home}/bin/browser.",
+            fallback=f"Run {home}/bin/other instead.",
+        )
     ]
     return snapshot
 
@@ -227,7 +234,9 @@ def test_export_leaves_out_check_output_and_local_paths(monkeypatch, tmp_path: P
     assert evidence["checks_run"] == [expected]
     assert verification["rationale"] == "Read the report in .."
     assert evidence["artifacts"][0]["path"] == "./report.txt"
+    assert evidence["artifacts"][0]["error"] == "cannot read ~/x.key"
     assert state["tool_health"][0]["detail"] == "Found at ~/bin/browser."
+    assert state["tool_health"][0]["fallback"] == "Run ~/bin/other instead."
 
 
 def test_export_does_not_change_the_stored_snapshot(monkeypatch, tmp_path: Path) -> None:
@@ -248,3 +257,10 @@ def test_export_leaves_commands_alone_for_placeholder_paths(tmp_path: Path) -> N
     evidence = build_portable_state(snapshot)["phases"][0]["evidence"]
 
     assert evidence["checks_run"] == ["pytest ./tests -k a.b"]
+
+
+def test_goal_markdown_does_not_promise_the_export_is_secret_free(tmp_path: Path) -> None:
+    text = render_goal_markdown(snapshot_for(tmp_path))
+
+    assert "Safe to commit" not in text
+    assert "a typed secret would be exported" in text

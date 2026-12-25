@@ -72,8 +72,10 @@ Think of it as a **project manager for your AI agent**:
 - You own every file. Nothing is in a database or a server
 
 Everything is in your repo under `.agent-workflow/` (runtime state) and
-`.goals/` (portable export safe to commit). You can read, edit, or delete
-anything by hand.
+`.goals/` (portable export, meant to be committed). The export leaves out raw
+check output and replaces your goal, base repo and home folders in check and tool
+fields; commands and notes are written as recorded, so a secret typed into one
+would be exported. You can read, edit, or delete anything by hand.
 
 ## See also
 

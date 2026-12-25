@@ -15,7 +15,8 @@ SCHEMA_VERSION = 3
 # Version of the portable, vendor-neutral goal-state spec written to `.goals/`.
 # Bumped independently of the internal SCHEMA_VERSION because this is the
 # external contract other agents (Claude Code, Codex, Cursor, ...) read.
-PORTABLE_SPEC_VERSION = 2
+# v3 leaves out raw check output and replaces local paths.
+PORTABLE_SPEC_VERSION = 3
 
 
 def utc_now() -> str:

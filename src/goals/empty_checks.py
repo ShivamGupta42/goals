@@ -23,7 +23,7 @@ The rule is deliberately narrow. It flags only commands built from:
   next part, so ``true || false`` exits 0 (a lone ``&`` in the skipped part ends that).
 
 The last two do not apply when an earlier part could end the command first
-(``set -e``, ``exit 1``).
+(``set -e``, ``exit 1``, also after a lone ``&``).
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
 flagged, unless it ends that way or the shell skips that part. Unknown commands,
@@ -125,20 +125,41 @@ def _can_stop_early(parts: list[_Part]) -> bool:
     (`pytest || exit 1; x || true`), and a failing step while `set -e` is on
     (`set -e; pytest; lint || true`). Only the first word of a part counts, so
     `pytest -k exit || true` is still flagged. `set +e` turns it off again. A step joined
-    to the next by `&&` or `||` does not trigger `set -e`.
+    to the next by `&&` or `||` does not trigger `set -e`. A lone `&` sends the whole
+    `&&` or `||` list before it to the background, where `exit`, `return` and `set` cannot
+    reach the command: in such a part only the words after its last lone `&` count.
     """
-    errexit = False
-    for index, (_, text, _) in enumerate(parts[:-1]):
-        tokens = _tokens(text)
+    errexit = outside = False  # outside: `set -e` as the current `&&` / `||` list began
+    stops = False  # an `exit` or `return` in the current list
+    for index, (separator, text, opaque) in enumerate(parts[:-1]):
+        if separator not in {"&&", "||"}:
+            if stops:
+                return True
+            outside = errexit
+        # `_split` does not cut at a lone `&`, so one part can hold several commands.
+        marks = list(_BACKGROUND.finditer(text)) if opaque else []
+        # An escaped `&` starts nothing. Nor does one whose rest does not parse (it sits in
+        # quotes) or closes more than it opens (it sits in `(...)` or backticks).
+        starts = [text[m.end() :] for m in marks if text[: m.start()][-1:] != "\\"]
+        foreground = next(
+            (
+                rest
+                for rest in reversed(starts)
+                if _tokens(rest) and rest.count(")") <= rest.count("(") and not rest.count("`") % 2
+            ),
+            text,
+        )
+        if foreground != text:
+            errexit, stops = outside, False
+        tokens = _tokens(foreground)
         word = tokens[0] if tokens else ""
         if word == "set":
             errexit = _errexit_after_set(tokens[1:], errexit)
         elif word in {"exit", "return"}:
-            if tokens[1:] != ["0"]:
-                return True
-        elif errexit and parts[index + 1][0] in {";", "\n"} and not _is_trivial(text):
+            stops = stops or tokens[1:] != ["0"]
+        elif errexit and parts[index + 1][0] in {";", "\n"} and not _is_trivial(foreground):
             return True
-    return False
+    return stops
 
 
 def _errexit_after_set(args: list[str], errexit: bool) -> bool:

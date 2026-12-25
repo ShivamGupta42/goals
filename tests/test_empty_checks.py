@@ -685,3 +685,56 @@ def test_flags_a_chain_an_earlier_part_decides(command: str) -> None:
 )
 def test_does_not_flag_a_chain_that_can_still_fail(command: str) -> None:
     assert not is_empty_check(command)
+
+
+@pytest.mark.parametrize("command", ["true & exit 1; true", "true & set -e; pytest; true"])
+def test_an_exit_behind_a_lone_ampersand_is_seen(command: str) -> None:
+    assert not is_empty_check(command)
+
+
+def test_a_background_process_alone_does_not_hide_a_trailing_true() -> None:
+    assert is_empty_check("server & pytest; true")
+
+
+def test_under_set_e_the_step_after_a_lone_ampersand_is_judged() -> None:
+    assert not is_empty_check("set -e; true & pytest; true")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The foreground piece cannot fail.
+        "set -e; pytest & true; true",
+        # A backgrounded `set -e` does not reach the shell that runs the rest.
+        "set -e & pytest; true",
+        # `&` sends the whole `&&` or `||` list before it to the background.
+        "set -e && true & false; true",
+        # A quoted or escaped `&` starts nothing.
+        'set -e; echo "a & b" > out; true',
+        "set -e; echo a \\& b > out; true",
+    ],
+)
+def test_under_set_e_only_a_foreground_step_stops_the_command(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    # A backgrounded `exit`, alone or in an `&&` list, ends only its own subshell.
+    ["exit 1 & true; true", "set -e & pytest; true", "exit 1 && true & true; true"],
+)
+def test_a_backgrounded_piece_cannot_stop_the_command(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "true & exit 1; true",
+        "true & set -e; pytest; true",
+        # This `&` is inside `$(...)`, so the `exit` around it is in the foreground.
+        "exit 1 $(true & echo x); true",
+    ],
+)
+def test_a_foreground_piece_can_stop_the_command(command: str) -> None:
+    assert not is_empty_check(command)
