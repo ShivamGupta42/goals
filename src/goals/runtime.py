@@ -851,6 +851,60 @@ def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | Non
     return run
 
 
+#: The user checkpoint whose "yes" lets a research goal be called a build goal.
+CHANGE_KIND_CHECKPOINT = "change-kind"
+
+
+def _closed_on_the_users_word(checkpoint: dict) -> bool:
+    """A recorded checkpoint closed as passed on the user's reply, or (never in an
+    unattended run) with ``--unverified`` on a host that records none."""
+    return checkpoint.get("status") == "passed" and bool(
+        checkpoint.get("user_message_id")
+        or (checkpoint.get("unverified") and not unattended_run())
+    )
+
+
+def build_relabel_refusal(cwd: Path) -> str:
+    """Why this goal can't be called a build goal without the user, or "".
+
+    A research goal must name the decision its answer supports; switching it to build
+    would drop that rule, so only the user's yes, given to a question asked since the goal
+    last became research, allows it.
+    """
+    snapshot = load_active_snapshot(cwd)
+    asked_as_research = snapshot.kind == "research" or (
+        bool(snapshot.decision_at_stake.strip()) and not snapshot.kind_recorded
+    )
+    if not asked_as_research:
+        return ""
+    asked_at, asked, agreed = "", False, False
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.event_type == EventType.DECISION_AT_STAKE_RECORDED or (
+            event.event_type == EventType.GOAL_KIND_RECORDED
+            and event.payload.get("kind") == "research"
+        ):
+            asked = agreed = False  # an earlier yes was about an earlier state
+        if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
+            continue
+        checkpoint = event.payload.get("checkpoint") or {}
+        if checkpoint.get("checkpoint_id") != CHANGE_KIND_CHECKPOINT:
+            continue
+        if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
+            asked, asked_at = True, checkpoint["asked_at"]
+        agreed = asked and _closed_on_the_users_word(checkpoint)
+    if agreed:
+        return ""
+    phase_id = snapshot.current_phase or snapshot.phases[0].phase_id
+    record = f"goals checkpoint record {phase_id} {CHANGE_KIND_CHECKPOINT}"
+    return (
+        "This goal asks for an answer (it was recorded as research, or names a decision), so "
+        "calling it a build goal would drop the rule that the answer names its decision. Only "
+        f"the user can change that: run `{record} --kind approval --status needs_user --title "
+        '"Treat this as a build goal?"`, ask them and end your turn; on their yes run '
+        f"`{record} --status passed`, then `goals assess kind build` again."
+    )
+
+
 def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]:
     """The skipped checks the user agreed to finish without.
 
@@ -881,10 +935,7 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]
             continue
         if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
             asked, asked_at = listed, checkpoint["asked_at"]
-        if checkpoint.get("status") == "passed" and (
-            checkpoint.get("user_message_id")
-            or (checkpoint.get("unverified") and not unattended_run())
-        ):
+        if _closed_on_the_users_word(checkpoint):
             agreed |= asked
     return agreed
 

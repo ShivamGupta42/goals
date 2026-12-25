@@ -140,9 +140,9 @@ The phase passes only when the list is empty.
 | `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
 | `not_rechecked` | the last phase's review or accept: checks were not run again (the time cap, or they only read the goal's state) and you have not accepted that |
 
-`review_phase` can add three findings about the goal itself, not its evidence:
-`no_decision`, `no_budget` and `precondition_failed` (see
-[goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These three
+`review_phase` can add four findings about the goal itself, not its evidence:
+`no_kind`, `no_decision`, `no_budget` and `precondition_failed` (see
+[goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These four,
 `stale_proof` and `not_rechecked` are saved under `added_findings`, not `findings`: an older
 Goals refuses a type it does not know there, but drops a field it does not know.
 

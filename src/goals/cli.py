@@ -130,6 +130,7 @@ from goals.simulate import render_simulation_report, run_simulations
 from goals.runtime import (
     active_goal_dir,
     append_event,
+    build_relabel_refusal,
     claim_worktree,
     create_goal,
     emit_architecture,
@@ -2170,13 +2171,17 @@ def _record_goal_setting(event_type: EventType, payload: dict) -> GoalSnapshot:
 def assess_kind(
     kind: str = typer.Argument(
         ...,
-        help="research (the goal asks for an answer, review or evaluation) or build (the default).",
+        help="research (the goal asks for an answer, review or evaluation) or build.",
     ),
 ) -> None:
     """Say whether the goal asks for an answer or for a built thing."""
 
     def run():
         chosen = _validate_choice(kind, {"research", "build"}, "kind")
+        if chosen == "build":
+            refusal = build_relabel_refusal(Path.cwd())
+            if refusal:
+                raise GoalsError(refusal)
         snapshot = _record_goal_setting(EventType.GOAL_KIND_RECORDED, {"kind": chosen})
         typer.echo(f"Recorded goal kind: {chosen}")
         if chosen == "research" and not snapshot.decision_at_stake:

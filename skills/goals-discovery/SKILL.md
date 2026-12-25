@@ -64,10 +64,11 @@ wait", not screens. Record each in their words, with how it is proven:
 Never bind a property to P1: nothing is built yet to check. On a custom loop, use
 its build phase. Pains and properties stay on this goal.
 
-**Answer or thing?** When the goal asks for an answer, review or evaluation
-rather than a built thing, record that, and the decision that changes with the
+**Answer or thing?** Say which every goal is; from P2 on a new goal cannot pass
+review without it. A built thing is `goals assess kind build`. When it asks for an
+answer, review or evaluation, record that and the decision that changes with the
 answer. Ask which decision; do not guess it. From P2 on, a research goal cannot
-pass review without one:
+pass review without one, and only the user can turn it back into a build goal:
 
 ```bash
 goals assess kind research

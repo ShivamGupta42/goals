@@ -36,10 +36,11 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    goal's dashboard.
    **Answer or thing, and the limit.** For a goal that asks for an answer, review
    or evaluation, record `goals assess kind research` and `goals assess decision
-   "<the decision that changes with the answer>"`. For every goal, agree a limit
-   with the user and record it: `goals assess budget --tokens <n> --hours <h>
-   --finish "<condition>"`. From P2 on, the review refuses a new goal without it,
-   even when phase one was skipped.
+   "<the decision that changes with the answer>"`; for a built thing, record
+   `goals assess kind build`. For every goal, agree a limit with the user and
+   record it: `goals assess budget --tokens <n> --hours <h> --finish
+   "<condition>"`. From P2 on, the review refuses a new goal without its kind and
+   limit, even when phase one was skipped.
    **Something missing?** If something the goal needs is missing (a file, data,
    access), record it before you answer, with a summary that names it:
    `goals checkpoint record <PHASE> <id> --status needs_user --needs-user --summary "<what is missing>"`.

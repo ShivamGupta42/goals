@@ -20,7 +20,7 @@ cheaper to fix a misunderstanding now than after it's built.
 3. Capture it durably as you go, exactly as SKILL.md shows. If the goal asks for
    an answer, review or evaluation rather than a built thing, record
    `goals assess kind research` and `goals assess decision "<the decision that
-   changes with the answer>"`. Before anything is built, record the limit the user
+   changes with the answer>"`; otherwise `goals assess kind build`. Before anything is built, record the limit the user
    agrees to: `goals assess budget --tokens <n> --hours <h> --finish "<condition>"`
    (a new goal cannot pass the P2 review without it). Record pain points via
    `goals assess pain`; each desired property via `goals assess want` with how it's

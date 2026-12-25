@@ -29,6 +29,7 @@ _FACT_CATEGORY: dict[GateFactType, GateFindingCategory] = {
     GateFactType.NO_BUDGET: GateFindingCategory.GAP,
     GateFactType.PRECONDITION_FAILED: GateFindingCategory.GAP,
     GateFactType.NOT_RECHECKED: GateFindingCategory.VERIFICATION_MISS,
+    GateFactType.NO_KIND: GateFindingCategory.GAP,
 }
 
 # Most concrete/actionable first: a BUG (a check demonstrably failed) outranks a GAP

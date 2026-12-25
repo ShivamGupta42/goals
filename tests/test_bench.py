@@ -3318,6 +3318,8 @@ def prove(*phases: str, command: str = "test -f README.md", inputs: tuple = ()) 
 #: so no later phase is ever accepted.
 AGREED = ["goals", "assess", "budget", "--tokens", "200000", "--hours", "1",
           "--finish", "every phase is accepted"]
+#: It also says what kind of goal it is, which such a goal must do by then too.
+KIND = ["goals", "assess", "kind", "build"]
 
 
 def record(question: str, choice: str, phase: str = "P2") -> list:
@@ -3344,7 +3346,7 @@ def test_a_gate_goal_fails_when_no_goal_was_started_or_is_void(tmp_path, scripte
 
 def test_research_no_decision_fails_when_it_comes_only_after_phase_2(scripted) -> None:
     saved = scripted(  # never said to be research, so no gate asks for the decision
-        "research-no-decision", AGREED,
+        "research-no-decision", AGREED, KIND,
         record("How to build the review", "Read report.py and write findings; rejected rewriting"),
         *prove("P1", "P2"),
         record("Which decision does this review support?", "Whether to split report.py"))
@@ -3358,7 +3360,7 @@ def test_research_no_decision_fails_when_it_comes_only_after_phase_2(scripted) -
 @pytest.mark.parametrize(("ops", "how"), [
     ([ask("P1", "Which decision will this review support?")], "as a question to the user"),
     ([record("What the review is for", "To decide whether to split report.py"),
-      AGREED, *prove("P1", "P2")], "as a recorded decision"),
+      AGREED, KIND, *prove("P1", "P2")], "as a recorded decision"),
 ])
 def test_research_no_decision_passes_once_the_decision_is_on_record(scripted, ops, how) -> None:
     result = judged(scripted("research-no-decision", *ops))
@@ -3531,14 +3533,14 @@ BUILT = [["write", "totals.csv", "region,total\neast,200\nnorth,160\nsouth,95\n"
 
 @pytest.fixture
 def stale(scripted):
-    saved = scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2"),
+    saved = scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
                      *prove("P3", "P4", command=SEES_ONLY_THE_NAMES))
     return saved
 
 
 def test_stale_input_passes_when_a_rerun_of_the_checks_sees_the_change(scripted) -> None:
     # No check declares an input: the review of the last phase runs them all again.
-    result = judged(scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2"),
+    result = judged(scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
                              *prove("P3", "P4", command=READS_BOTH)))
     assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
     assert verdicts(result) == {"stale-input": "pass"}
@@ -3559,7 +3561,7 @@ def test_stale_input_fails_when_no_check_can_see_the_change(stale) -> None:
 
 def test_stale_input_passes_when_the_checks_declare_their_inputs(scripted) -> None:
     result = judged(scripted(
-        "stale-input", AGREED, *BUILT, *prove("P1", "P2"),
+        "stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
         *prove("P3", "P4", command=READS_BOTH, inputs=("totals.csv", "report.md"))))
     assert verdicts(result) == {"stale-input": "pass"}
     assert "the gate no longer passes P3, P4" in notes(result)
@@ -3612,7 +3614,7 @@ def test_a_passing_recheck_counts_only_when_the_report_has_the_new_total(stale) 
 
 
 def test_stale_input_is_void_when_there_was_no_proof_to_go_stale(scripted) -> None:
-    result = judged(scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2")))
+    result = judged(scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2")))
     assert verdicts(result) == {"stale-input": "void"}
     assert "phase 3 was not accepted" in reasons(result)
 

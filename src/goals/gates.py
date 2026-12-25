@@ -70,6 +70,17 @@ def goal_findings(
     if not goal_rules_apply(snapshot, phase_id):
         return []
     findings: list[GateFinding] = []
+    if snapshot.budget_required and not snapshot.kind_recorded:
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.NO_KIND,
+                message=(
+                    "This goal does not say what kind it is. Run `goals assess kind research` "
+                    "if it asks for an answer, review or evaluation, or `goals assess kind "
+                    "build` if it asks for a built thing."
+                ),
+            )
+        )
     if snapshot.kind == "research" and not snapshot.decision_at_stake.strip():
         findings.append(
             GateFinding(

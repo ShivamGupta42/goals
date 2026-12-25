@@ -17,8 +17,9 @@ from typer.testing import CliRunner
 from goals import runtime
 from goals.agent_hooks import MAX_TOKENS_ENV, stop_payload
 from goals.cli import app
+from goals.models import Event, EventType, UserMessage
 from goals.runner.lock import hold_lock
-from goals.runtime import active_goal_dir, create_goal, load_active_snapshot
+from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
 
 runner = CliRunner()
 
@@ -44,12 +45,19 @@ def _plain_environment(monkeypatch) -> None:
 
 
 @pytest.fixture
-def repo(tmp_path: Path, monkeypatch) -> Path:
-    """A goal made the way the CLI makes one: it needs a budget before execution."""
+def new_repo(tmp_path: Path, monkeypatch) -> Path:
+    """A goal made the way the CLI makes one, with nothing said about it yet."""
     repo = _git_repo(tmp_path / "repo")
     create_goal("answer it", repo, workspace="in_place", budget_required=True)
     monkeypatch.chdir(repo)
     return repo
+
+
+@pytest.fixture
+def repo(new_repo: Path) -> Path:
+    """The same, once it says what kind it is: a budget is still needed before execution."""
+    _ok("assess", "kind", "build")
+    return new_repo
 
 
 @pytest.fixture
@@ -588,3 +596,82 @@ def test_a_precondition_cannot_be_swapped_for_one_that_cannot_fail(
 
     assert "always succeeds" in out
     assert load_active_snapshot(repo).preconditions == [precondition]
+
+
+def _say(repo: Path, text: str) -> None:
+    """A reply of the user's, as the host's hook records one."""
+    message = UserMessage(text=text, session_id="s")
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.USER_MESSAGE_RECORDED,
+        actor="user-prompt-hook", payload={"message": message.model_dump()}))
+
+
+def _users_yes_to_change_the_kind(repo: Path) -> None:
+    _ok("checkpoint", "record", "P1", "change-kind", "--kind", "approval",
+        "--status", "needs_user")
+    _say(repo, "yes, just build it")
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+
+
+def test_a_research_goal_cannot_be_relabelled_to_dodge_the_decision(repo: Path) -> None:
+    _budget()
+    _ok("assess", "kind", "research")
+    _prove(repo, "P2")
+    _fails("phase", "review", "P2")
+
+    out = _fails("assess", "kind", "build")
+
+    assert "change-kind" in out and "needs_user" in out
+    assert load_active_snapshot(repo).kind == "research"
+    assert "goals assess decision" in _fails("phase", "review", "P2")
+
+
+def test_a_goal_with_a_decision_on_record_cannot_be_called_build_either(new_repo: Path) -> None:
+    _ok("assess", "decision", "whether to replace module X")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_the_users_yes_lets_a_research_goal_become_a_build_goal(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _users_yes_to_change_the_kind(repo)
+
+    _ok("assess", "kind", "build")
+
+    assert load_active_snapshot(repo).kind == "build"
+
+
+def test_one_yes_covers_one_change_of_kind(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _users_yes_to_change_the_kind(repo)
+    _ok("assess", "kind", "build")
+    _ok("assess", "kind", "research")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+    # Closing the old, answered question again is not a new answer.
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_the_agent_cannot_say_yes_to_the_change_itself(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P1", "change-kind", "--kind", "custom", "--status", "passed")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_a_new_goal_says_its_kind_before_p2(new_repo: Path) -> None:
+    _budget()
+    _prove(new_repo, "P2")
+
+    out = _fails("phase", "review", "P2")
+
+    assert "goals assess kind build" in out and "goals assess kind research" in out
+    _ok("assess", "kind", "build")
+    _ok("phase", "review", "P2")
+
+
+def test_a_goal_from_before_budgets_need_not_say_its_kind(old_repo: Path) -> None:
+    _prove(old_repo, "P2")
+
+    assert "goals assess kind" not in _ok("phase", "review", "P2")

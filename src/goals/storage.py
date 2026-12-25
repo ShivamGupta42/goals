@@ -448,6 +448,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                     snapshot.source_claims.append(claim)
         elif event.event_type == EventType.GOAL_KIND_RECORDED:
             snapshot.kind = payload["kind"]
+            snapshot.kind_recorded = True
         elif event.event_type == EventType.DECISION_AT_STAKE_RECORDED:
             snapshot.decision_at_stake = payload["decision"]
         elif event.event_type == EventType.BUDGET_RECORDED:

@@ -68,6 +68,7 @@ class GateFactType(StrEnum):
     NO_BUDGET = "no_budget"
     PRECONDITION_FAILED = "precondition_failed"
     NOT_RECHECKED = "not_rechecked"
+    NO_KIND = "no_kind"
 
 
 class GateFindingCategory(StrEnum):
@@ -418,6 +419,7 @@ _ADDED_FACTS = frozenset(
         GateFactType.NO_BUDGET,
         GateFactType.PRECONDITION_FAILED,
         GateFactType.NOT_RECHECKED,
+        GateFactType.NO_KIND,
     }
 )
 
@@ -1361,6 +1363,8 @@ class GoalSnapshot(BaseModel):
     autonomy: Literal["careful", "standard", "fast", "swarm"] = "standard"
     # A research goal asks for an answer, review or evaluation; a build goal for a thing.
     kind: Literal["research", "build"] = "build"
+    # True once `goals assess kind` has said which; a new goal must say before Execute.
+    kind_recorded: bool = False
     # The decision that changes with the answer (research goals).
     decision_at_stake: str = ""
     budget: GoalBudget | None = None

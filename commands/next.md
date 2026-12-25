@@ -21,7 +21,8 @@ Advance the active Goals goal.
    --phase <PHASE>` for each, and `goals assess breakdown --file breakdown.json`.
    Keep each `statement` plain enough for a high-school reader. In a research
    goal, give each `--subproblem` an `--adds "<what is new>"`. Before the P2
-   review, a new goal needs `goals assess budget --tokens <n> --hours <h> --finish
+   review, a new goal needs `goals assess kind build` (or `research`) and
+   `goals assess budget --tokens <n> --hours <h> --finish
    "<condition>"`; when data or a tool may be missing, add
    `goals assess precondition "<command>" --for "<question>"`. A check that reads
    a file can record it: `goals phase verify <PHASE> --input <path>`, so a later
