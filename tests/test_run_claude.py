@@ -498,8 +498,9 @@ def session_result(records: list[dict], state: str, **changes) -> claude.Session
 def test_how_a_session_ended_becomes_the_steps_outcome(name: str, records: list[dict],
                                                        session_state: str,
                                                        expected: tuple) -> None:
-    outcome = step_outcome(session_result(records, session_state), PLUGIN)
+    outcome = step_outcome(session_result(records, session_state, left_running=4242), PLUGIN)
     assert (outcome.state, outcome.cost_usd, outcome.tokens) == expected
+    assert outcome.left_running == 4242  # whatever else the record says
     assert outcome.seconds == 12.5
     assert isinstance(outcome.detail, str) and outcome.detail
 
@@ -636,14 +637,15 @@ GROWTH = [
 def test_a_resumed_session_is_charged_what_its_totals_grew_by(
         tmp_path: Path, monkeypatch, name: str, records: list[dict], session_state: str,
         prior: tuple, expected: tuple) -> None:
-    monkeypatch.setattr(claude, "run_session",
-                        lambda session: session_result(records, session_state))
+    monkeypatch.setattr(claude, "run_session", lambda session: session_result(
+        records, session_state, left_running=4242))
     request = step_request(tmp_path, resume_session_id=SESSION, prior_usd=prior[0],
                            prior_tokens=prior[1])
     outcome = agent_for(tmp_path, tmp_path / "bin" / "claude", plugin_dir=PLUGIN)(request)
     cost, tokens = expected
     assert outcome.cost_usd == (cost if cost is None else pytest.approx(cost))
     assert outcome.tokens == tokens
+    assert outcome.left_running == 4242
 
 
 def test_a_fresh_step_is_charged_the_totals_as_reported(tmp_path: Path, monkeypatch) -> None:

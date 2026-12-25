@@ -313,7 +313,8 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
     else:
         state, detail = step_state(ended.state), ended.detail
     return StepOutcome(state=state, cost_usd=cost, tokens=tokens, seconds=ended.seconds,
-                       session_id=session_id, detail=detail or ended.state)
+                       session_id=session_id, detail=detail or ended.state,
+                       left_running=ended.left_running)
 
 
 def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,

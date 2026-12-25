@@ -586,6 +586,13 @@ def test_an_agent_that_raises_ends_the_run_and_its_step_is_charged_at_the_next_s
         2.0, ["interrupted"])
 
 
+def test_the_group_a_step_left_running_is_saved_with_the_step(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    left = StepOutcome(state="error", cost_usd=0.1, tokens=1, seconds=1.0, left_running=4242)
+    run(folder, lambda request: left)
+    assert [r.left_running for r in load_ledger(ledger_file(folder)).records] == [4242]
+
+
 def test_an_agent_that_returns_no_outcome_is_treated_like_one_that_raised(tmp_path: Path) -> None:
     folder = project(tmp_path)
     result = run(folder, lambda request: None)
@@ -605,6 +612,8 @@ BAD_OUTCOMES = [
     ("tokens that are a bool", {"tokens": True}, "tokens"),
     ("a cost too big for any number", {"cost_usd": 10**400}, "cost_usd"),
     ("seconds too big for any number", {"seconds": 10**400}, "seconds"),
+    ("a group that is text", {"left_running": "4242"}, "left_running"),
+    ("a group too big for any number", {"left_running": 10**400}, "left_running"),
 ]
 
 

@@ -245,7 +245,8 @@ These rules match the command as it is typed. `/bin/rm -rf`, `rm -r -v -f`, or t
 same thing done from a Python script, gets through.
 
 A check command that Goals runs for a session is held to the same list of commands, also
-as typed. Such a check is not run: it is recorded as refused and proves nothing.
+as typed, and one that cannot be read as plain commands is refused too. Such a check is
+not run: it is recorded as refused and proves nothing.
 
 **Allow more with `--allow`,** once per rule, in Claude Code's rule format:
 
@@ -472,7 +473,8 @@ Why: a run that is killed hard (with `kill -9`, say) can leave its session runni
 Every start first looks for such a session and stops it. When the pid record that names
 the session (`session.pid`, in the step's folder under `runs/`) is damaged, or the
 process it names cannot be checked, the run does not guess. It stops and asks you.
-Nothing is charged.
+Nothing is charged. It asks too when you interrupted a run while processes of its
+session could not be stopped, and they still run: that step's pid record was kept.
 
 What to do: the message names the step and says what could not be checked, and the
 process group when it knows one. Look for a Claude Code session from that step that
@@ -536,7 +538,7 @@ Also:
   the processes still in the session's process group. A process that the session moved
   into a session of its own (a daemon) is not in that group, so it keeps running. A
   process the run may not signal also keeps running, and the run's report and `--status`
-  then name the group and the command to stop it.
+  then name its group, for you to look at and stop what belongs to the session.
 - **A secret file that git ignores is still readable by a session.** The secrets check
   only refuses untracked files with secret-looking names. Adding a file to `.gitignore`
   says you accept the risk. It does not hide the file.

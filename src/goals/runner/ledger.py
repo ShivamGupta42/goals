@@ -86,6 +86,7 @@ class StepRecord:
     tokens: int | None = None
     seconds: float | None = None
     detail: str | None = None
+    left_running: int | None = None  # a process group the step could not stop
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ def close_step(
     seconds: float | None,
     session_id: str | None = None,
     detail: str | None = None,
+    left_running: int | None = None,
 ) -> Ledger:
     """Close the open step and add what it used to the run's totals.
 
@@ -189,7 +191,8 @@ def close_step(
     else:
         seconds = None if ledger.caps.step_minutes is None else ledger.caps.step_minutes * 60.0
     closed = replace(step, result=result, cost_usd=cost, tokens=used, seconds=seconds,
-                     session_id=session_id or step.session_id, detail=detail)
+                     session_id=session_id or step.session_id, detail=detail,
+                     left_running=left_running)
     return replace(
         ledger,
         spent_usd=ledger.spent_usd + (cost or 0.0),
@@ -253,6 +256,8 @@ def from_json(text: str) -> Ledger:
     which this module cannot read); the step records must be numbered 1 to n, match
     `steps`, and be closed except the last; and every record needs an allotment for
     each money or token cap. So a damaged file never loads as a fresh or looser ledger.
+    The one key that may be absent is a record's `left_running`, which ledgers written
+    before it was added do not have; it bounds nothing.
     """
     data = json.loads(text)
     _exact_keys("ledger", data, Ledger)
@@ -260,6 +265,8 @@ def from_json(text: str) -> Ledger:
     if not isinstance(data["records"], list):
         raise ValueError("not a run ledger: records is not a list")
     for record in data["records"]:
+        if isinstance(record, dict):
+            record.setdefault("left_running", None)
         _exact_keys("step record", record, StepRecord)
     try:
         caps = Caps(**data.pop("caps"))

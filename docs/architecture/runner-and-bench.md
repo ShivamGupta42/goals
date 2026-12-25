@@ -105,8 +105,8 @@ own checkout even when another `goals` is installed.
 | Request | `SessionRequest` | prompt, folder, model (None: no `--model`), plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note; for an unattended run also a session id, denied tools, a stop check with its poll interval, and a pid file |
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
-| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
-| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once the session has ended and what it left in its group has been stopped; also removed when something there could not be stopped, which the result's `detail` then names by process group; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
+| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed (see the next row for the one exception), and then the interrupt is raised |
+| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once the session has ended and what it left in its group has been stopped; also removed when something there could not be stopped, which the result's `left_running` then names by process group. Kept only when an interrupt is going up and the group still has processes, so the next start refuses and names the group; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error (the result record's subtype and API status, then the first line of its own `result` text, flattened and cut to 200 characters, so "Not logged in" shows in the run's reason); the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
@@ -119,7 +119,8 @@ count; no defaults, at least a money or a token cap is required, and an
 active-hours cap needs minutes per step too) and its
 ledger: spend, active time, step and stall counts, failed reviews per phase,
 session ids, where the run began in the goal's log, why it last ended, and one
-record per step. A step is recorded as started before its
+record per step. A record's `left_running` is the process group that step could not
+stop, or null; it is the one key a ledger from before it was added may lack. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
 allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one
@@ -294,7 +295,7 @@ another run holds the lock or it was lost, a save fails, the clock or the sessio
 source gives anything but a non-empty text (the clock is checked before the lock is
 taken), or the agent raises or returns something that is not a good step outcome:
 text for its state, text or nothing for its session id and detail, a whole number or
-nothing for its tokens, and no figure too big to use. An agent that fails like that
+nothing for its tokens and `left_running`, and no figure too big to use. An agent that fails like that
 leaves its step open, and the next start charges it its whole allotment, never also
 what a bad outcome said. If the lock cannot be given back, the run ends with exit 5
 too; the reason gives the run's own reason and the error, and the saved ledger keeps
@@ -749,8 +750,8 @@ file in the goal's `runs/` folder and says what that does: the run holding the l
 stops its session within a few seconds and ends with exit 130 (the stopped step is
 charged its whole allotment), or, with no run going, the next start stops at once.
 **`--status`** prints each run (or the one named): steps, spend against the cap,
-tokens when capped, active time, a step that left processes running (their group and the
-command to stop them), why it last ended, an open step, where the ledger is;
+tokens when capped, active time, a step that left processes running (by the group number
+alone, asking you to look at it; no command), why it last ended, an open step, where the ledger is;
 what all runs on the goal spent against their caps; then who holds the lock (pid, host,
 since when) and whether a stop file is there. It reads only, and never takes the lock.
 

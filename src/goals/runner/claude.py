@@ -7,8 +7,8 @@ process group, with its record saved to `log_path` as it goes (stderr beside it,
 with the suffix `.stderr`). When the clock runs out, the session and every
 process it started are stopped: SIGTERM, then SIGKILL. So is whatever a session
 that ended by itself left running in its group. An interrupt that arrives while a
-session is being stopped waits until it is gone (see `stop_group`). Processes that
-could not be stopped are named in the result's `detail`, with their group id.
+session is being stopped waits until it is gone (see `stop_group`). When processes
+could not be stopped, the result's `left_running` names their group.
 
 Two things only an unattended run asks for (the bench asks for neither):
 
@@ -19,8 +19,10 @@ Two things only an unattended run asks for (the bench asks for neither):
   time as `ps` prints it, and the session id it was started with (`session_id`, or for
   a resumed session the id it resumes, `resume_id`). It is written
   (through a temp file and a rename) before the wait, and removed once the session has
-  ended. A runner that is killed hard leaves it behind, and `stop_leftover` stops that
-  session from it later. With no start time to record, the session is stopped at once.
+  ended, unless an interrupt is going up and processes are still in the group: the step
+  stays open then, and the file names them. A runner that is killed hard leaves it behind,
+  and `stop_leftover` stops that session from it later. With no start time to record, the
+  session is stopped at once.
 
 Standard library only, and no import from the rest of `goals`: the test bench
 loads this file by its path, so that it always runs the copy in its own checkout.
@@ -61,10 +63,6 @@ USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens"
                   "cache_read_input_tokens")
 MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
                         "cacheReadInputTokens")
-
-#: Starts the note in a result's `detail` on processes of the session that could not be
-#: stopped. The run's report looks for it (`goals.run_command.ledger_lines`).
-LEFT_RUNNING = "processes the session started are still running"
 
 #: The most characters `session_ending` puts in its error for each of a result record's
 #: subtype, API status and own `result` text, the "..." that marks a cut included.
@@ -110,6 +108,7 @@ class SessionResult:
     seconds: float = 0.0
     detail: str | None = None
     ending: dict = field(default_factory=dict)  # everything `session_ending` read from the record
+    left_running: int | None = None  # a process group that still had processes after the stop
 
 
 def build_command(req: SessionRequest) -> list[str]:
@@ -349,6 +348,7 @@ def run_session(req: SessionRequest) -> SessionResult:
                          f"got {req.poll_seconds!r}")
     started = time.monotonic()
     timed_out = stopped = False
+    interrupted = left_running = None
     with open(req.log_path, "wb") as out, open(req.log_path.with_suffix(".stderr"), "wb") as err:
         proc = subprocess.Popen(
             build_command(req), cwd=req.cwd, env=req.env, stdin=subprocess.DEVNULL,
@@ -364,9 +364,11 @@ def run_session(req: SessionRequest) -> SessionResult:
                 stopped = _wait_unless_stopped(proc, req, started + max(req.timeout_seconds, 0.1))
         except subprocess.TimeoutExpired:
             timed_out = True
+        except KeyboardInterrupt as exc:  # goes on up once the session is stopped
+            interrupted = exc
+            raise
         finally:  # the clock ran out, a stop was asked for, the runner itself was interrupted,
             # or the session ended by itself, perhaps leaving processes in its group
-            interrupted = None
             running = proc.poll() is None
             # While any member lives the OS keeps the group id reserved, so members found
             # right after the session ended are its own leftovers. POSIX only (`os.killpg`).
@@ -378,7 +380,10 @@ def run_session(req: SessionRequest) -> SessionResult:
                                STOP_SIGNALS if running and stopped else CLOCK_SIGNALS)
                 except KeyboardInterrupt as exc:  # raised only once the session has ended
                     interrupted = exc
-            if req.pid_path is not None:  # not reached if stopping it failed: it may still run
+            left_running = proc.pid if _outlives_the_stop(proc.pid) else None
+            # Not reached if stopping it failed: it may still run. Kept too when an interrupt
+            # leaves processes behind: the step stays open, and the next start reads the file.
+            if req.pid_path is not None and not (interrupted and left_running):
                 req.pid_path.unlink(missing_ok=True)
             if interrupted is not None:
                 raise interrupted
@@ -400,17 +405,21 @@ def run_session(req: SessionRequest) -> SessionResult:
         state, detail = "error", f"ended without a result record (exit code {code})"
     else:
         state, detail = "finished", end["ended"]
-    # Only the run writes that phrase: a session's error text could hold it, with a command.
-    detail = (detail or state).replace(LEFT_RUNNING, "(removed)")
-    if os.name == "posix":
-        try:  # a process just sent SIGKILL may take a moment to go
-            _Leftovers(proc.pid).wait(1)
-        except subprocess.TimeoutExpired:
-            detail += (f"; {LEFT_RUNNING} in process group {proc.pid}: "
-                       f"stop them with kill -- -{proc.pid}")
     return SessionResult(state=state, session_id=end["session_id"], cost_usd=end["cost_usd"],
                          models_used=end["models_used"], exit_code=code, seconds=seconds,
-                         detail=detail, ending=end)
+                         detail=detail, ending=end, left_running=left_running)
+
+
+def _outlives_the_stop(pgid: int) -> bool:
+    """Whether the group still has processes, after up to 1 s for those just sent SIGKILL
+    to go. POSIX only: elsewhere there is no group to look at."""
+    if os.name != "posix":
+        return False
+    try:
+        _Leftovers(pgid).wait(1)
+    except subprocess.TimeoutExpired:
+        return True
+    return False
 
 
 def _above_zero(value: object) -> bool:

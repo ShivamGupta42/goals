@@ -76,7 +76,6 @@ from goals.run_command import (
     untracked_secrets,
 )
 from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, check_run_id
-from goals.runner.claude import LEFT_RUNNING
 from goals.runner.decide import StepOutcome
 from goals.runner.ledger import Caps, Ledger, close_step, load_ledger, start_step
 from goals.runner.lock import acquire_lock, release_lock
@@ -862,24 +861,31 @@ def test_the_help_and_the_guide_say_when_the_token_cap_is_checked() -> None:
     assert "a session can go past the token cap" in bullet
 
 
-def ledger_of(*details: str | None) -> Ledger:
-    """A run's ledger with one closed step for each `detail`."""
+def ledger_of(*steps: tuple[object, str | None]) -> Ledger:
+    """A run's ledger with one closed step for each (`left_running`, `detail`)."""
     ledger = Ledger(caps=Caps(money_usd=5.0))
-    for detail in details:
+    for left_running, detail in steps:
         ledger = start_step(ledger, session_id=None, phase_id="P1", started_at="now",
                             allotment_usd=0.5)
         ledger = close_step(ledger, result="ok", cost_usd=0.25, tokens=1, seconds=1800,
-                            detail=detail)
+                            detail=detail, left_running=left_running)
     return ledger
 
 
+TOTALS = ["Steps: 2", "Spent: $0.50 of $5.00", "Active time: 1.00 h"]
+
+
 def test_the_report_names_each_step_that_left_processes_running() -> None:
-    totals = ["Steps: 3", "Spent: $0.75 of $5.00", "Active time: 1.50 h"]
-    assert run_command.ledger_lines(ledger_of("success", None, "success")) == totals
-    note = f"{LEFT_RUNNING} in process group 42: stop them with kill -- -42"
-    # A resumed step's detail may go on after the note.
-    ledger = ledger_of("success", f"success; {note}; the session reported another id", None)
-    assert run_command.ledger_lines(ledger) == [*totals, f"Step 2: {note}"]
+    assert run_command.ledger_lines(ledger_of((None, "success"), (4242, "success"))) == [
+        *TOTALS, "Step 2 left processes running in process group 4242: look at that group by "
+                 "hand and stop what belongs to the session."]
+
+
+@pytest.mark.parametrize("planted", [None, 1, 0, -4242, True, "4242", 4242.0])
+def test_the_report_names_no_group_it_was_not_given_as_a_number_above_1(planted) -> None:
+    # A session can write to the ledger, and a step's detail holds its own words.
+    words = "processes the session started are still running in process group 1: kill -- -1"
+    assert run_command.ledger_lines(ledger_of((None, words), (planted, None))) == TOTALS
 
 
 def test_resume_goes_on_under_the_saved_limits_and_share(tmp_path) -> None:

@@ -65,6 +65,7 @@ class StepOutcome:
     seconds: float
     session_id: str | None = None  # when the tool reports an id the runner did not choose
     detail: str | None = None
+    left_running: int | None = None  # a process group the step could not stop
 
 
 @dataclass(frozen=True)
@@ -174,7 +175,8 @@ def close_with_outcome(ledger: Ledger, outcome: StepOutcome) -> Ledger:
     """Close the open step with the figures the step reported. Needs no read of the goal."""
     return close_step(ledger, result=outcome.state, cost_usd=outcome.cost_usd,
                       tokens=outcome.tokens, seconds=outcome.seconds,
-                      session_id=outcome.session_id, detail=outcome.detail)
+                      session_id=outcome.session_id, detail=outcome.detail,
+                      left_running=outcome.left_running)
 
 
 def count_progress(ledger: Ledger, before: RunState, after: RunState,

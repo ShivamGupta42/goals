@@ -651,6 +651,18 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     assert (load_ledger(path).log_start, load_ledger(path).stop_reason) == (7, "stopped by you")
 
 
+def test_the_group_a_step_left_running_is_saved_and_read_back() -> None:
+    ledger = one_step(Ledger(caps=FAR), state(), state(), outcome(left_running=4242))
+    assert [record.left_running for record in from_json(to_json(ledger)).records] == [4242]
+
+
+def test_a_ledger_written_before_steps_named_a_left_group_still_loads() -> None:
+    data = json.loads(to_json(a_run()))
+    for record in data["records"]:
+        del record["left_running"]
+    assert from_json(json.dumps(data)) == a_run()
+
+
 def test_a_new_ledger_begins_at_the_start_of_the_log() -> None:
     assert Ledger(caps=Caps(money_usd=5.0)).log_start == 0
 

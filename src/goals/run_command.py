@@ -73,7 +73,7 @@ from goals.run_loop import (
     run_loop,
 )
 from goals.run_state import find_goal, one_line, open_questions, other_asks, reply_route
-from goals.runner.claude import LEFT_RUNNING, stop_group
+from goals.runner.claude import stop_group
 from goals.runner.decide import (
     EXIT_AGENT_ERROR,
     EXIT_CAP,
@@ -774,7 +774,8 @@ def _run_lines(run_id: str, path: Path) -> list[str]:
 
 def ledger_lines(ledger: Ledger) -> list[str]:
     """Steps, spend, tokens and active time, each against its cap; then each step that left
-    processes running, with the command that stops them."""
+    processes running, naming their group. Only the number is printed, never a step's text,
+    and no command: a session can write to the ledger."""
     caps = ledger.caps
     lines = [f"Steps: {ledger.steps}" + (f" of {caps.max_steps}" if caps.max_steps else ""),
              f"Spent: ${ledger.spent_usd:.2f}"
@@ -785,9 +786,10 @@ def ledger_lines(ledger: Ledger) -> list[str]:
     lines.append(f"Active time: {hours:.2f} h"
                  + (f" of {caps.active_hours:g} h" if caps.active_hours is not None else ""))
     for step in ledger.records:
-        _, found, rest = (step.detail or "").partition(LEFT_RUNNING)
-        if found:  # the note ends at the next ";", where a resumed step's detail goes on
-            lines.append(f"Step {step.number}: {found}{rest.split(';')[0]}")
+        group = step.left_running
+        if isinstance(group, int) and not isinstance(group, bool) and group > 1:
+            lines.append(f"Step {step.number} left processes running in process group {group}: "
+                         "look at that group by hand and stop what belongs to the session.")
     return lines
 
 

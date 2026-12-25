@@ -963,10 +963,11 @@ def _outcome_problem(outcome: object) -> str | None:
         value = getattr(outcome, name)
         if value is not None and not isinstance(value, str):
             return f"its outcome's {name} {_short(value)} is not text"
-    tokens = outcome.tokens
-    if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)
-                               or not _fits_a_float(tokens)):
-        return f"its outcome's tokens {_short(tokens)} is not a whole number of a usable size"
+    for name in ("tokens", "left_running"):
+        value = getattr(outcome, name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                  or not _fits_a_float(value)):
+            return f"its outcome's {name} {_short(value)} is not a whole number of a usable size"
     for name in ("cost_usd", "seconds"):
         value = getattr(outcome, name)
         if isinstance(value, int) and not _fits_a_float(value):

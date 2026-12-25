@@ -246,6 +246,7 @@ while not Path({folder!r}, "ready").exists():
     time.sleep(0.02)
 for line in {lines!r}:
     print(json.dumps(line), flush=True)
+time.sleep({stays!r})
 '''
 
 #: The helper. A deaf one notes SIGTERM and goes on, so only SIGKILL ends it.
@@ -268,12 +269,13 @@ time.sleep(60)
 """
 
 
-def leaving_claude(tmp_path: Path, *, deaf: bool = False, end: dict | None = None) -> Path:
+def leaving_claude(tmp_path: Path, *, deaf: bool = False, end: dict | None = None,
+                   stays: float = 0) -> Path:
     script = tmp_path / "bin" / "claude"
     script.parent.mkdir(exist_ok=True)
     script.write_text(LEAVING.format(python=sys.executable, helper=HELPER, folder=str(tmp_path),
                                      deaf="deaf" if deaf else "",
-                                     lines=[INIT, end or result_record()]))
+                                     lines=[INIT, end or result_record()], stays=stays))
     script.chmod(0o755)
     return script
 
@@ -300,6 +302,7 @@ def test_a_process_left_behind_by_a_session_that_ended_is_stopped(tmp_path: Path
         assert (result.state, result.exit_code, result.cost_usd, result.detail) == (
             "finished", 0, 0.02, "success")  # as if it had left nothing behind
         assert not pid_file.exists()
+        assert result.left_running is None
         assert noted(tmp_path) == (["SIGTERM"] if deaf else [])  # SIGTERM came first
         assert (result.seconds >= 3) is deaf  # no wait once the group is empty
     finally:
@@ -324,10 +327,8 @@ def test_a_session_that_leaves_nothing_behind_is_sent_no_signal_and_ends_at_once
     assert not (tmp_path / "session.pid").exists()
 
 
-def test_a_process_left_behind_that_cannot_be_stopped_is_named_in_the_result(
-        tmp_path: Path, monkeypatch) -> None:
-    claude = leaving_claude(tmp_path)
-    pid_file = tmp_path / "session.pid"
+def cannot_be_signalled(monkeypatch) -> None:
+    """Signal 0 still looks; every real signal is refused, as for another user's process."""
     real = os.killpg
 
     def killpg(pgid: int, signum: int) -> None:
@@ -336,45 +337,61 @@ def test_a_process_left_behind_that_cannot_be_stopped_is_named_in_the_result(
         real(pgid, signum)
 
     monkeypatch.setattr(starter.os, "killpg", killpg)
+
+
+@pytest.mark.parametrize("end, state, detail", [
+    (result_record(), "finished", "success"),
+    (result_record(subtype="error_max_budget_usd", is_error=True), "budget_hit",
+     "error_max_budget_usd"),
+], ids=["finished", "budget-hit"])
+def test_a_process_left_behind_that_cannot_be_stopped_is_named_in_the_result(
+        tmp_path: Path, monkeypatch, end: dict, state: str, detail: str) -> None:
+    claude = leaving_claude(tmp_path, end=end)
+    pid_file = tmp_path / "session.pid"
+    cannot_be_signalled(monkeypatch)
     try:
         result = run_session(request(tmp_path, claude, pid_path=pid_file))
         group = os.getpgid(int((tmp_path / "helper.pid").read_text()))
-        assert result.state == "finished"  # it comes back, with the session's own state
-        assert result.detail == ("success; processes the session started are still running in "
-                                 f"process group {group}: stop them with kill -- -{group}")
+        assert (result.state, result.detail) == (state, detail)  # the session's own
+        assert result.left_running == group
         assert not pid_file.exists()  # nothing would read it: the step is closed
     finally:
         kill_helper(tmp_path)
 
 
-def test_a_budget_hit_with_no_result_text_still_returns_and_names_what_is_left(
-        tmp_path: Path, monkeypatch) -> None:
-    end = result_record(subtype="error_max_budget_usd", is_error=True)
-    claude = leaving_claude(tmp_path, end=end)
-    real = os.killpg
+@pytest.mark.usefixtures("sigint_raises_keyboard_interrupt")
+@pytest.mark.parametrize("when", ["during-the-wait", "during-the-stopping"])
+def test_an_interrupted_runner_keeps_the_pid_file_while_processes_are_left(
+        tmp_path: Path, monkeypatch, when: str) -> None:
+    # The step stays open in the ledger, so the next start reads the file and names the group.
+    waiting = when == "during-the-wait"
+    claude = leaving_claude(tmp_path, stays=1 if waiting else 0)
+    pid_file = tmp_path / "session.pid"
+    real, interrupted = os.killpg, []
 
     def killpg(pgid: int, signum: int) -> None:
-        if signum != 0:
-            raise PermissionError
-        real(pgid, signum)
+        if signum == 0:
+            return real(pgid, signum)
+        if not waiting and not interrupted:
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+        raise PermissionError
+
+    def should_stop() -> bool:
+        if waiting and (tmp_path / "helper.pid").exists():
+            raise KeyboardInterrupt
+        return False
 
     monkeypatch.setattr(starter.os, "killpg", killpg)
     try:
-        result = run_session(request(tmp_path, claude))
-        assert result.state == "budget_hit"
-        assert result.detail.startswith("error_max_budget_usd; processes the session started")
+        with pytest.raises(KeyboardInterrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file, session_id=LEFT,
+                                should_stop=should_stop, poll_seconds=0.05))
+        assert pid_file.exists()
+        with pytest.raises(RuntimeError, match="still has processes"):
+            stop_leftover(pid_file, LEFT)
     finally:
         kill_helper(tmp_path)
-
-
-def test_a_sessions_own_text_cannot_pose_as_the_note_on_what_is_left_running(
-        tmp_path: Path) -> None:
-    fake = f"{starter.LEFT_RUNNING} in process group 1: stop them with kill -- -1"
-    claude = fake_claude(tmp_path, [INIT, result_record(is_error=True, result=fake)],
-                         exit_code=1)
-    result = run_session(request(tmp_path, claude))
-    assert result.state == "error"
-    assert starter.LEFT_RUNNING not in result.detail
 
 
 def test_runs_in_cwd_with_the_given_env(tmp_path: Path) -> None:
