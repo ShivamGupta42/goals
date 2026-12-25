@@ -100,12 +100,14 @@ from goals.models import (
     Evidence,
     GateVerdict,
     GoalArchitectureMap,
+    GoalBudget,
     GoalSnapshot,
     PainPoint,
     Phase,
     PermissionPolicyReport,
     PhaseCheckpoint,
     PhaseStatus,
+    Precondition,
     ProblemBreakdown,
     SelfEvolutionEntry,
     SourceClaim,
@@ -597,7 +599,14 @@ def create(
     """Create a goal worktree and initial file-backed state."""
 
     def run():
-        snapshot = create_goal(objective, Path.cwd(), autonomy=autonomy, why=why, new_project=new)
+        snapshot = create_goal(
+            objective,
+            Path.cwd(),
+            autonomy=autonomy,
+            why=why,
+            new_project=new,
+            budget_required=True,
+        )
         emit_dashboard(Path(snapshot.topology.worktree_path))
         plan = build_mode_a_plan(snapshot, adapter)
         typer.echo(f"Created goal: {snapshot.goal_id}")
@@ -2126,6 +2135,112 @@ def assess_want(
     _handle(run)
 
 
+def _record_goal_setting(event_type: EventType, payload: dict) -> GoalSnapshot:
+    snapshot = load_active_snapshot(Path.cwd())
+    return append_event(
+        Path.cwd(), Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload)
+    )
+
+
+@assess_app.command("kind")
+def assess_kind(
+    kind: str = typer.Argument(
+        ...,
+        help="research (the goal asks for an answer, review or evaluation) or build (the default).",
+    ),
+) -> None:
+    """Say whether the goal asks for an answer or for a built thing."""
+
+    def run():
+        chosen = _validate_choice(kind, {"research", "build"}, "kind")
+        snapshot = _record_goal_setting(EventType.GOAL_KIND_RECORDED, {"kind": chosen})
+        typer.echo(f"Recorded goal kind: {chosen}")
+        if chosen == "research" and not snapshot.decision_at_stake:
+            typer.echo(
+                'Next: `goals assess decision "<the decision that changes with the answer>"`.'
+            )
+
+    _handle(run)
+
+
+@assess_app.command("decision")
+def assess_decision(
+    decision: str = typer.Argument(
+        ..., help="The decision that changes with the answer, in plain words."
+    ),
+) -> None:
+    """Record which decision the answer supports (research goals need one)."""
+
+    def run():
+        text = decision.strip()
+        if not text:
+            raise GoalsError("Name the decision that changes with the answer.")
+        _record_goal_setting(EventType.DECISION_AT_STAKE_RECORDED, {"decision": text})
+        typer.echo("Recorded the decision the answer supports.")
+
+    _handle(run)
+
+
+@assess_app.command("budget")
+def assess_budget(
+    tokens: int = typer.Option(
+        ..., "--tokens", help="Billed tokens a session may use, cache reads included."
+    ),
+    hours: float = typer.Option(..., "--hours", help="Hours the goal may take."),
+    finish: str = typer.Option(..., "--finish", help="The condition that ends the goal."),
+) -> None:
+    """Record what the goal may spend and what ends it (needed before Execute).
+
+    The Stop hook warns once at a quarter and once at half of the tokens, and uses them
+    as its ceiling when GOALS_MAX_TOKENS is unset. Run it again to change the budget.
+    """
+
+    def run():
+        if not finish.strip():
+            raise GoalsError("--finish needs the condition that ends the goal.")
+        try:
+            budget = GoalBudget(tokens=tokens, hours=hours, finish=finish.strip())
+        except ValidationError as exc:
+            raise GoalsError("--tokens and --hours must be numbers above zero.") from exc
+        _record_goal_setting(EventType.BUDGET_RECORDED, {"budget": budget.model_dump()})
+        typer.echo(f"Recorded budget: {budget.tokens} tokens, {budget.hours:g} h")
+
+    _handle(run)
+
+
+@assess_app.command("precondition")
+def assess_precondition(
+    command: str = typer.Argument(
+        ..., help="A command that fails when the question cannot be decided here."
+    ),
+    question: str = typer.Option(..., "--for", help="The question that depends on it."),
+    precondition_id: Optional[str] = typer.Option(
+        None, "--id", help="Reuse an id to correct an existing precondition."
+    ),
+) -> None:
+    """Record a precondition; the P2 review runs it and blocks Execute when it fails."""
+
+    def run():
+        if not command.strip() or not question.strip():
+            raise GoalsError("A precondition needs a command and the question it serves (--for).")
+        snapshot = load_active_snapshot(Path.cwd())
+        if precondition_id is not None and precondition_id not in {
+            p.precondition_id for p in snapshot.preconditions
+        }:
+            raise GoalsError(f"Unknown precondition id: {precondition_id}.")
+        precondition = Precondition(
+            command=command.strip(),
+            question=question.strip(),
+            **({"precondition_id": precondition_id} if precondition_id else {}),
+        )
+        _record_goal_setting(
+            EventType.PRECONDITION_RECORDED, {"precondition": precondition.model_dump()}
+        )
+        typer.echo(f"Recorded precondition: {precondition.precondition_id}")
+
+    _handle(run)
+
+
 def _discovery_confirmed(snapshot: GoalSnapshot) -> bool:
     """Has the user closed the first phase's understanding check (said yes, or skipped)?"""
     if not snapshot.phases:
@@ -2262,6 +2377,12 @@ def assess_breakdown(
     pause: str = typer.Option("", "--pause", help="The Pause/satisficing check."),
     system: str = typer.Option("", "--system", help="System view (for recurring problems)."),
     phase: Optional[str] = typer.Option(None, "--phase", help="Phase this belongs to (e.g. P2)."),
+    adds: Optional[list[str]] = typer.Option(
+        None,
+        "--adds",
+        help="What a sub-problem's tasks add to existing answers; one per --subproblem, "
+        "in the same order.",
+    ),
 ) -> None:
     """Record how the agent broke a goal or phase into sub-problems.
 
@@ -2278,16 +2399,24 @@ def assess_breakdown(
 
     def run():
         snapshot = load_active_snapshot(Path.cwd())
+        if adds and len(adds) > len(subproblem or []):
+            raise GoalsError(
+                "Give at most one --adds per --subproblem, in the same order "
+                '(in JSON mode, use each sub-problem\'s "adds" field).'
+            )
         if problem is not None:
             if file is not None or breakdown_json is not None:
                 raise GoalsError("Use flag mode (--problem) or JSON (--file/inline), not both.")
+            subproblems = [_parse_subproblem(spec) for spec in (subproblem or [])]
+            for part, added in zip(subproblems, adds or []):
+                part.adds = added
             breakdown = ProblemBreakdown(
                 problem=problem,
                 phase_id=phase if phase is not None else snapshot.current_phase,
                 whys=why or [],
                 pause_note=pause,
                 system_view=system,
-                subproblems=[_parse_subproblem(spec) for spec in (subproblem or [])],
+                subproblems=subproblems,
             )
         else:
             if file is not None and breakdown_json is not None:
@@ -2483,6 +2612,8 @@ def phase_review(phase_id: str) -> None:
     def run():
         result = review_phase_workflow(Path.cwd(), phase_id)
         typer.echo(f"{result.verdict}: {result.summary}")
+        for note in result.p2:
+            typer.echo(f"  {note}")
         _echo_unverified_closes(phase_id)
         _echo_empty_checks(phase_id)
         if result.verdict != GateVerdict.PASS:

@@ -126,9 +126,9 @@ def _cli(repo: Path, monkeypatch, *args: str):
 # --- goals note ---------------------------------------------------------------- #
 def test_the_new_event_type_is_added_at_the_end() -> None:
     members = list(EventType)
-    assert members[-1] == EventType.SESSION_NOTE_RECORDED
-    assert members[-1].value == "session_note_recorded"
-    assert members[-2] == EventType.DISCOVERY_REVISED  # nothing was reordered
+    added = members.index(EventType.SESSION_NOTE_RECORDED)
+    assert members[added].value == "session_note_recorded"
+    assert members[added - 1] == EventType.DISCOVERY_REVISED  # nothing was reordered
 
 
 @pytest.mark.parametrize(

@@ -101,6 +101,7 @@ def start_workflow(
     workspace: str = "auto",
     loop: Path | None = None,
     profile_root: Path | None = None,
+    budget_required: bool = True,
 ) -> WorkflowStart:
     phases = None
     definition_of_done = None
@@ -126,6 +127,7 @@ def start_workflow(
         phases=phases,
         definition_of_done=definition_of_done,
         allow_untracked=True,  # the start message names what stays behind
+        budget_required=budget_required,
     )
     worktree = Path(snapshot.topology.worktree_path)
     repo = Path(snapshot.topology.base_repo)

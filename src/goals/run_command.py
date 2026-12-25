@@ -1066,7 +1066,8 @@ def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
     plan = resolve_workspace(cwd, requested="auto")
     if plan.mode == "in_place":
         check_secrets(cwd)
-    report = start_workflow(objective, cwd, workspace="auto")
+    # No budget of its own: the run cannot start without --max-usd, and its caps bound it.
+    report = start_workflow(objective, cwd, workspace="auto", budget_required=False)
     topology = report.snapshot.topology
     goal_dir = find_goal(Path(topology.worktree_path), report.snapshot.goal_id)
     folder = goal_folder(goal_dir)

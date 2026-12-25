@@ -64,6 +64,9 @@ class GateFactType(StrEnum):
     MISSING_FALSIFIER = "missing_falsifier"
     CRITERION_UNVERIFIED = "criterion_unverified"
     STALE_PROOF = "stale_proof"
+    NO_DECISION = "no_decision"
+    NO_BUDGET = "no_budget"
+    PRECONDITION_FAILED = "precondition_failed"
 
 
 class GateFindingCategory(StrEnum):
@@ -96,6 +99,11 @@ class EventType(StrEnum):
     DISCOVERY_REVISED = "discovery_revised"
     # Keep new members at the end: an older Goals skips an event type it does not know.
     SESSION_NOTE_RECORDED = "session_note_recorded"
+    GOAL_KIND_RECORDED = "goal_kind_recorded"
+    DECISION_AT_STAKE_RECORDED = "decision_at_stake_recorded"
+    BUDGET_RECORDED = "budget_recorded"
+    PRECONDITION_RECORDED = "precondition_recorded"
+    PRECONDITIONS_CHECKED = "preconditions_checked"
 
 
 class SessionNote(BaseModel):
@@ -329,6 +337,7 @@ _REF_BEARING_FACTS = frozenset(
         GateFactType.MISSING_FALSIFIER,
         GateFactType.CRITERION_UNVERIFIED,
         GateFactType.STALE_PROOF,
+        GateFactType.PRECONDITION_FAILED,
     }
 )
 
@@ -651,6 +660,8 @@ class Subproblem(BaseModel):
     statement: str
     solves: str = ""
     tasks: list[str] = Field(default_factory=list)
+    # What these tasks add to the answers that already exist (research goals).
+    adds: str = ""
     assumption_ids: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
     audience_notes: dict[str, str] = Field(default_factory=dict)
@@ -1243,6 +1254,28 @@ class ModeAPlan(BaseModel):
     prompt: str
 
 
+class GoalBudget(BaseModel):
+    """What a goal may spend before someone asks whether it is still worth it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: int = Field(gt=0)
+    hours: float = Field(gt=0, allow_inf_nan=False)
+    finish: str
+    recorded_at: str = Field(default_factory=utc_now)
+
+
+class Precondition(BaseModel):
+    """A command that must succeed before the question can be decided on this machine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    precondition_id: str = Field(default_factory=lambda: f"PC-{uuid4().hex[:8]}")
+    command: str
+    question: str
+    recorded_at: str = Field(default_factory=utc_now)
+
+
 class GoalSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1253,6 +1286,16 @@ class GoalSnapshot(BaseModel):
     definition_of_done: list[str] = Field(default_factory=list)
     status: GoalStatus = GoalStatus.ACTIVE
     autonomy: Literal["careful", "standard", "fast", "swarm"] = "standard"
+    # A research goal asks for an answer, review or evaluation; a build goal for a thing.
+    kind: Literal["research", "build"] = "build"
+    # The decision that changes with the answer (research goals).
+    decision_at_stake: str = ""
+    budget: GoalBudget | None = None
+    # True on goals made by `goals start` and `goals create`: they need a budget to pass
+    # the gates. A goal stored before budgets has no such field, and one made by
+    # `goals run` is bounded by the run's caps; both are only warned.
+    budget_required: bool = False
+    preconditions: list[Precondition] = Field(default_factory=list)
     topology: WorktreeLease
     phases: list[Phase]
     current_phase: str | None = None

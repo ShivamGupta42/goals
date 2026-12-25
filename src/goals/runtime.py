@@ -24,8 +24,12 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    IN_RUN_ENV,
     auto_check_proves,
     empty_check_note,
+    goal_findings,
+    goal_notes,
+    goal_rules_apply,
     proof_targets,
     review_phase,
     revision_blocks,
@@ -42,6 +46,7 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
+    Verification,
     WorktreeLease,
     utc_now,
 )
@@ -181,6 +186,7 @@ def create_goal(
     phases: list[Phase] | None = None,
     definition_of_done: list[str] | None = None,
     allow_untracked: bool = False,
+    budget_required: bool = False,
 ) -> GoalSnapshot:
     base = _ensure_repo(cwd, new_project) if new_project is not None else cwd
     plan = resolve_workspace(base, requested=workspace, new_project_created=new_project is not None)
@@ -228,6 +234,7 @@ def create_goal(
             "Evidence exists for completed work.",
         ],
         autonomy=autonomy,  # type: ignore[arg-type]
+        budget_required=budget_required,
         topology=lease,
         phases=[phase.model_copy(deep=True) for phase in phases]
         if phases is not None
@@ -402,8 +409,15 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
                 f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
                 + (empty_check_note(verifications) if unattended_run() else "")
             )
-        # The same holds for a check's inputs: one may have changed since the review.
-        lacking = stale_proof(phase, Path(snapshot.topology.worktree_path))
+        # The same holds for what the goal itself needs, and for a check's inputs.
+        lacking = goal_findings(
+            snapshot, phase_id, verifications, in_run=bool(os.environ.get(IN_RUN_ENV))
+        )
+        lacking += stale_proof(
+            phase,
+            Path(snapshot.topology.worktree_path),
+            {p.precondition_id for p in snapshot.preconditions},
+        )
         if lacking:
             raise GoalsError(
                 f"{phase_id} can't be accepted on its last review. "
@@ -453,6 +467,16 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     if blocked:
         raise GoalsError(blocked)
     attempt = _failed_review_count(cwd, phase_id) + 1
+    goal, notes = [], []
+    if goal_rules_apply(snapshot, phase_id):
+        checked = _check_preconditions(cwd, snapshot, phase_id)
+        if checked:
+            snapshot = load_active_snapshot(cwd)
+            phase = _find_phase(snapshot, phase_id)
+        goal = goal_findings(
+            snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV))
+        )
+        notes = goal_notes(snapshot)
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
         phase,
@@ -462,6 +486,9 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         max_attempts=max_attempts,
         unattended=unattended_run(),
         worktree=Path(snapshot.topology.worktree_path),
+        goal=goal,
+        notes=notes,
+        not_proof={p.precondition_id for p in snapshot.preconditions},
     )
     append_event(
         cwd,
@@ -517,7 +544,8 @@ def run_check(command: str, cwd: Path, timeout: int | None = None) -> dict:
     """Run one command in ``cwd`` and report what really happened.
 
     The one way the engine proves anything: ``ran``/``passed`` come from the exit code,
-    with the tail of the output and a hash of all of it.
+    with the tail of the output and a hash of all of it. Used for phase verifications
+    and for a goal's preconditions.
     """
     timeout = CHECK_TIMEOUT_SECONDS if timeout is None else timeout
     try:
@@ -591,9 +619,11 @@ def verify_phase(
             raise GoalsError(
                 f"--input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
             )
+    preconditions = {p.precondition_id for p in snapshot.preconditions}
     results: list[dict] = []
     for v in auto:
-        paths = list(dict.fromkeys([*v.inputs, *inputs]))
+        extra = () if v.verification_id in preconditions else inputs
+        paths = list(dict.fromkeys([*v.inputs, *extra]))
         hashes = input_hashes(worktree, paths)
         results.append(
             {
@@ -614,6 +644,32 @@ def verify_phase(
                 "verifications": results,
                 "artifacts": [artifact.model_dump() for artifact in artifacts],
             },
+        ),
+    )
+    return results
+
+
+def _check_preconditions(cwd: Path, snapshot: GoalSnapshot, phase_id: str) -> list[Verification]:
+    """Run the goal's preconditions and record the results; the passing ones join the evidence."""
+    if not snapshot.preconditions:
+        return []
+    worktree = Path(snapshot.topology.worktree_path)
+    results = [
+        Verification(
+            verification_id=p.precondition_id,
+            covers=p.precondition_id,
+            command=p.command,
+            rationale=f"Precondition for: {p.question}",
+            **run_check(p.command, worktree),
+        )
+        for p in snapshot.preconditions
+    ]
+    append_event(
+        cwd,
+        Event(
+            goal_id=snapshot.goal_id,
+            event_type=EventType.PRECONDITIONS_CHECKED,
+            payload={"phase_id": phase_id, "results": [r.model_dump() for r in results]},
         ),
     )
     return results

@@ -151,8 +151,8 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `tools.py` | features | tool health | The tool-health report; can record it as an event. |
 | `models.py` | core | data shapes | Every data shape (Pydantic): events, the goal snapshot, phases, evidence, gate results, decisions, memory records. Unknown keys are rejected. |
 | `storage.py` | core | event log | `EventStore`: the append-only `events.jsonl` under a file lock, replay into a snapshot (`derive_snapshot`), atomic file writes. |
-| `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `verify_phase` (runs the checks) and `run_gate`, with `failed_review_count`, the one rule for counting a phase's failed reviews. |
-| `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the `GOALS_UNATTENDED` rules. |
+| `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `run_check` (the one way a command is run), `verify_phase` (runs the checks) and `run_gate` (runs the goal's preconditions first), with `failed_review_count`, the one rule for counting a phase's failed reviews. |
+| `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the goal-level rules (decision, budget, preconditions, stale proof) and the `GOALS_UNATTENDED` rules. |
 | `proof_inputs.py` | core | stale proof | Hashes the files a check reads, and says when a passing check no longer matches them. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
 | `empty_checks.py` | core | empty checks | Says whether a check command always succeeds (`true`, `echo ok`, `cmd \|\| true`), so a pass proves nothing. Pure text rule: no model, no file, nothing stored. |

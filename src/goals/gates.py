@@ -25,6 +25,10 @@ from goals.models import (
 )
 from goals.proof_inputs import stale_reason
 
+#: Set in every step of `goals run`, and so in everything a step starts. Such a session is
+#: bounded by the run's own caps (`--max-usd`, `--max-hours`).
+IN_RUN_ENV = "GOALS_IN_RUN"
+
 #: Env var for a run with nobody watching. Like ``GOALS_ENFORCE``, any non-empty
 #: value turns it on. When on, only an engine-run, passing ``auto`` check covers
 #: an acceptance criterion, a check whose command can never fail (``true``,
@@ -38,7 +42,117 @@ def unattended_run() -> bool:
     return bool(os.environ.get(UNATTENDED_ENV))
 
 
-def stale_proof(phase: Phase, worktree: Path) -> list[GateFinding]:
+def goal_rules_apply(snapshot: GoalSnapshot, phase_id: str) -> bool:
+    """Whether the goal-level rules (decision, budget, preconditions) hold for this phase.
+
+    They hold from the second phase on: the first one is where the person says what they
+    want. Reviews do not enforce phase order, so every later phase is held to them too.
+    """
+    return len(snapshot.phases) <= 1 or phase_id != snapshot.phases[0].phase_id
+
+
+def goal_findings(
+    snapshot: GoalSnapshot, phase_id: str, checked: Sequence[Verification], *, in_run: bool = False
+) -> list[GateFinding]:
+    """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
+
+    ``checked`` holds the precondition results to judge: the ones just run for a review,
+    or the ones recorded in the phase's evidence for an accept. ``in_run`` means a step of
+    `goals run`, whose caps stand in for the budget.
+    """
+    if not goal_rules_apply(snapshot, phase_id):
+        return []
+    findings: list[GateFinding] = []
+    if snapshot.kind == "research" and not snapshot.decision_at_stake.strip():
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.NO_DECISION,
+                message=(
+                    "This research goal names no decision that changes with the answer. Ask "
+                    'the user which one, then run `goals assess decision "<the decision>"`.'
+                ),
+            )
+        )
+    if snapshot.budget is None and snapshot.budget_required and not in_run:
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.NO_BUDGET,
+                message=(
+                    "This goal has no budget. Agree one with the user, then run `goals assess "
+                    'budget --tokens N --hours H --finish "<condition that ends the goal>"`.'
+                ),
+            )
+        )
+    for precondition in snapshot.preconditions:
+        result = next(
+            (
+                v
+                for v in checked
+                if v.verification_id == precondition.precondition_id
+                and v.command == precondition.command
+            ),
+            None,
+        )
+        if result is not None and result.passed:
+            continue
+        if result is None:
+            why = f"has not passed in {phase_id}"
+        elif result.exit_code is not None:
+            why = f"failed with exit code {result.exit_code}"
+        else:
+            why = f"failed: {result.output_excerpt}"
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.PRECONDITION_FAILED,
+                message=(
+                    f"cannot decide here: {precondition.question} The precondition "
+                    f"`{' '.join(precondition.command.split())}` {why}."
+                ),
+                ref=precondition.precondition_id,
+            )
+        )
+    return findings
+
+
+def goal_notes(snapshot: GoalSnapshot) -> list[str]:
+    """Things a review says about the goal without blocking it."""
+    notes: list[str] = []
+    if snapshot.budget is None and not snapshot.budget_required:
+        notes.append(
+            "Warning: this goal has no budget. It was made without the need for one, so it "
+            "is not blocked; set one with `goals assess budget`."
+        )
+    if snapshot.kind == "research":
+        notes.extend(_tasks_without_adds(snapshot))
+    return notes
+
+
+def _tasks_without_adds(snapshot: GoalSnapshot, limit: int = 3) -> list[str]:
+    """One note per part whose tasks do not say what they add to existing answers.
+
+    Only the latest breakdown of each phase counts (recording one again replaces the
+    earlier plan), and none from before a Discovery revision.
+    """
+    revisions = snapshot.discovery_revisions
+    replaced = set(revisions[-1].earlier_breakdowns) if revisions else set()
+    latest = {b.phase_id: b for b in snapshot.breakdowns if b.breakdown_id not in replaced}
+    parts = [
+        sub.statement
+        for breakdown in latest.values()
+        for sub in breakdown.subproblems
+        if sub.tasks and not sub.adds.strip()
+    ]
+    notes = [
+        f"Note: the tasks of part '{' '.join(part.split())}' do not say what they add to "
+        'existing answers (`--adds "<what>"` on `goals assess breakdown`).'
+        for part in parts[:limit]
+    ]
+    if len(parts) > limit:
+        notes.append(f"Note: {len(parts) - limit} more part(s) do not say that either.")
+    return notes
+
+
+def stale_proof(phase: Phase, worktree: Path, not_proof: Collection[str] = ()) -> list[GateFinding]:
     """One finding per passing check whose inputs are no longer what it read."""
     if phase.evidence is None:
         return []
@@ -52,7 +166,7 @@ def stale_proof(phase: Phase, worktree: Path) -> list[GateFinding]:
             ref=v.verification_id,
         )
         for v in phase.evidence.verifications
-        if (reason := stale_reason(v, worktree))
+        if v.verification_id not in not_proof and (reason := stale_reason(v, worktree))
     ]
 
 
@@ -133,6 +247,9 @@ def review_phase(
     max_attempts: int = 3,
     unattended: bool = False,
     worktree: Path | None = None,
+    goal: Sequence[GateFinding] = (),
+    notes: Sequence[str] = (),
+    not_proof: Collection[str] = (),
 ) -> GateResult:
     """Gate a phase on *executed* proof, not narrated proof.
 
@@ -146,6 +263,9 @@ def review_phase(
     only an engine-run, passing ``auto`` check that can fail does.
 
     ``worktree`` lets the gate re-hash each check's inputs; a stale check does not count.
+    ``goal`` holds what the goal itself lacks (see ``goal_findings``) and ``notes`` what is
+    said without blocking. ``not_proof`` are precondition ids: their results are recorded
+    in the evidence, but they prove the question can be decided, not that the work is done.
     """
     capped_attempt = max(1, min(attempt, max_attempts))
     checkpoint_issues = phase_checkpoint_blockers(phase)
@@ -159,36 +279,41 @@ def review_phase(
             summary=_summary(
                 "A required checkpoint is not complete.", capped_attempt, max_attempts
             ),
-            p0=checkpoint_issues,
+            # What the goal lacks is said now too, not only once the user has answered.
+            p0=[*checkpoint_issues, *(finding.message for finding in goal)],
+            p2=list(notes),
             attempts=capped_attempt,
         )
     evidence = phase.evidence
     if evidence is None:
-        no_evidence = GateFinding(
-            fact_type=GateFactType.NO_EVIDENCE,
-            message="Record phase evidence before review.",
+        summary = "No evidence was recorded for this phase."
+        unproven = [
+            GateFinding(
+                fact_type=GateFactType.NO_EVIDENCE,
+                message="Record phase evidence before review.",
+            )
+        ]
+    else:
+        summary = "Evidence is not verified by execution."
+        unproven = _evidence_findings(
+            phase,
+            evidence,
+            load_bearing,
+            desired,
+            unattended=unattended,
+            worktree=worktree,
+            not_proof=not_proof,
         )
-        return GateResult(
-            gate_id="phase-review",
-            verdict=_blocked_after_cap(capped_attempt, max_attempts),
-            summary=_summary(
-                "No evidence was recorded for this phase.", capped_attempt, max_attempts
-            ),
-            p0=[no_evidence.message],
-            findings=[no_evidence],
-            attempts=capped_attempt,
-        )
-    findings = _evidence_findings(
-        phase, evidence, load_bearing, desired, unattended=unattended, worktree=worktree
-    )
+    findings = [*goal, *unproven]
     if findings:
+        if not unproven:
+            summary = "The goal is not ready for this phase."
         return GateResult(
             gate_id="phase-review",
             verdict=_blocked_after_cap(capped_attempt, max_attempts),
-            summary=_summary(
-                "Evidence is not verified by execution.", capped_attempt, max_attempts
-            ),
+            summary=_summary(summary, capped_attempt, max_attempts),
             p0=[finding.message for finding in findings],
+            p2=list(notes),
             findings=findings,
             attempts=capped_attempt,
         )
@@ -196,6 +321,7 @@ def review_phase(
         gate_id="phase-review",
         verdict=GateVerdict.PASS,
         summary="Evidence is verified by executed checks.",
+        p2=list(notes),
         attempts=capped_attempt,
     )
 
@@ -208,6 +334,7 @@ def _evidence_findings(
     *,
     unattended: bool = False,
     worktree: Path | None = None,
+    not_proof: Collection[str] = (),
 ) -> list[GateFinding]:
     """Block unless the claims are backed by checks the engine ran and passed.
 
@@ -237,10 +364,10 @@ def _evidence_findings(
             )
         )
 
-    verifications = evidence.verifications
+    verifications = [v for v in evidence.verifications if v.verification_id not in not_proof]
     stale: list[GateFinding] = []
     if worktree is not None:
-        stale = stale_proof(phase, worktree)
+        stale = stale_proof(phase, worktree, not_proof)
         findings.extend(stale)
         verifications = [v for v in verifications if not stale_reason(v, worktree)]
     for v in verifications:

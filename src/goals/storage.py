@@ -27,17 +27,20 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalArchitectureMap,
+    GoalBudget,
     GoalSnapshot,
     GoalStatus,
     JudgementRecord,
     PainPoint,
     PhaseCheckpoint,
     PhaseStatus,
+    Precondition,
     ToolHealthCheck,
     ProblemBreakdown,
     SourceClaim,
     SourceRecord,
     UserMessage,
+    Verification,
 )
 
 
@@ -431,6 +434,27 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 )
                 if not any(existing.claim == claim.claim for existing in snapshot.source_claims):
                     snapshot.source_claims.append(claim)
+        elif event.event_type == EventType.GOAL_KIND_RECORDED:
+            snapshot.kind = payload["kind"]
+        elif event.event_type == EventType.DECISION_AT_STAKE_RECORDED:
+            snapshot.decision_at_stake = payload["decision"]
+        elif event.event_type == EventType.BUDGET_RECORDED:
+            snapshot.budget = GoalBudget.model_validate(
+                _drop_unknown_fields(payload["budget"], GoalBudget)
+            )
+        elif event.event_type == EventType.PRECONDITION_RECORDED:
+            precondition = Precondition.model_validate(
+                _drop_unknown_fields(payload["precondition"], Precondition)
+            )
+            _upsert_by(snapshot.preconditions, precondition, "precondition_id")
+        elif event.event_type == EventType.PRECONDITIONS_CHECKED:
+            _record_precondition_results(
+                _phase(snapshot, payload["phase_id"]),
+                [
+                    Verification.model_validate(_drop_unknown_fields(item, Verification))
+                    for item in payload["results"]
+                ],
+            )
         elif event.event_type == EventType.LEARNING_CAPTURED:
             snapshot.learnings.append(payload["learning"])
         elif event.event_type == EventType.TOOL_HEALTH_RECORDED:
@@ -439,6 +463,17 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 for item in payload.get("checks", [])
             ]
     return GoalSnapshot.model_validate(snapshot.model_dump())
+
+
+def _record_precondition_results(phase, results: list[Verification]) -> None:
+    """Keep the passing preconditions in the phase's evidence, and drop the ones that failed."""
+    if phase.evidence is None:
+        return  # nothing to add them to; the review fails for lack of evidence
+    checked = {result.verification_id for result in results}
+    phase.evidence.verifications = [
+        *[v for v in phase.evidence.verifications if v.verification_id not in checked],
+        *[result for result in results if result.passed],
+    ]
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

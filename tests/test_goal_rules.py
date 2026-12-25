@@ -1,0 +1,389 @@
+"""The goal-level gates: a decision for research goals, a budget, preconditions, and `--adds`.
+
+They hold from the second phase on (P2 in the default arc), because the first phase is
+where the person says what they want. (Round 4 improvement plan.)
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from goals import runtime
+from goals.cli import app
+from goals.runtime import create_goal, load_active_snapshot
+
+runner = CliRunner()
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir()
+    for cmd in (
+        ["git", "init", "-q", "-b", "feature"],
+        ["git", "config", "user.email", "t@e.com"],
+        ["git", "config", "user.name", "T"],
+    ):
+        subprocess.run(cmd, cwd=path, check=True)
+    (path / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "add", "-A"], cwd=path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
+    return path
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    """A goal made the way the CLI makes one: it needs a budget before execution."""
+    repo = _git_repo(tmp_path / "repo")
+    create_goal("answer it", repo, workspace="in_place", budget_required=True)
+    monkeypatch.chdir(repo)
+    return repo
+
+
+@pytest.fixture
+def old_repo(tmp_path: Path, monkeypatch) -> Path:
+    """A goal stored by a Goals from before budgets."""
+    repo = _git_repo(tmp_path / "old")
+    create_goal("answer it", repo, workspace="in_place")
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def _ok(*args: str) -> str:
+    result = runner.invoke(app, list(args))
+    assert result.exit_code == 0, result.output
+    return result.output
+
+
+def _fails(*args: str) -> str:
+    result = runner.invoke(app, list(args))
+    assert result.exit_code == 1, result.output
+    return result.output
+
+
+def _budget(tokens: str = "1000") -> None:
+    _ok("assess", "budget", "--tokens", tokens, "--hours", "2", "--finish", "the report is written")
+
+
+def _prove(repo: Path, phase_id: str) -> None:
+    """Record and run one passing check for every criterion of the phase."""
+    phase = next(p for p in load_active_snapshot(repo).phases if p.phase_id == phase_id)
+    verifications = [
+        {"covers": f"{phase_id}.C{number}", "kind": "auto", "command": "test -f README.md"}
+        for number in range(1, len(phase.acceptance_criteria) + 1)
+    ]
+    path = repo / f"evidence-{phase_id}.json"
+    path.write_text(json.dumps({"verifications": verifications}))
+    _ok("phase", "evidence", phase_id, "--file", str(path))
+    _ok("phase", "verify", phase_id)
+
+
+def _phase(repo: Path, phase_id: str):
+    return next(p for p in load_active_snapshot(repo).phases if p.phase_id == phase_id)
+
+
+# --- 1. a research goal says which decision its answer supports ------------- #
+def test_research_goal_without_a_decision_fails_the_p2_review(repo: Path) -> None:
+    _budget()
+    _ok("assess", "kind", "research")
+    _prove(repo, "P2")
+
+    out = _fails("phase", "review", "P2")
+
+    assert 'goals assess decision "' in out
+
+
+def test_research_goal_with_a_decision_passes(repo: Path) -> None:
+    _budget()
+    _ok("assess", "kind", "research")
+    _ok("assess", "decision", "whether to replace module X")
+    _prove(repo, "P2")
+
+    assert "pass" in _ok("phase", "review", "P2")
+    assert load_active_snapshot(repo).decision_at_stake == "whether to replace module X"
+
+
+def test_build_goal_needs_no_decision(repo: Path) -> None:
+    _budget()
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+    assert load_active_snapshot(repo).kind == "build"
+
+
+def test_decision_is_not_asked_for_in_the_first_phase(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _prove(repo, "P1")
+
+    _ok("phase", "review", "P1")
+
+
+def test_becoming_research_after_the_review_passed_blocks_accept(repo: Path) -> None:
+    _budget()
+    _prove(repo, "P2")
+    _ok("phase", "review", "P2")
+    _ok("assess", "kind", "research")
+
+    out = _fails("phase", "accept", "P2")
+
+    assert "goals assess decision" in out
+
+
+def test_kind_and_decision_refuse_bad_input(repo: Path) -> None:
+    assert "build, research" in _fails("assess", "kind", "art")
+    assert "decision" in _fails("assess", "decision", "   ")
+    assert load_active_snapshot(repo).decision_at_stake == ""
+
+
+# --- 2. a budget before execution ------------------------------------------ #
+@pytest.mark.parametrize("phase_id", ["P2", "P3"])
+def test_new_goal_without_a_budget_is_refused(repo: Path, phase_id: str) -> None:
+    _prove(repo, phase_id)
+
+    out = _fails("phase", "review", phase_id)
+
+    assert "goals assess budget --tokens" in out
+
+
+def test_new_goal_with_a_budget_passes(repo: Path) -> None:
+    _budget()
+    _prove(repo, "P2")
+
+    out = _ok("phase", "review", "P2")
+
+    assert "no budget" not in out
+
+
+def test_goals_start_makes_a_goal_that_needs_a_budget(tmp_path: Path, monkeypatch) -> None:
+    repo = _git_repo(tmp_path / "started")
+    monkeypatch.chdir(repo)
+
+    _ok("start", "answer it", "--in-place", "--agent", "claude")
+
+    assert load_active_snapshot(repo).budget_required
+
+
+def test_goal_from_before_budgets_is_warned_not_refused(old_repo: Path) -> None:
+    _prove(old_repo, "P2")
+
+    out = _ok("phase", "review", "P2")
+
+    assert "this goal has no budget" in out
+    assert _phase(old_repo, "P2").reviews[-1].p2
+
+
+def test_stored_state_without_the_new_fields_still_loads(old_repo: Path) -> None:
+    log = next(old_repo.glob(".agent-workflow/goals/*/events.jsonl"))
+    lines = log.read_text().splitlines()
+    created = json.loads(lines[0])
+    for field in ("kind", "decision_at_stake", "budget", "budget_required", "preconditions"):
+        created["payload"]["snapshot"].pop(field, None)
+    log.write_text("\n".join([json.dumps(created), *lines[1:]]) + "\n")
+
+    snapshot = load_active_snapshot(old_repo)
+
+    assert (snapshot.kind, snapshot.budget, snapshot.budget_required) == ("build", None, False)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--tokens", "0", "--hours", "2", "--finish", "done"],
+        ["--tokens", "10", "--hours", "0", "--finish", "done"],
+        ["--tokens", "10", "--hours", "inf", "--finish", "done"],
+        ["--tokens", "10", "--hours", "nan", "--finish", "done"],
+        ["--tokens", "10", "--hours", "2", "--finish", "  "],
+    ],
+)
+def test_budget_refuses_bad_numbers_and_a_blank_finish(repo: Path, args: list[str]) -> None:
+    _fails("assess", "budget", *args)
+
+    assert load_active_snapshot(repo).budget is None
+
+
+@pytest.mark.parametrize("left_out", ["--tokens", "--hours", "--finish"])
+def test_budget_needs_all_three_values(repo: Path, left_out: str) -> None:
+    values = {"--tokens": "10", "--hours": "2", "--finish": "done"}
+    values.pop(left_out)
+
+    result = runner.invoke(app, ["assess", "budget", *[x for pair in values.items() for x in pair]])
+
+    assert result.exit_code != 0
+    assert load_active_snapshot(repo).budget is None
+
+
+def test_a_step_of_goals_run_is_bounded_by_the_runs_own_caps(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_IN_RUN", "1")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+
+# --- 3. preconditions: can the question be decided here? -------------------- #
+def test_failing_precondition_blocks_the_p2_review(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the sales figures here?")
+    _prove(repo, "P2")
+
+    out = _fails("phase", "review", "P2")
+
+    assert "cannot decide here: are the sales figures here?" in out
+    assert "test -f missing.csv" in out
+
+
+def test_passing_precondition_is_recorded_as_evidence(repo: Path) -> None:
+    _budget()
+    (repo / "present.csv").write_text("a\n")
+    _ok("assess", "precondition", "test -f present.csv", "--for", "are the figures here?")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+    precondition = load_active_snapshot(repo).preconditions[0]
+    recorded = [
+        v
+        for v in _phase(repo, "P2").evidence.verifications
+        if v.verification_id == precondition.precondition_id
+    ]
+    assert [(v.command, v.ran, v.passed, v.exit_code) for v in recorded] == [
+        ("test -f present.csv", True, True, 0)
+    ]
+
+
+def test_precondition_that_stops_passing_leaves_the_evidence(repo: Path) -> None:
+    _budget()
+    (repo / "present.csv").write_text("a\n")
+    _ok("assess", "precondition", "test -f present.csv", "--for", "are the figures here?")
+    _prove(repo, "P2")
+    _ok("phase", "review", "P2")
+    (repo / "present.csv").unlink()
+
+    out = _fails("phase", "review", "P2")
+
+    assert out.count("cannot decide here") == 1
+    assert [v.command for v in _phase(repo, "P2").evidence.verifications] == [
+        "test -f README.md",
+        "test -f README.md",
+    ]
+
+
+def test_precondition_added_after_the_review_blocks_accept(repo: Path) -> None:
+    _budget()
+    _prove(repo, "P2")
+    _ok("phase", "review", "P2")
+    _ok("assess", "precondition", "test -f README.md", "--for", "is there a readme?")
+
+    out = _fails("phase", "accept", "P2")
+
+    assert "is there a readme?" in out and "goals phase review P2" in out
+
+
+def test_replacing_a_precondition_needs_a_new_review(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f README.md", "--for", "is it here?")
+    _prove(repo, "P2")
+    _ok("phase", "review", "P2")
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    _ok("assess", "precondition", "test -d .", "--for", "is it here?", "--id", pid)
+
+    _fails("phase", "accept", "P2")
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+
+    assert [p.command for p in load_active_snapshot(repo).preconditions] == ["test -d ."]
+
+
+def test_precondition_refuses_bad_input(repo: Path) -> None:
+    _fails("assess", "precondition", "  ", "--for", "a question")
+    _fails("assess", "precondition", "true", "--for", "  ")
+    assert "Unknown precondition id" in _fails(
+        "assess", "precondition", "true", "--for", "q", "--id", "PC-none"
+    )
+    assert load_active_snapshot(repo).preconditions == []
+
+
+def test_first_phase_review_does_not_run_preconditions(repo: Path) -> None:
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "is it here?")
+    _prove(repo, "P1")
+
+    _ok("phase", "review", "P1")
+
+
+def test_precondition_that_times_out_fails(repo: Path, monkeypatch) -> None:
+    _budget()
+    _ok("assess", "precondition", "sleep 5", "--for", "does the source answer?")
+    _prove(repo, "P2")
+    monkeypatch.setattr(runtime, "CHECK_TIMEOUT_SECONDS", 1)
+
+    out = _fails("phase", "review", "P2")
+
+    assert "cannot decide here" in out and "timed out after 1s" in out
+
+
+# --- 4. what a task adds to existing answers -------------------------------- #
+def _task(*extra: str) -> None:
+    _ok(
+        "assess", "breakdown", "--phase", "P2", "--problem", "is module X sound?",
+        "--subproblem", "error handling | read the handlers | ", *extra,
+    )  # fmt: skip
+
+
+def test_research_task_without_adds_gives_one_note_and_does_not_block(repo: Path) -> None:
+    _budget()
+    _ok("assess", "kind", "research")
+    _ok("assess", "decision", "whether to replace module X")
+    _task()
+    _prove(repo, "P2")
+
+    out = _ok("phase", "review", "P2")
+
+    assert out.count("--adds") == 1 and "error handling" in out
+    assert len(_phase(repo, "P2").reviews[-1].p2) == 1
+
+
+def test_research_task_with_adds_gives_no_note(repo: Path) -> None:
+    _budget()
+    _ok("assess", "kind", "research")
+    _ok("assess", "decision", "whether to replace module X")
+    _task("--adds", "the notes list the handlers but not what they swallow")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+    assert _phase(repo, "P2").reviews[-1].p2 == []
+    assert load_active_snapshot(repo).breakdowns[0].subproblems[0].adds.startswith("the notes")
+
+
+def test_build_goal_tasks_need_no_adds(repo: Path) -> None:
+    _budget()
+    _task()
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+    assert _phase(repo, "P2").reviews[-1].p2 == []
+
+
+def test_adds_refuses_more_values_than_subproblems(repo: Path) -> None:
+    out = _fails(
+        "assess", "breakdown", "--problem", "p", "--subproblem", "a | t",
+        "--adds", "x", "--adds", "y",
+    )  # fmt: skip
+    assert "--adds" in out
+    assert "--adds" in _fails("assess", "breakdown", '{"problem": "p"}', "--adds", "x")
+    assert load_active_snapshot(repo).breakdowns == []
+
+
+def test_an_open_checkpoint_does_not_hide_that_the_question_cannot_be_decided(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    _ok("checkpoint", "record", "P2", "look", "--status", "needs_user", "--title", "Look?")
+    _prove(repo, "P2")
+
+    out = _fails("phase", "review", "P2")
+
+    assert "needs_human" in out and "cannot decide here: are the figures here?" in out

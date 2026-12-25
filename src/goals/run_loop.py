@@ -165,7 +165,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from goals.checkpoints import MAX_USER_MESSAGE_CHARS, is_automatic_notice, reply_as_recorded
-from goals.gates import UNATTENDED_ENV, unattended_run
+from goals.gates import IN_RUN_ENV, UNATTENDED_ENV, unattended_run
 from goals.run_state import (
     AnsweredQuestion,
     RecordedReply,
@@ -220,7 +220,7 @@ RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
 #: starts: `goals run` refuses to start, resume or answer a run where it (or
 #: `RUNNER_STEP_ENV`) is set, so a session cannot start a run of its own that spends past
 #: this one's cap. Its own variable, because a reply step must drop `RUNNER_STEP_ENV`.
-IN_RUN_ENV = "GOALS_IN_RUN"
+#: Defined in `goals.gates`, which reads it too: a step needs no budget of its own.
 RUNS_FOLDER = "runs"
 LEDGER_NAME = "ledger.json"
 #: Beside the ledger when the run ends waiting on you: what is asked and how to answer.
