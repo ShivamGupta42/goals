@@ -167,11 +167,7 @@ def _state_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
 
 def _stale_proof_issues(snapshot: GoalSnapshot, phase: Phase, refs: list[str]) -> list[GoalIssue]:
     """An input can change after a phase passed, or was accepted: say so, once per phase."""
-    stale = stale_proof(
-        phase,
-        Path(snapshot.topology.worktree_path),
-        {p.precondition_id for p in snapshot.preconditions},
-    )
+    stale = stale_proof(phase, Path(snapshot.topology.worktree_path))
     if not stale:
         return []
     return [

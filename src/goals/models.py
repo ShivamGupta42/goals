@@ -196,6 +196,21 @@ class PhaseProtocol(BaseModel):
     validation_profiles: list[str] = Field(default_factory=list)
 
 
+class PreconditionResult(BaseModel):
+    """What the engine keeps of one run of a precondition: never the command or its output.
+
+    A precondition's output can hold paths, environment values or secrets, so only a hash
+    of it is stored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    precondition_id: str
+    passed: bool
+    exit_code: int | None = None
+    output_sha256: str = ""
+
+
 class Phase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -208,6 +223,8 @@ class Phase(BaseModel):
     evidence: "Evidence | None" = None
     reviews: list["GateResult"] = Field(default_factory=list)
     checkpoints: list[PhaseCheckpoint] = Field(default_factory=list)
+    # Written by the review gate only, and left out of the portable spec.
+    precondition_results: list[PreconditionResult] = Field(default_factory=list)
 
 
 class WorktreeLease(BaseModel):

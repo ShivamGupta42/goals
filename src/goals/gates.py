@@ -21,6 +21,7 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
+    PreconditionResult,
     Verification,
 )
 from goals.proof_inputs import stale_reason
@@ -52,12 +53,16 @@ def goal_rules_apply(snapshot: GoalSnapshot, phase_id: str) -> bool:
 
 
 def goal_findings(
-    snapshot: GoalSnapshot, phase_id: str, checked: Sequence[Verification], *, in_run: bool = False
+    snapshot: GoalSnapshot,
+    phase_id: str,
+    checked: Sequence[PreconditionResult],
+    *,
+    in_run: bool = False,
 ) -> list[GateFinding]:
     """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
 
     ``checked`` holds the precondition results to judge: the ones just run for a review,
-    or the ones recorded in the phase's evidence for an accept. ``in_run`` means a step of
+    or the ones recorded on the phase for an accept. ``in_run`` means a step of
     `goals run`, whose caps stand in for the budget.
     """
     if not goal_rules_apply(snapshot, phase_id):
@@ -85,13 +90,7 @@ def goal_findings(
         )
     for precondition in snapshot.preconditions:
         result = next(
-            (
-                v
-                for v in checked
-                if v.verification_id == precondition.precondition_id
-                and v.command == precondition.command
-            ),
-            None,
+            (r for r in checked if r.precondition_id == precondition.precondition_id), None
         )
         if result is not None and result.passed:
             continue
@@ -100,7 +99,7 @@ def goal_findings(
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
         else:
-            why = f"failed: {result.output_excerpt}"
+            why = "gave no exit code: it timed out or could not start"
         findings.append(
             GateFinding(
                 fact_type=GateFactType.PRECONDITION_FAILED,
@@ -152,7 +151,7 @@ def _tasks_without_adds(snapshot: GoalSnapshot, limit: int = 3) -> list[str]:
     return notes
 
 
-def stale_proof(phase: Phase, worktree: Path, not_proof: Collection[str] = ()) -> list[GateFinding]:
+def stale_proof(phase: Phase, worktree: Path) -> list[GateFinding]:
     """One finding per passing check whose inputs are no longer what it read."""
     if phase.evidence is None:
         return []
@@ -166,7 +165,7 @@ def stale_proof(phase: Phase, worktree: Path, not_proof: Collection[str] = ()) -
             ref=v.verification_id,
         )
         for v in phase.evidence.verifications
-        if v.verification_id not in not_proof and (reason := stale_reason(v, worktree))
+        if (reason := stale_reason(v, worktree))
     ]
 
 
@@ -249,7 +248,6 @@ def review_phase(
     worktree: Path | None = None,
     goal: Sequence[GateFinding] = (),
     notes: Sequence[str] = (),
-    not_proof: Collection[str] = (),
 ) -> GateResult:
     """Gate a phase on *executed* proof, not narrated proof.
 
@@ -264,8 +262,7 @@ def review_phase(
 
     ``worktree`` lets the gate re-hash each check's inputs; a stale check does not count.
     ``goal`` holds what the goal itself lacks (see ``goal_findings``) and ``notes`` what is
-    said without blocking. ``not_proof`` are precondition ids: their results are recorded
-    in the evidence, but they prove the question can be decided, not that the work is done.
+    said without blocking.
     """
     capped_attempt = max(1, min(attempt, max_attempts))
     checkpoint_issues = phase_checkpoint_blockers(phase)
@@ -302,7 +299,6 @@ def review_phase(
             desired,
             unattended=unattended,
             worktree=worktree,
-            not_proof=not_proof,
         )
     findings = [*goal, *unproven]
     if findings:
@@ -334,7 +330,6 @@ def _evidence_findings(
     *,
     unattended: bool = False,
     worktree: Path | None = None,
-    not_proof: Collection[str] = (),
 ) -> list[GateFinding]:
     """Block unless the claims are backed by checks the engine ran and passed.
 
@@ -364,10 +359,10 @@ def _evidence_findings(
             )
         )
 
-    verifications = [v for v in evidence.verifications if v.verification_id not in not_proof]
+    verifications = evidence.verifications
     stale: list[GateFinding] = []
     if worktree is not None:
-        stale = stale_proof(phase, worktree, not_proof)
+        stale = stale_proof(phase, worktree)
         findings.extend(stale)
         verifications = [v for v in verifications if not stale_reason(v, worktree)]
     for v in verifications:

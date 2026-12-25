@@ -35,12 +35,12 @@ from goals.models import (
     PhaseCheckpoint,
     PhaseStatus,
     Precondition,
+    PreconditionResult,
     ToolHealthCheck,
     ProblemBreakdown,
     SourceClaim,
     SourceRecord,
     UserMessage,
-    Verification,
 )
 
 
@@ -447,14 +447,20 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 _drop_unknown_fields(payload["precondition"], Precondition)
             )
             _upsert_by(snapshot.preconditions, precondition, "precondition_id")
+            # A result belongs to the command that produced it: a replaced one starts over.
+            for phase in snapshot.phases:
+                phase.precondition_results = [
+                    result
+                    for result in phase.precondition_results
+                    if result.precondition_id != precondition.precondition_id
+                ]
         elif event.event_type == EventType.PRECONDITIONS_CHECKED:
-            _record_precondition_results(
-                _phase(snapshot, payload["phase_id"]),
-                [
-                    Verification.model_validate(_drop_unknown_fields(item, Verification))
-                    for item in payload["results"]
-                ],
-            )
+            _phase(snapshot, payload["phase_id"]).precondition_results = [
+                PreconditionResult.model_validate(
+                    _drop_unknown_fields(item, PreconditionResult)
+                )
+                for item in payload["results"]
+            ]
         elif event.event_type == EventType.LEARNING_CAPTURED:
             snapshot.learnings.append(payload["learning"])
         elif event.event_type == EventType.TOOL_HEALTH_RECORDED:
@@ -463,17 +469,6 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 for item in payload.get("checks", [])
             ]
     return GoalSnapshot.model_validate(snapshot.model_dump())
-
-
-def _record_precondition_results(phase, results: list[Verification]) -> None:
-    """Keep the passing preconditions in the phase's evidence, and drop the ones that failed."""
-    if phase.evidence is None:
-        return  # nothing to add them to; the review fails for lack of evidence
-    checked = {result.verification_id for result in results}
-    phase.evidence.verifications = [
-        *[v for v in phase.evidence.verifications if v.verification_id not in checked],
-        *[result for result in results if result.passed],
-    ]
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

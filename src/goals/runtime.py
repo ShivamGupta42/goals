@@ -46,7 +46,7 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
-    Verification,
+    PreconditionResult,
     WorktreeLease,
     utc_now,
 )
@@ -411,13 +411,12 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             )
         # The same holds for what the goal itself needs, and for a check's inputs.
         lacking = goal_findings(
-            snapshot, phase_id, verifications, in_run=bool(os.environ.get(IN_RUN_ENV))
+            snapshot,
+            phase_id,
+            phase.precondition_results,
+            in_run=bool(os.environ.get(IN_RUN_ENV)),
         )
-        lacking += stale_proof(
-            phase,
-            Path(snapshot.topology.worktree_path),
-            {p.precondition_id for p in snapshot.preconditions},
-        )
+        lacking += stale_proof(phase, Path(snapshot.topology.worktree_path))
         if lacking:
             raise GoalsError(
                 f"{phase_id} can't be accepted on its last review. "
@@ -470,9 +469,6 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     goal, notes = [], []
     if goal_rules_apply(snapshot, phase_id):
         checked = _check_preconditions(cwd, snapshot, phase_id)
-        if checked:
-            snapshot = load_active_snapshot(cwd)
-            phase = _find_phase(snapshot, phase_id)
         goal = goal_findings(
             snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV))
         )
@@ -488,7 +484,6 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         worktree=Path(snapshot.topology.worktree_path),
         goal=goal,
         notes=notes,
-        not_proof={p.precondition_id for p in snapshot.preconditions},
     )
     append_event(
         cwd,
@@ -619,11 +614,9 @@ def verify_phase(
             raise GoalsError(
                 f"--input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
             )
-    preconditions = {p.precondition_id for p in snapshot.preconditions}
     results: list[dict] = []
     for v in auto:
-        extra = () if v.verification_id in preconditions else inputs
-        paths = list(dict.fromkeys([*v.inputs, *extra]))
+        paths = list(dict.fromkeys([*v.inputs, *inputs]))
         hashes = input_hashes(worktree, paths)
         results.append(
             {
@@ -649,21 +642,24 @@ def verify_phase(
     return results
 
 
-def _check_preconditions(cwd: Path, snapshot: GoalSnapshot, phase_id: str) -> list[Verification]:
-    """Run the goal's preconditions and record the results; the passing ones join the evidence."""
+def _check_preconditions(
+    cwd: Path, snapshot: GoalSnapshot, phase_id: str
+) -> list[PreconditionResult]:
+    """Run the goal's preconditions and record what each one's exit code said."""
     if not snapshot.preconditions:
         return []
     worktree = Path(snapshot.topology.worktree_path)
-    results = [
-        Verification(
-            verification_id=p.precondition_id,
-            covers=p.precondition_id,
-            command=p.command,
-            rationale=f"Precondition for: {p.question}",
-            **run_check(p.command, worktree),
+    results = []
+    for precondition in snapshot.preconditions:
+        run = run_check(precondition.command, worktree)
+        results.append(
+            PreconditionResult(
+                precondition_id=precondition.precondition_id,
+                passed=run["passed"],
+                exit_code=run["exit_code"],
+                output_sha256=run["output_sha256"],
+            )
         )
-        for p in snapshot.preconditions
-    ]
     append_event(
         cwd,
         Event(

@@ -319,7 +319,7 @@ def test_failing_precondition_blocks_the_p2_review(repo: Path) -> None:
     assert "test -f missing.csv" in out
 
 
-def test_passing_precondition_is_recorded_as_evidence(repo: Path) -> None:
+def test_passing_precondition_is_recorded_on_the_phase(repo: Path) -> None:
     _budget()
     (repo / "present.csv").write_text("a\n")
     _ok("assess", "precondition", "test -f present.csv", "--for", "are the figures here?")
@@ -328,17 +328,13 @@ def test_passing_precondition_is_recorded_as_evidence(repo: Path) -> None:
     _ok("phase", "review", "P2")
 
     precondition = load_active_snapshot(repo).preconditions[0]
-    recorded = [
-        v
-        for v in _phase(repo, "P2").evidence.verifications
-        if v.verification_id == precondition.precondition_id
-    ]
-    assert [(v.command, v.ran, v.passed, v.exit_code) for v in recorded] == [
-        ("test -f present.csv", True, True, 0)
-    ]
+    assert [
+        (r.precondition_id, r.passed, r.exit_code, len(r.output_sha256))
+        for r in _phase(repo, "P2").precondition_results
+    ] == [(precondition.precondition_id, True, 0, 64)]
 
 
-def test_precondition_that_stops_passing_leaves_the_evidence(repo: Path) -> None:
+def test_a_later_failure_replaces_the_recorded_pass(repo: Path) -> None:
     _budget()
     (repo / "present.csv").write_text("a\n")
     _ok("assess", "precondition", "test -f present.csv", "--for", "are the figures here?")
@@ -349,10 +345,42 @@ def test_precondition_that_stops_passing_leaves_the_evidence(repo: Path) -> None
     out = _fails("phase", "review", "P2")
 
     assert out.count("cannot decide here") == 1
-    assert [v.command for v in _phase(repo, "P2").evidence.verifications] == [
-        "test -f README.md",
-        "test -f README.md",
-    ]
+    assert [r.passed for r in _phase(repo, "P2").precondition_results] == [False]
+    assert len(_phase(repo, "P2").evidence.verifications) == 2  # only the phase's own checks
+
+
+@pytest.mark.parametrize("ending", ["", "; false"], ids=["passes", "fails"])
+def test_nothing_a_precondition_runs_or_prints_is_kept_or_exported(repo: Path, ending: str) -> None:
+    _budget()
+    # The secret is in the command and, spelled another way, only in what it prints.
+    command = f"echo SECRET-XYZ; printf 'PRINTED-%s' ONLY{ending}"
+    _ok("assess", "precondition", command, "--for", "does the source answer?")
+    _prove(repo, "P2")
+    runner.invoke(app, ["phase", "review", "P2"])
+
+    events = next(repo.glob(".agent-workflow/goals/*/events.jsonl")).read_text().splitlines()
+    checked = [e for e in events if json.loads(e)["event_type"] == "preconditions_checked"]
+    assert checked and "SECRET-XYZ" not in checked[0]
+    assert "PRINTED-ONLY" not in "".join(events)
+    phase = _phase(repo, "P2")
+    kept = phase.evidence.model_dump_json() + "".join(
+        r.model_dump_json() for r in phase.precondition_results
+    )
+    assert phase.precondition_results and "SECRET-XYZ" not in kept
+    for exported in (repo / ".goals").iterdir():
+        text = exported.read_text()
+        assert "SECRET-XYZ" not in text and "PRINTED-ONLY" not in text, exported.name
+
+
+def test_an_agent_cannot_write_a_precondition_result(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "is it here?")
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    path = repo / "evidence.json"
+    forged = {"precondition_id": pid, "passed": True}
+    path.write_text(json.dumps({"precondition_results": [forged]}))
+
+    assert "precondition_results" in _fails("phase", "evidence", "P2", "--file", str(path))
 
 
 def test_precondition_added_after_the_review_blocks_accept(repo: Path) -> None:
@@ -405,7 +433,7 @@ def test_precondition_that_times_out_fails(repo: Path, monkeypatch) -> None:
 
     out = _fails("phase", "review", "P2")
 
-    assert "cannot decide here" in out and "timed out after 1s" in out
+    assert "cannot decide here" in out and "it timed out or could not start" in out
 
 
 # --- 4. what a task adds to existing answers -------------------------------- #

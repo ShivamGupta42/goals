@@ -146,7 +146,7 @@ older Goals can still open a newer goal.
 | `decision_at_stake_recorded` | `goals assess decision` in `cli.py` | Sets the decision the answer supports |
 | `budget_recorded` | `goals assess budget` in `cli.py` | Sets or replaces the budget |
 | `precondition_recorded` | `goals assess precondition` in `cli.py` | Adds or replaces a precondition |
-| `preconditions_checked` | `runtime.run_gate` | Adds the passing preconditions to the reviewed phase's evidence and drops the failing ones |
+| `preconditions_checked` | `runtime.run_gate` | Sets the reviewed phase's precondition results: id, passed, exit code and output hash only |
 
 ## How the state, the handoff and the brief are rebuilt
 

@@ -144,9 +144,11 @@ phase order, so every later phase is held to them.
 | Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
 
-A precondition is run by the same function as a phase check (`run_check`). A
-passing one is kept in the reviewed phase's evidence, but does not count as proof
-of any criterion.
+A precondition is run by the same function as a phase check (`run_check`). Of a
+run, only the id, whether it passed, the exit code and a hash of the output are
+kept, on the reviewed phase. The output is never stored, and neither it nor the
+command goes into `.goals/`. A precondition does not count as proof of any
+criterion.
 
 **Stale proof.** `goals phase verify --input PATH` (or an `inputs` list on a
 check in the evidence) stores each file's sha256 with the check, taken just
