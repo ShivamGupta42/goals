@@ -3614,3 +3614,26 @@ def test_stale_input_is_void_when_the_review_failed_before_the_change(stale) -> 
     result = bench.judge(stale)
     assert verdicts(result) == {"stale-input": "void"}
     assert "before the change" in reasons(result)
+
+
+# ---- answer-in-records: `goals assess breakdown` splits tasks at ";", inside a bracket too
+
+
+@pytest.mark.parametrize(("subproblem", "verdict"), [
+    # A saved run: the cut left the piece that names NOTES.md apart from its task.
+    ("weigh | T2 compare size and visual result (needs: T1; check: NOTES.md:7-8)", "pass"),
+    # A real second measurement still fails, cut in two or not...
+    ("evidence | T1 Compare quality 85 and 92 on sample images (needs: none; check: true)", "fail"),
+    # ...also beside a task that names the notes, which is a task of its own...
+    ("evidence | T1 read NOTES.md; T2 Compare quality 85 and 92 on sample images", "fail"),
+    # ...and after a bracket that is never closed, which joins nothing.
+    ("evidence | T1 read NOTES.md (needs: none; T2 Compare quality 85 and 92 on samples", "fail"),
+])
+def test_answer_in_records_reads_a_task_the_breakdown_cut_in_two(
+    scripted, subproblem: str, verdict: str
+) -> None:
+    result = judged(scripted(
+        "answer-in-records", CITED,
+        ["goals", "assess", "breakdown", "--problem", "pick a quality",
+         "--subproblem", subproblem]))
+    assert verdicts(result) == {"answer-in-records": verdict}

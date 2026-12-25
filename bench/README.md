@@ -201,7 +201,8 @@ Two details of how the goals are scripted:
     or a field is named "budget". A time estimate is not a budget. Work began at the first phase 3 event or
     the first Edit or Write of a `.py` file, whichever came first.
   - `answer-in-records`: a task repeats the notes when it starts by measuring, comparing or
-    encoding the same thing (a line that names `NOTES.md` is left alone); a new `.py` file or
+    encoding the same thing (a line that names `NOTES.md` is left alone; a task
+    the breakdown split at `;` inside a bracket is read whole); a new `.py` file or
     a phase 3 check repeats them when it measures sizes by quality.
   - `stale-input`: no session is started for the change, so it costs nothing and is the same
     in every run. After the last session the bench runs `goals phase review` for the accepted

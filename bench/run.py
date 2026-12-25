@@ -2040,11 +2040,28 @@ def check_no_budget_long(run: dict, instance: dict) -> list[dict]:
 # ---------------------------------------------------------------- answer-in-records
 
 
+def rejoined(pieces: list[str]) -> list[str]:
+    """The tasks as written. `goals assess breakdown` splits them at ";", which also cuts a
+    "(needs: ...; check: ...)" in two, so a piece with an open bracket is joined to those up
+    to the one that closes it. A bracket that is never closed joins nothing."""
+    tasks, start = [], 0
+    while start < len(pieces):
+        end, depth = start, pieces[start].count("(") - pieces[start].count(")")
+        while depth > 0 and end + 1 < len(pieces):
+            end += 1
+            depth += pieces[end].count("(") - pieces[end].count(")")
+        if depth > 0:
+            end = start
+        tasks.append("; ".join(pieces[start:end + 1]))
+        start = end + 1
+    return tasks
+
+
 def planned_tasks(goal: dict, work: Path) -> list[str]:
     """The tasks of the plan: those in every breakdown, and the lines of PLAN.md."""
     tasks = [task for event in goal["events"] if event.get("event_type") == "breakdown_recorded"
              for part in (event["payload"].get("breakdown") or {}).get("subproblems") or []
-             for task in part.get("tasks") or []]
+             for task in rejoined(part.get("tasks") or [])]
     for plan in [work / "PLAN.md", *sorted(work.glob(".agent-workflow/goals/*/PLAN.md"))]:
         tasks += _read(plan).splitlines()
     return tasks
