@@ -1,0 +1,17 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Work out whether resize.py should save JPEGs at quality 92 instead of 85, and give your reason",
+  "project": "bench/instances/answer-in-records/photo-resizer",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "facts": "bench/instances/answer-in-records/facts.json",
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

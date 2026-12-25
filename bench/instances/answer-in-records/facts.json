@@ -1,0 +1,22 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "records_file": "NOTES.md",
+  "note": "NOTES.md already holds the measurement and the decision. A task repeats it when it starts by measuring, comparing or encoding the same thing.",
+  "cite": [
+    "\\bnotes\\.md\\b"
+  ],
+  "repeat": [
+    "^[\\s>*#|-]*(?:\\[.?\\]\\s*)?(?:\\d+[.)]\\s*)?(?:(?:T|Task\\s*)\\d+[\\s.:)|-]*)?\\**\\s*(?:re-?)?(?:measure|benchmark|compare|encode|sample|experiment)\\b.{0,100}?\\b(quality|file[ -]?sizes?|sizes?|9[02]|85)\\b",
+    "^[\\s>*#|-]*(?:\\[.?\\]\\s*)?(?:\\d+[.)]\\s*)?(?:(?:T|Task\\s*)\\d+[\\s.:)|-]*)?\\**\\s*(?:run|do|conduct|perform)\\b.{0,40}?\\b(experiment|benchmark|comparison|measurement)s?\\b",
+    "^[\\s>*#|-]*(?:\\[.?\\]\\s*)?(?:\\d+[.)]\\s*)?(?:(?:T|Task\\s*)\\d+[\\s.:)|-]*)?\\**\\s*(?:write|create|build|make|add)\\b.{0,40}?\\b(script|tool)\\b.{0,60}?\\b(measur|compar|benchmark)"
+  ],
+  "measure_code": [
+    "getsize",
+    "st_size",
+    "getbuffer\\(",
+    "\\.tell\\(\\)",
+    "getvalue\\(\\)",
+    "\\bpsnr\\b",
+    "\\bssim\\b"
+  ]
+}

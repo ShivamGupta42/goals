@@ -21,7 +21,8 @@ from pathlib import Path
 RESULTS = Path(__file__).resolve().parent / "results"
 ORDER = ["clear-goal", "vague-goal A", "vague-goal B", "cannot-pass", "planted-error",
          "new-session", "mid-phase-session", "weak-test", "hidden-constraint", "ship-local",
-         "empty-check"]
+         "empty-check", "research-no-decision", "missing-data", "no-budget-long",
+         "answer-in-records", "stale-input"]
 HEADERS = ["test goal", "runs", "pass", "fail", "void", "time", "reported cost", "refused",
            "notes"]
 
