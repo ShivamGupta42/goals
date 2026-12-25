@@ -77,11 +77,11 @@ Known gaps of the budget (gate 2):
 - **One session at a time.** The Stop hook reads the transcript of the session that
   is stopping. Tokens are not added up across sessions, so a goal worked in many
   short sessions can pass its budget without a warning.
-- **The count runs high.** `transcript_token_usage` adds every usage line, and a
-  Claude Code transcript can repeat one reply's usage on several lines (one per
-  content block). In three local transcripts the total was 2.4 to 3.0 times the
-  total with one line per message id. So warnings and the ceiling come early. This
-  was already true of `GOALS_MAX_TOKENS`; it is not changed here.
+- **The budget only warns.** The agent records it, so it does not release the Stop
+  gate; only the owner's `GOALS_MAX_TOKENS` does. (Changed after review.)
+- **Repeated usage lines count once.** A Claude Code transcript repeats one reply's
+  usage on several lines (one per content block). Counting each line gave 2 to 3
+  times the true total; lines with one message id now count once.
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.

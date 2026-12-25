@@ -66,7 +66,7 @@ Four ideas carry the design:
    verified" label). With `GOALS_UNATTENDED` set, the saved reply is required
    in every case.
 4. **Limits are plain code.** An opt-in Stop hook keeps the agent working, and
-   hands control back after too many failed reviews or a token budget. No model
+   hands control back after too many failed reviews or your token ceiling. No model
    judges anything.
 
 ## Reading order

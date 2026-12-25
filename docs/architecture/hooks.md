@@ -163,9 +163,11 @@ The checks run in exactly that order. Details:
   not guarded either.
 - **Waiting on you** means the brief has something for you to answer. Then the
   agent must be free to stop and ask.
-- **Token ceiling** (`GOALS_MAX_TOKENS`, else the goal's budget, else none):
+- **Token ceiling** (`GOALS_MAX_TOKENS`, else none; the goal's budget is never a
+  ceiling, because the agent records it):
   `transcript_token_usage` in `src/goals/token_budget.py` adds up input, output
-  and cache tokens over every usage line in the transcript file. A missing or
+  and cache tokens of every reply in the transcript file, counting a reply that
+  is written on several lines once. A missing or
   unreadable transcript, or a `GOALS_MAX_TOKENS` that is not a positive whole
   number, means no ceiling.
 - **Budget warning** (`_budget_warning`): at 25% and 50% of the goal's budget,
@@ -198,7 +200,7 @@ The checks run in exactly that order. Details:
 | Setting | Read by | Effect |
 |---|---|---|
 | `GOALS_ENFORCE` | `stop_payload` | Turns the Stop gate on |
-| `GOALS_MAX_TOKENS` | `_max_tokens` | Token ceiling for the Stop gate, in place of the goal's budget |
+| `GOALS_MAX_TOKENS` | `_max_tokens` | The only token ceiling of the Stop gate |
 | `GOALS_MAX_PHASE_ATTEMPTS` | `resolve_max_phase_attempts` | Failed-review cap, shared by the gate and the Stop hook |
 | `GOALS_RUNNER_STEP` | `record_user_prompt` | While set, no reply is recorded |
 | `GOALS_UNATTENDED` | `unattended_run` | Stricter proof rules; see [goal lifecycle](goal-lifecycle.md) |

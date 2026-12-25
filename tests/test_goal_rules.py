@@ -281,11 +281,19 @@ def test_enforced_stop_blocks_and_carries_the_warning(repo: Path, tmp_path: Path
     assert "Still worth it?" in payload["reason"] and "Still worth it?" in payload["systemMessage"]
 
 
-def test_budget_is_the_token_ceiling_when_the_env_is_unset(repo: Path, tmp_path: Path) -> None:
-    _budget("1000")
+def test_the_agents_own_budget_never_releases_the_stop_gate(repo: Path, tmp_path: Path) -> None:
+    _budget("1")  # the agent records this: it must not be able to switch blocking off
+
+    for _ in range(2):
+        assert _stop(repo, tmp_path, 10**9, enforce=True)["decision"] == "block"
+
+
+def test_the_owners_token_cap_releases_the_stop_gate(
+    repo: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv(MAX_TOKENS_ENV, "1000")
 
     assert "decision" not in _stop(repo, tmp_path, 1500, enforce=True)
-    assert _stop(repo, tmp_path, 1500, enforce=True) == {}
 
 
 def test_env_token_ceiling_beats_the_budget(repo: Path, tmp_path: Path, monkeypatch) -> None:

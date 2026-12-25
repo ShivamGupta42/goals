@@ -2210,8 +2210,8 @@ def assess_budget(
 ) -> None:
     """Record what the goal may spend and what ends it (needed before Execute).
 
-    The Stop hook warns once at a quarter and once at half of the tokens, and uses them
-    as its ceiling when GOALS_MAX_TOKENS is unset. Run it again to change the budget.
+    The Stop hook warns once at a quarter and once at half of the tokens. It never stops
+    on them: only your GOALS_MAX_TOKENS is a ceiling. Run it again to change the budget.
     """
 
     def run():

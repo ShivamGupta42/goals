@@ -37,7 +37,7 @@ in plain files you own.
 - **Learns how you decide.** For simple, reversible choices it stops asking and
   decides the way you have before. The risky or hard-to-undo ones still come to you.
 - **Stops on your terms.** Set a token budget and a finish condition, so a long
-  run can't go forever or quietly run up a bill.
+  run asks "still worth it?" instead of quietly running up a bill.
 - **Stays yours.** The plan, decisions, proof, and history are plain files you can
   read, edit, and resume in a new session — or hand to a different agent.
 
@@ -261,11 +261,11 @@ facts, not a transcript guess. Turn it on with `GOALS_ENFORCE=1`, and it hands
 control back to you when either guard trips:
 
 - a phase fails review too many times — `GOALS_MAX_PHASE_ATTEMPTS` (default 3); or
-- the session crosses a token budget — `GOALS_MAX_TOKENS`, or else the goal's own
-  budget (`goals assess budget`).
+- the session crosses your token ceiling, `GOALS_MAX_TOKENS`.
 
-A goal with a budget also asks "still worth it?" at a quarter and at half of it,
-with or without the gate. A goal made by `goals start` or `goals create` cannot
+A goal with a budget (`goals assess budget`) also asks "still worth it?" at a
+quarter and at half of it, with or without the gate. The budget only warns: the
+agent records it, so it never turns the gate off. A goal made by `goals start` or `goals create` cannot
 pass the P2 review without one.
 
 It never traps a finished, paused, or waiting-on-you goal, and fails open if

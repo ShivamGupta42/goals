@@ -45,7 +45,6 @@ from goals.models import (
     Event,
     EventType,
     GateVerdict,
-    GoalBudget,
     GoalSnapshot,
     GoalStatus,
     Phase,
@@ -78,9 +77,9 @@ RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
 
 #: Token ceiling for the enforced Stop gate: the gate stops trapping the agent once the
 #: session transcript's billed tokens reach this many — a deterministic budget guard in
-#: tokens, not USD. Unset, the goal's own budget (`goals assess budget`) is the ceiling;
-#: a goal without one has none, since any fixed number would arbitrarily cut off
-#: legitimately long sessions.
+#: tokens, not USD. Only the owner sets it. The goal's own budget (`goals assess budget`)
+#: never ends the block, because the agent records it; unset means no ceiling, since any
+#: fixed number would arbitrarily cut off legitimately long sessions.
 MAX_TOKENS_ENV = "GOALS_MAX_TOKENS"
 
 #: Shares of the goal's token budget at which the Stop hook asks "still worth it?".
@@ -305,8 +304,8 @@ def stop_payload(
     or nothing matches, the stop is allowed. Never blocks a finished/failed/paused/blocked
     goal, nor one waiting on the user. Two circuit breakers also force a stop even when
     agent work remains: the review-attempt cap, and — when ``transcript_path`` is supplied
-    and there is a token ceiling (``GOALS_MAX_TOKENS``, else the goal's budget) — the
-    ceiling. A goal with a budget also gets one "still worth it?" message at each of
+    and the owner set ``GOALS_MAX_TOKENS`` — that ceiling. The goal's own budget never
+    releases the block: it only drives one "still worth it?" message at each of
     ``BUDGET_MARKS``, enforced or not. All of this reads durable signals only, never the
     transcript's prose. Fail-open: any unexpected error allows the stop rather than
     trapping the agent (a Stop hook that errors out would otherwise be treated as a block).
@@ -342,7 +341,7 @@ def _block_reason(snapshot: GoalSnapshot, folder: Path | None, used: int | None)
     brief = build_goal_brief(snapshot)
     if brief.waiting_on != "agent":
         return ""  # waiting on the user (or no one) — don't block
-    cap = _max_tokens(snapshot.budget)
+    cap = _max_tokens()
     if cap is not None and used is not None and used >= cap:
         # The session has burned through its token budget. Re-blocking would
         # keep spending; hand control back to the user instead.
@@ -484,15 +483,15 @@ def _tokens_used(transcript_path: str | None) -> int | None:
         return None
 
 
-def _max_tokens(budget: GoalBudget | None = None) -> int | None:
-    """The token ceiling: ``GOALS_MAX_TOKENS``, else the goal's budget, else None.
+def _max_tokens() -> int | None:
+    """The owner's token ceiling, ``GOALS_MAX_TOKENS``, else None.
 
     A set but non-integer or non-positive value disables the ceiling rather than
     guessing a number: silently capping at a wrong value is worse than not capping.
     """
     raw = os.environ.get(MAX_TOKENS_ENV)
     if raw is None:
-        return budget.tokens if budget is not None else None
+        return None
     try:
         value = int(raw)
     except (TypeError, ValueError):

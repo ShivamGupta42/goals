@@ -154,8 +154,8 @@ Step by step:
    the next session's SessionStart block and `goals next` show it.
 9. **Stop.** When the agent tries to end its turn, the Stop hook runs. With
    `GOALS_ENFORCE` unset it always allows the stop. With it set, P4 now has work
-   for the agent, so it blocks, unless the goal waits on you, the token budget
-   is spent, or the review breaker has tripped. See [hooks](hooks.md).
+   for the agent, so it blocks, unless the goal waits on you, your token ceiling
+   is reached, or the review breaker has tripped. See [hooks](hooks.md).
 
 ## Files touched, in one table
 

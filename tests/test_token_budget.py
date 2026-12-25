@@ -64,3 +64,19 @@ def test_negative_values_contribute_zero(tmp_path: Path) -> None:
         ['{"message":{"usage":{"input_tokens":-999999,"output_tokens":7}}}'],
     )
     assert transcript_token_usage(transcript) == TokenUsage(output_tokens=7)
+
+
+def test_a_reply_written_on_several_lines_is_counted_once(tmp_path: Path) -> None:
+    # Claude Code writes one line per content block of a reply, each repeating its usage.
+    def line(message_id: str, output: int) -> str:
+        return (
+            '{"type":"assistant","message":{"id":"%s","usage":{"input_tokens":100,'
+            '"cache_read_input_tokens":1000,"output_tokens":%d}}}' % (message_id, output)
+        )
+
+    transcript = _write(tmp_path / "t.jsonl", [line("m1", 5), line("m1", 40), line("m1", 40),
+                                               line("m2", 7)])
+
+    assert transcript_token_usage(transcript) == TokenUsage(
+        input_tokens=200, cache_read_input_tokens=2000, output_tokens=47
+    )
