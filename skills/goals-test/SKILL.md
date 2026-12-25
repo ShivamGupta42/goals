@@ -27,7 +27,7 @@ A check that cannot fail proves nothing.
    id. Changing what the user confirmed needs their yes. A criterion you
    cannot pin down goes in `ambiguous` (review fails until settled) with a
    checkpoint (last section); write the rest.
-2. **Take a baseline.** Run the suite first to see old failures.
+2. **Take a baseline.** Run the suite first for old failures.
 3. **Turn each criterion into an `auto` check** whose `covers` is its id. For
    login, use a seeded test account, never real secrets. For UI, add a
    keyboard-only path and a contrast check.
@@ -52,7 +52,7 @@ A check that cannot fail proves nothing.
 
 ## Recording proof
 
-Add checks to the evidence draft `goals next` names:
+Add checks to the draft `goals next` names:
 
 ```json
 {
@@ -72,7 +72,7 @@ goals phase verify <PHASE>
 ```
 
 - Only the engine sets `ran` and `passed`; rerun verify after any change.
-  Checks rerun at the end: keep them true.
+  Checks rerun at the end: test the work, not Goals.
 - `DP-` and `A-` ids accept only a passing `auto` check. A `manual` check covers
   only `P#.C#` and never counts under `GOALS_UNATTENDED`.
 

@@ -16,6 +16,7 @@ from goals.models import (
     ArchitectureCheckReport,
     CapabilityCheckReport,
     CurrentCheckpointBrief,
+    GateFinding,
     GoalBrief,
     GoalIssueReport,
     GoalSnapshot,
@@ -25,7 +26,7 @@ from goals.models import (
     PhaseStatus,
     PortableExport,
 )
-from goals.gates import check_names
+from goals.gates import check_names, rerun_findings
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     GOALS_METADATA_PREFIXES,
@@ -68,12 +69,11 @@ class WorkflowCheck:
     registry_count: int
     portable_path: Path | None = None
     rerun: RerunReport | None = None  # only when the recorded checks were run again
-    unrechecked: tuple[tuple[str, str], ...] = ()  # not reached, and nobody agreed to that
+    rerun_open: tuple[GateFinding, ...] = ()  # what the rerun leaves against finishing
 
     @property
     def passed(self) -> bool:
-        failed = self.rerun is not None and bool(self.rerun.failed)
-        return self.health.passed and not failed and not self.unrechecked
+        return self.health.passed and not self.rerun_open
 
 
 @dataclass(frozen=True)
@@ -182,15 +182,13 @@ def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> 
         registry_count=health.registry_count,
         portable_path=Path(export.markdown_path) if export is not None else None,
         rerun=ran,
-        unrechecked=_unrechecked(cwd, snapshot, ran) if ran is not None else (),
+        rerun_open=_rerun_open(cwd, snapshot, ran) if ran is not None else (),
     )
 
 
-def _unrechecked(
-    cwd: Path, snapshot: GoalSnapshot, ran: RerunReport
-) -> tuple[tuple[str, str], ...]:
+def _rerun_open(cwd: Path, snapshot: GoalSnapshot, ran: RerunReport) -> tuple[GateFinding, ...]:
     agreed = accepted_unrechecked(cwd, snapshot)
-    return tuple(check for check in ran.not_rechecked if check not in agreed)
+    return tuple(rerun_findings(snapshot, ran.not_rechecked, ran.state_checks, agreed))
 
 
 def _rerun_section(report: WorkflowCheck) -> list[str]:
@@ -199,20 +197,14 @@ def _rerun_section(report: WorkflowCheck) -> list[str]:
         return []
     lines = [f"{len(ran.results) - len(ran.failed)} check(s) passed again."]
     if ran.failed:
-        again = ", ".join(
-            f"`goals phase verify {phase_id}`"
-            for phase_id in dict.fromkeys(phase_id for phase_id, _ in ran.failed)
-        )
-        lines.append(
-            f"Failed now, so the proof is stale: {check_names(ran.failed)}. Fix the cause, run "
-            f"{again}, then review and accept."
-        )
+        lines.append(f"Failed now, so the proof is stale: {check_names(ran.failed)}.")
     if ran.not_rechecked:
         lines.append(f"Time cap reached, not rechecked: {check_names(ran.not_rechecked)}.")
     if ran.state_checks:
         lines.append(
-            f"Not rerun, they read the goal's own state: {check_names(ran.state_checks)}."
+            f"Not rerun, they only read the goal's own state: {check_names(ran.state_checks)}."
         )
+    lines += [finding.message for finding in report.rerun_open]
     return ["", "## Rerun Of Recorded Checks", _bullets(lines, empty="")]
 
 

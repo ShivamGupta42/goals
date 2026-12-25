@@ -20,6 +20,7 @@ from goals.proof_inputs import reads_goal_state
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
 from goals.storage import EventStore
+from goals.workflows import check_workflow
 
 runner = CliRunner()
 
@@ -274,35 +275,61 @@ def test_a_check_cut_short_by_the_cap_is_not_rechecked_rather_than_failed(
     assert _phase("P1").status == "accepted"
 
 
-def test_checks_that_read_the_goals_own_state_are_listed_not_rerun(repo: Path) -> None:
+def _reads_the_record(repo: Path) -> str:
+    """True while P2 is being worked on, and never again: a rerun could only fail."""
     goal = f".agent-workflow/goals/{load_active_snapshot(repo).goal_id}/goal.json"
-    # True while P2 is being worked on, and never again: a rerun could only fail.
-    _ready_for_final_review(repo, P2=f"""grep -q '"current_phase": "P2"' {goal}""")
+    return f"""grep -q '"current_phase": "P2"' {goal}"""
 
-    out = _ok("phase", "review", "P4")
 
-    assert "not rerun" in out and f"P2/{_ids('P2')[0]}" in out
-    assert _phase("P2").status == "accepted"
+def test_checks_that_only_read_the_goals_state_need_the_users_yes(repo: Path) -> None:
+    _ready_for_final_review(repo, P2=_reads_the_record(repo))
+
+    out = _fails("phase", "review", "P4")
+
+    assert "own state" in out and f"P2/{_ids('P2')[0]}" in out
+    assert "goals checkpoint record P4 not-rechecked" in out
+    assert _phase("P2").status == "accepted"  # not run is not the same as failed
+    _fails("check", "--rerun", "--strict")
+    _ask_to_skip()
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+
+    said = _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+
+    assert "agreed to finish without them" in said and f"P2/{_ids('P2')[0]}" in said
+    assert load_active_snapshot(repo).status == "complete"
+    assert check_workflow(repo, rerun=True).passed
+
+
+def test_a_work_check_mixed_with_a_record_read_is_rerun(repo: Path) -> None:
+    _ready_for_final_review(repo, P2=f"{ON_DATA} && test -s .goals/GOAL.md")
+    (repo / "data.csv").write_text("2\n")
+
+    out = _fails("phase", "review", "P4")
+
+    assert "goals phase verify P2" in out and _phase("P2").status != "accepted"
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        "goals check | grep -q 'Status: active'",
-        "goals next --agent claude | grep -q 'Current phase: P1'",
-        "cd /tmp/x && goals dashboard >/dev/null",
-        "GOALS_HOME=/tmp/h goals brief",
+        "goals check",
+        "goals brief >/dev/null",
+        "goals dashboard > /dev/null 2>&1",
         "! goals validate",
+        "GOALS_HOME=/tmp/h goals brief",
         "uv run goals check",
         "uv run --no-sync python -m goals check",
         "/usr/local/bin/goals check",
-        "test -f a; goals check",
+        "goals check  # && python3 check.py",
         "grep -q x .agent-workflow/goals/abc/goal.json",
+        "grep -q 'a|b;c' /tmp/w/.agent-workflow/goals/abc/events.jsonl",
         "test -s .agent-workflow/goals/abc/dashboard.html",
         "test -s .goals/GOAL.md",
+        "[ -s .goals/goal-state.json ]",
     ],
 )
-def test_a_command_that_reads_goal_state_is_recognised(command: str) -> None:
+def test_a_lone_read_of_goal_state_is_recognised(command: str) -> None:
     assert reads_goal_state(command)
 
 
@@ -310,17 +337,127 @@ def test_a_command_that_reads_goal_state_is_recognised(command: str) -> None:
     "command",
     [
         "python3 totals.py && python3 check_report.py",
+        "goals check | grep -q 'Status: active'",
+        "goals check | python3 check.py",
+        "cd /tmp/x && goals dashboard >/dev/null",
+        "test -f a; goals check",
+        "python3 check.py && goals check",
+        "goals check || python3 check.py",
+        "goals check\npython3 check.py",
+        "goals check & python3 check.py",
+        "goals check x#y && python3 check.py",
+        'goals note --stopped "$(python3 check.py)" --next x',
+        "goals check `python3 check.py`",
+        "(goals check)",
+        "grep -q x .goals/GOAL.md totals.csv",
+        "grep -q x .agent-workflow/goals/abc/goal.json && test -f totals.csv",
+        "python3 check.py .agent-workflow/goals/abc/goal.json",
+        "python3 check.py # .goals/GOAL.md",
+        "test -f totals.csv # goals check",
+        "grep -e x .goals/GOAL.md",
         "cd goals && pytest",
         "test -d src/goals",
         "cat src/goals/cli.py",
         "echo goals",
-        "grep -q '^## Risks' .agent-workflow/goals/abc/PLAN.md",
         "test -f goal.json",
         "./goals/run.sh",
+        "grep -q '^## Risks' .agent-workflow/goals/abc/PLAN.md",
+        "goals check 'unbalanced",
     ],
 )
-def test_a_command_about_the_work_is_rerun(command: str) -> None:
+def test_a_command_that_could_check_the_work_is_rerun(command: str) -> None:
     assert not reads_goal_state(command)
+
+
+# --- an accepted phase whose proof is not whole never finishes a goal ------- #
+def test_an_accepted_check_that_failed_since_blocks_the_finish(repo: Path) -> None:
+    _ready_for_final_review(repo, P2=ON_DATA)
+    (repo / "data.csv").write_text("2\n")
+    _fails("phase", "verify", "P2")  # P2 stays accepted with a failed check
+    assert _phase("P2").status == "accepted"
+
+    out = _fails("phase", "review", "P4")
+
+    assert "P2" in out and _ids("P2")[0] in out and "goals phase verify P2" in out
+
+
+def test_an_accepted_phase_verified_again_needs_its_review(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "verify", "P2")  # drops P2's review
+
+    out = _fails("phase", "review", "P4")
+
+    assert "goals phase review P2" in out
+    _ok("phase", "review", "P2")
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+
+
+def test_an_accepted_check_that_never_ran_blocks_the_finish(repo: Path) -> None:
+    checks = [
+        {"covers": f"P2.C{n}", "kind": "auto", "command": PLAIN, "verification_id": f"V-{n}"}
+        for n in (1, 2)
+    ]
+    checks.append({"covers": "extra", "kind": "auto", "command": ON_DATA,
+                   "verification_id": "V-never"})
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", "P2", "--file", str(path))
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.PHASE_VERIFIED,
+        payload={"phase_id": "P2", "verifications": [
+            {"verification_id": f"V-{n}", "ran": True, "passed": True, "exit_code": 0}
+            for n in (1, 2)]}))
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+    for phase_id in ("P1", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+
+    out = _fails("phase", "review", "P4")
+
+    assert "V-never" in out and "was never run" in out
+
+
+# --- the user's yes is about the proof they were asked about ---------------- #
+def _accept_as(repo: Path, phase_id: str, command: str) -> None:
+    """Accept a phase whose check ids stay the same from one recording to the next."""
+    checks = [
+        {"covers": f"{phase_id}.C{n}", "kind": "auto", "command": command,
+         "verification_id": f"V-{phase_id}-{n}"}
+        for n in range(1, CRITERIA[phase_id] + 1)
+    ]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", phase_id, "--file", str(path))
+    _ok("phase", "verify", phase_id)
+    _ok("phase", "review", phase_id)
+    _ok("phase", "accept", phase_id)
+
+
+@pytest.mark.parametrize("command", [f"{PLAIN} && test -d .", PLAIN])
+def test_a_yes_does_not_carry_over_to_new_proof_under_old_ids(
+    repo: Path, monkeypatch, command: str
+) -> None:
+    for phase_id in ("P1", "P2"):
+        _accept(repo, phase_id)
+    _accept_as(repo, "P3", PLAIN)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask_to_skip()
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+    _ok("phase", "review", "P4")
+    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+    _accept_as(repo, "P3", command)  # the same ids: another command, or the same run again
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+
+    out = _fails("phase", "review", "P4")
+
+    (finding,) = [line for line in out.splitlines() if "can't finish on them" in line]
+    assert "P3/V-P3-1" in finding and "P2/" not in finding
 
 
 def test_check_reruns_only_when_asked(repo: Path) -> None:

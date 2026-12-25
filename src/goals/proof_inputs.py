@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import shlex
 from pathlib import Path
 
+from goals.empty_checks import split_command
 from goals.models import Verification
 
 
@@ -48,27 +50,85 @@ def goals_record_refusal(worktree: Path, raw: str) -> str:
     )
 
 
-#: `goals` run as a command: first, or after `;`, `&`, `|`, `(`, a backtick or a new line,
-#: optionally after `!`, `NAME=value` settings, `uv run` or `python -m`, or by its path.
-_RUNS_GOALS = re.compile(
-    r"(?:^|[;&|(`\n])\s*(?:!\s*)?(?:\w+=\S*\s+)*"
-    r"(?:uv\s+run\s+(?:-\S+\s+)*)?(?:python[\d.]*\s+-m\s+)?(?:\S*/)?goals(?=[\s;&|)`]|$)"
-)
-#: A file Goals rewrites as it works, named in a command.
+#: A file Goals rewrites as it works, as a whole path.
 _GOALS_RECORD = re.compile(
-    r"\.agent-workflow\b.*\b(?:goal\.json|events\.jsonl|dashboard\.html|handoff\.md)\b"
-    r"|\.goals/(?:goal\.md|goal-state\.json)",
-    re.IGNORECASE | re.DOTALL,
+    r"(?:^|/)(?:\.agent-workflow/goals/[^/]+/"
+    r"(?:goal\.json|events\.jsonl|dashboard\.html|handoff\.md|architecture\.md)"
+    r"|\.goals/(?:goal\.md|goal-state\.json))$",
+    re.IGNORECASE,
 )
+#: Commands that only read the files they name; for the first two, after a pattern.
+_PATTERN_FIRST = frozenset({"grep", "jq"})
+_READERS = _PATTERN_FIRST | {"cat", "head", "tail", "wc", "ls", "stat", "test", "[", "[["}
+_OPERATOR_CHARS = frozenset("();<>|&")
 
 
 def reads_goal_state(command: str) -> bool:
-    """Whether a check asks about the goal's own state: it runs ``goals`` or reads a record.
+    """Whether a check only asks about the goal's own state: one ``goals`` call, or one read.
 
     Such a check holds at one moment of the goal ("P2 is the current phase") and Goals
     changes what it reads by working, so running it again says nothing about the work.
+    Anything that could also check the work (a pipe, `&&`, a second command, a
+    substitution, another file) is not one, and is run again.
     """
-    return bool(_RUNS_GOALS.search(command) or _GOALS_RECORD.search(command))
+    words = _lone_invocation(command)
+    if not words:
+        return False
+    program, operands = words[0], words[1:]
+    if program == "uv" and operands[:1] == ["run"]:
+        rest = operands[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[1:]
+        program, operands = (rest[0], rest[1:]) if rest else ("", [])
+    if re.fullmatch(r"python[\d.]*", program) and operands[:1] == ["-m"]:
+        program, operands = (operands[1], operands[2:]) if operands[1:] else ("", [])
+    if program.rpartition("/")[2] == "goals":
+        return True
+    if program not in _READERS:
+        return False
+    if program in _PATTERN_FIRST and any(
+        word.startswith(("-e", "-f", "--regexp", "--file")) for word in operands
+    ):
+        return False  # the pattern is elsewhere, so which words are files is not plain
+    paths = [word for word in operands if not word.startswith("-") and word not in {"]", "]]"}]
+    if program in _PATTERN_FIRST:
+        paths = paths[1:]
+    return bool(paths) and all(_GOALS_RECORD.search(path) for path in paths)
+
+
+def _lone_invocation(command: str) -> list[str]:
+    """The words of a command that runs exactly one program, or [] for any other.
+
+    Comments, redirections, a leading `!` and `NAME=value` settings are left out.
+    """
+    if "`" in command or "$(" in command:
+        return []
+    parts = split_command(command)  # cuts at ; && || and new lines, and drops comments
+    if len(parts) != 1:
+        return []
+    lexer = shlex.shlex(parts[0][1], posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    words: list[str] = []
+    target = False  # the next token is where a redirection points
+    for token in tokens:
+        if target:
+            target = False
+        elif token and set(token) <= _OPERATOR_CHARS:
+            if not set(token) & {"<", ">"} or set(token) & {"|", "("}:
+                return []  # a pipe, a background job or a subshell
+            target = True
+            if words and words[-1].isdigit():
+                words.pop()  # the `2` of `2>&1`
+        else:
+            words.append(token)
+    while words and (words[0] == "!" or re.match(r"[A-Za-z_]\w*=", words[0])):
+        words.pop(0)
+    return words
 
 
 def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:

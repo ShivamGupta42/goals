@@ -476,8 +476,13 @@ def check(
                                     "results": [
                                         r.model_dump(mode="json") for r in report.rerun.results
                                     ],
-                                    "not_rechecked": report.rerun.not_rechecked,
-                                    "state_checks": report.rerun.state_checks,
+                                    "not_rechecked": [
+                                        c._asdict() for c in report.rerun.not_rechecked
+                                    ],
+                                    "state_checks": [
+                                        c._asdict() for c in report.rerun.state_checks
+                                    ],
+                                    "open": [f.message for f in report.rerun_open],
                                 }
                             }
                             if report.rerun is not None

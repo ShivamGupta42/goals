@@ -27,6 +27,7 @@ from goals.git_ops import (
 from goals.gates import (
     IN_RUN_ENV,
     NOT_RECHECKED_CHECKPOINT,
+    SkippedCheck,
     auto_check_proves,
     check_names,
     empty_check_note,
@@ -504,7 +505,9 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
     if rerun is not None:
         agreed = accepted_unrechecked(cwd, snapshot)
-        goal += rerun_findings(snapshot, rerun.not_rechecked, agreed, reviewing=phase_id)
+        goal += rerun_findings(
+            snapshot, rerun.not_rechecked, rerun.state_checks, agreed, reviewing=phase_id
+        )
         notes += rerun_notes(rerun, agreed)
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
@@ -735,11 +738,11 @@ def _check_preconditions(
 
 @dataclass(frozen=True)
 class RerunReport:
-    """One pass over a goal's recorded checks. Checks are ``(phase id, verification id)``."""
+    """One pass over a goal's recorded checks."""
 
     results: list[RerunResult]
-    not_rechecked: list[tuple[str, str]]  # the pass's time cap was reached first
-    state_checks: list[tuple[str, str]]  # they read the goal's own state: never run again
+    not_rechecked: list[SkippedCheck]  # the pass's time cap was reached first
+    state_checks: list[SkippedCheck]  # they only read the goal's own state: never run again
 
     @property
     def failed(self) -> list[tuple[str, str]]:
@@ -785,7 +788,9 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
         for v in phase.evidence.verifications:
             if v.kind != "auto" or not v.command.strip() or not (v.ran and v.passed):
                 continue
-            check = (phase.phase_id, v.verification_id)
+            check = SkippedCheck(
+                phase.phase_id, v.verification_id, phase.proof_revision, text_sha256(v.command)
+            )
             if reads_goal_state(v.command):
                 report.state_checks.append(check)
                 continue
@@ -806,7 +811,7 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
                     output_sha256=run["output_sha256"],
                 )
             )
-    if report.results or report.not_rechecked:
+    if report.results or report.not_rechecked or report.state_checks:
         append_event(
             cwd,
             Event(
@@ -814,10 +819,8 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
                 event_type=EventType.CHECKS_RERUN,
                 payload={
                     "results": [r.model_dump() for r in report.results],
-                    "not_rechecked": [
-                        {"phase_id": phase_id, "verification_id": check_id}
-                        for phase_id, check_id in report.not_rechecked
-                    ],
+                    "not_rechecked": [check._asdict() for check in report.not_rechecked],
+                    "state_checks": [check._asdict() for check in report.state_checks],
                 },
             ),
         )
@@ -835,23 +838,25 @@ def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | Non
     return run
 
 
-def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[tuple[str, str]]:
-    """The checks the user agreed to finish without.
+def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]:
+    """The skipped checks the user agreed to finish without.
 
-    A yes covers the checks the last rerun had not reached when the question was put to
-    them, and no others. It counts only when closed on their recorded reply, or (never in
-    an unattended run) with ``--unverified`` on a host that records none.
+    A yes covers the checks the last rerun had skipped when the question was put to them,
+    as they were then (their command and evidence), and no others. It counts only when
+    closed on their recorded reply, or (never in an unattended run) with ``--unverified``
+    on a host that records none.
     """
     last = snapshot.phases[-1].phase_id
-    listed: set[tuple[str, str]] = set()
-    asked: set[tuple[str, str]] = set()
+    listed: set[SkippedCheck] = set()
+    asked: set[SkippedCheck] = set()
     asked_at = ""
-    agreed: set[tuple[str, str]] = set()
+    agreed: set[SkippedCheck] = set()
     for event in EventStore(active_goal_dir(cwd)).read_events():
         if event.event_type == EventType.CHECKS_RERUN:
             listed = {
-                (item["phase_id"], item["verification_id"])
-                for item in event.payload.get("not_rechecked", [])
+                SkippedCheck(*(item.get(field, "") for field in SkippedCheck._fields))
+                for key in ("not_rechecked", "state_checks")
+                for item in event.payload.get(key, [])
             }
         if (
             event.event_type != EventType.PHASE_CHECKPOINT_RECORDED
@@ -871,22 +876,15 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[tuple[str, st
     return agreed
 
 
-def rerun_notes(rerun: RerunReport, agreed: set[tuple[str, str]]) -> list[str]:
-    """What a rerun left out and a review does not block on: said, never silent."""
-    notes = []
-    skipped = [check for check in rerun.not_rechecked if check in agreed]
-    if skipped:
-        notes.append(
-            f"Note: {len(skipped)} check(s) were not rechecked (the rerun's time cap); the "
-            f"user agreed to finish without them: {check_names(skipped)}."
-        )
-    if rerun.state_checks:
-        notes.append(
-            f"Note: {len(rerun.state_checks)} check(s) were not rerun because they read the "
-            "goal's own state, which changes as Goals works: "
-            f"{check_names(rerun.state_checks)}."
-        )
-    return notes
+def rerun_notes(rerun: RerunReport, agreed: set[SkippedCheck]) -> list[str]:
+    """What a rerun left out and a review no longer blocks on: said, never silent."""
+    skipped = [c for c in [*rerun.not_rechecked, *rerun.state_checks] if c in agreed]
+    if not skipped:
+        return []
+    return [
+        f"Note: {len(skipped)} check(s) were not rechecked, and the user agreed to finish "
+        f"without them: {check_names(skipped)}."
+    ]
 
 
 def _rerun_before_finishing(cwd: Path, phase_id: str) -> None:
@@ -894,7 +892,11 @@ def _rerun_before_finishing(cwd: Path, phase_id: str) -> None:
     rerun = rerun_checks(cwd, also=phase_id)
     snapshot = load_active_snapshot(cwd)
     open_findings = rerun_findings(
-        snapshot, rerun.not_rechecked, accepted_unrechecked(cwd, snapshot)
+        snapshot,
+        rerun.not_rechecked,
+        rerun.state_checks,
+        accepted_unrechecked(cwd, snapshot),
+        finishing=phase_id,
     )
     if open_findings:
         raise GoalsError(

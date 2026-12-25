@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from collections.abc import Collection, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
@@ -21,6 +22,7 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
+    PhaseStatus,
     PreconditionResult,
     Verification,
 )
@@ -196,48 +198,114 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
 NOT_RECHECKED_CHECKPOINT = "not-rechecked"
 
 
-def check_names(checks: Sequence[tuple[str, str]], limit: int = 12) -> str:
-    """``P2/V-1, P3/V-2`` for ``(phase id, verification id)`` pairs, cut to ``limit``."""
+class SkippedCheck(NamedTuple):
+    """A recorded check a rerun did not run, and the exact proof it belongs to."""
+
+    phase_id: str
+    verification_id: str
+    proof_revision: str
+    command_sha256: str
+
+
+def check_names(checks: Sequence[tuple[str, ...]], limit: int = 12) -> str:
+    """``P2/V-1, P3/V-2`` for checks that start ``(phase id, verification id)``."""
     more = f" (+{len(checks) - limit} more)" if len(checks) > limit else ""
-    return ", ".join(f"{phase_id}/{check_id}" for phase_id, check_id in checks[:limit]) + more
+    return ", ".join(f"{check[0]}/{check[1]}" for check in checks[:limit]) + more
+
+
+def unproven_acceptance(phase: Phase) -> list[GateFinding]:
+    """Why an accepted phase's proof is not whole: a check that did not pass, or no review.
+
+    Running checks again after the accept drops the review and can leave a failed check on
+    a phase that still says accepted. A rerun's own failures are told by ``stale_proof``.
+    """
+    checks = phase.evidence.verifications if phase.evidence is not None else []
+    again = (
+        f"Run `goals phase verify {phase.phase_id}`, then `goals phase review {phase.phase_id}`."
+    )
+    findings = [
+        GateFinding(
+            fact_type=GateFactType.STALE_PROOF,
+            message=(
+                f"{phase.phase_id}'s proof is not whole: its check {v.verification_id} (covers "
+                f"{v.covers}) {'failed the last time it ran' if v.ran else 'was never run'}. "
+                f"{again}"
+            ),
+            ref=v.verification_id,
+        )
+        for v in checks
+        if v.kind == "auto"
+        and v.command.strip()
+        and not v.rerun_failed
+        and not (v.ran and v.passed)
+    ]
+    if findings or any(v.rerun_failed for v in checks):
+        return findings
+    if phase.reviews and phase.reviews[-1].verdict == GateVerdict.PASS:
+        return []
+    return [
+        GateFinding(
+            fact_type=GateFactType.STALE_PROOF,
+            message=(
+                f"{phase.phase_id} has no passing review of the proof it holds now. Run "
+                f"`goals phase review {phase.phase_id}`."
+            ),
+            ref=phase.phase_id,
+        )
+    ]
 
 
 def rerun_findings(
     snapshot: GoalSnapshot,
-    not_rechecked: Sequence[tuple[str, str]],
-    accepted: Collection[tuple[str, str]],
+    not_rechecked: Sequence[SkippedCheck],
+    state_checks: Sequence[SkippedCheck],
+    accepted: Collection[SkippedCheck],
     *,
     reviewing: str = "",
+    finishing: str = "",
 ) -> list[GateFinding]:
-    """What a rerun of the recorded checks leaves standing against finishing the goal.
+    """What stands against finishing the goal once its recorded checks have been run again.
 
-    ``reviewing`` names the phase whose own stale checks the review reports itself.
-    ``accepted`` holds the checks the user agreed to finish without.
+    ``reviewing`` names the phase the review judges itself, and ``finishing`` the one about
+    to be accepted. ``accepted`` holds the skipped checks the user agreed to finish without.
     """
-    findings = [
+    others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
+    findings = [finding for phase in others for finding in stale_proof(phase, None)]
+    findings += [
         finding
-        for phase in snapshot.phases
-        if phase.phase_id != reviewing
-        for finding in stale_proof(phase, None)
+        for phase in others
+        if phase.status == PhaseStatus.ACCEPTED or phase.phase_id == finishing
+        for finding in unproven_acceptance(phase)
     ]
-    skipped = [check for check in not_rechecked if check not in accepted]
-    if skipped:
-        last = snapshot.phases[-1].phase_id
-        record = f"goals checkpoint record {last} {NOT_RECHECKED_CHECKPOINT}"
-        findings.append(
-            GateFinding(
-                fact_type=GateFactType.NOT_RECHECKED,
-                message=(
-                    f"{len(skipped)} recorded check(s) were not rechecked, because the time "
-                    f"cap of one rerun was reached: {check_names(skipped)}. The goal can't "
-                    "finish on them unless the user accepts that. Ask them: run "
-                    f"`{record} --kind approval --status needs_user`, name these checks to "
-                    f"them and end your turn; on their yes run `{record} --status passed`. "
-                    "Or give the rerun more time with GOALS_RERUN_CAP_SECONDS."
-                ),
-                ref=NOT_RECHECKED_CHECKPOINT,
-            )
+    cut = [check for check in not_rechecked if check not in accepted]
+    state = [check for check in state_checks if check not in accepted]
+    if not (cut or state):
+        return findings
+    reasons, ways = [], []
+    if cut:
+        reasons.append(
+            f"{check_names(cut)} not rechecked, because the time cap of one rerun was reached"
         )
+        ways.append("give the rerun more time with GOALS_RERUN_CAP_SECONDS")
+    if state:
+        reasons.append(
+            f"{check_names(state)} not rerun, because they only read the goal's own state"
+        )
+        ways.append("record that phase's evidence again with checks about the work")
+    record = f"goals checkpoint record {snapshot.phases[-1].phase_id} {NOT_RECHECKED_CHECKPOINT}"
+    findings.append(
+        GateFinding(
+            fact_type=GateFactType.NOT_RECHECKED,
+            message=(
+                f"{len(cut) + len(state)} recorded check(s) were not run again: "
+                f"{'; '.join(reasons)}. The goal can't finish on them unless the user accepts "
+                f"that. Ask them: run `{record} --kind approval --status needs_user`, name "
+                f"these checks to them and end your turn; on their yes run `{record} --status "
+                f"passed`. Or {' or '.join(ways)}."
+            ),
+            ref=NOT_RECHECKED_CHECKPOINT,
+        )
+    )
     return findings
 
 
