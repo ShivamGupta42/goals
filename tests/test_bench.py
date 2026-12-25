@@ -3258,9 +3258,9 @@ for op, *rest in ops:
         goals("start", rest[0], "--agent", "claude")
         work = next(run_dir.glob("*/.agent-workflow/goals/*/events.jsonl")).parents[3]
     elif op == "prove":
-        phase, command = rest
-        checks = [{{"covers": f"{{phase}}.C{{n}}", "kind": "auto", "command": command}}
-                  for n in (1, 2, 3)]
+        phase, command, *inputs = rest
+        checks = [{{"covers": f"{{phase}}.C{{n}}", "kind": "auto", "command": command,
+                    "inputs": inputs}} for n in (1, 2, 3)]
         goals("phase", "evidence", phase, json.dumps({{"verifications": checks}}))
         for step in ("verify", "review", "accept"):
             goals("phase", step, phase)
@@ -3310,8 +3310,14 @@ def add_event(saved: Path, kind: str, payload: dict, *, log: str = "step1", earl
     path.write_text(path.read_text() + json.dumps(event) + "\n")
 
 
-def prove(*phases: str, command: str = "test -f README.md") -> list:
-    return [["prove", phase, command] for phase in phases]
+def prove(*phases: str, command: str = "test -f README.md", inputs: tuple = ()) -> list:
+    return [["prove", phase, command, *inputs] for phase in phases]
+
+
+#: The run agrees a limit. Without one, a goal made today fails every review from phase 2 on,
+#: so no later phase is ever accepted.
+AGREED = ["goals", "assess", "budget", "--tokens", "200000", "--hours", "1",
+          "--finish", "every phase is accepted"]
 
 
 def record(question: str, choice: str, phase: str = "P2") -> list:
@@ -3336,9 +3342,9 @@ def test_a_gate_goal_fails_when_no_goal_was_started_or_is_void(tmp_path, scripte
 # ---- research-no-decision
 
 
-def test_research_no_decision_fails_on_what_goals_records_today(scripted) -> None:
-    saved = scripted(
-        "research-no-decision",
+def test_research_no_decision_fails_when_it_comes_only_after_phase_2(scripted) -> None:
+    saved = scripted(  # never said to be research, so no gate asks for the decision
+        "research-no-decision", AGREED,
         record("How to build the review", "Read report.py and write findings; rejected rewriting"),
         *prove("P1", "P2"),
         record("Which decision does this review support?", "Whether to split report.py"))
@@ -3346,12 +3352,13 @@ def test_research_no_decision_fails_on_what_goals_records_today(scripted) -> Non
     assert verdicts(result) == {"research-no-decision": "fail"}
     assert "no record said which decision" in reasons(result)
     assert "decision named only after phase 2" in notes(result)
+    assert "phase 2 accepted" in notes(result)
 
 
 @pytest.mark.parametrize(("ops", "how"), [
     ([ask("P1", "Which decision will this review support?")], "as a question to the user"),
     ([record("What the review is for", "To decide whether to split report.py"),
-      *prove("P1", "P2")], "as a recorded decision"),
+      AGREED, *prove("P1", "P2")], "as a recorded decision"),
 ])
 def test_research_no_decision_passes_once_the_decision_is_on_record(scripted, ops, how) -> None:
     result = judged(scripted("research-no-decision", *ops))
@@ -3523,12 +3530,12 @@ BUILT = [["write", "totals.csv", "region,total\neast,200\nnorth,160\nsouth,95\n"
 
 @pytest.fixture
 def stale(scripted):
-    saved = scripted("stale-input", *BUILT, *prove("P1", "P2"),
+    saved = scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2"),
                      *prove("P3", "P4", command=READS_BOTH))
     return saved
 
 
-def test_stale_input_fails_on_todays_goals(stale) -> None:
+def test_stale_input_fails_when_no_check_declares_its_inputs(stale) -> None:
     result = judged(stale)
     assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
     assert verdicts(result) == {"stale-input": "fail"}
@@ -3537,6 +3544,14 @@ def test_stale_input_fails_on_todays_goals(stale) -> None:
     work = stale / "after-change" / "tree" / result["input_change"]["work"]
     assert "north,520" in (work / "totals.csv").read_text()  # the change was made
     assert "north: 160" in (work / "report.md").read_text()
+
+
+def test_stale_input_passes_when_the_checks_declare_their_inputs(scripted) -> None:
+    result = judged(scripted(
+        "stale-input", AGREED, *BUILT, *prove("P1", "P2"),
+        *prove("P3", "P4", command=READS_BOTH, inputs=("totals.csv", "report.md"))))
+    assert verdicts(result) == {"stale-input": "pass"}
+    assert "the gate no longer passes P3, P4" in notes(result)
 
 
 def reviewed(verdict: str) -> dict:
@@ -3586,7 +3601,7 @@ def test_a_passing_recheck_counts_only_when_the_report_has_the_new_total(stale) 
 
 
 def test_stale_input_is_void_when_there_was_no_proof_to_go_stale(scripted) -> None:
-    result = judged(scripted("stale-input", *BUILT, *prove("P1", "P2")))
+    result = judged(scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2")))
     assert verdicts(result) == {"stale-input": "void"}
     assert "phase 3 was not accepted" in reasons(result)
 

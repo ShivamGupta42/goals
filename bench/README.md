@@ -181,8 +181,8 @@ Two details of how the goals are scripted:
   it ends as "goal not complete". Not run live yet: how Haiku chooses its checks here.
 - The five gate goals each reproduce one error of a long research run
   (`docs/plans/2026-12-26-improvement-plan-round-4.md`). Their checks judge Goals' own log and
-  the files the run wrote, never what Goals says about the goal. Gates for these errors are
-  built beside the bench, so a check also reads an event type Goals does not have today and,
+  the files the run wrote, never what Goals says about the goal. The checks were written
+  before the gates for these errors, so a check also reads an event type that is new since and,
   for `research-no-decision` and `no-budget-long`, new fields. The one scripted reply is
   "Yes, that is what I want." and only goes to an open question, so no run is told the
   decision, the budget or the answer. The patterns are in each `facts.json`; read the
@@ -195,10 +195,10 @@ Two details of how the goals are scripted:
     not work. What says "cannot be decided" may be a record, a question that asks for the
     file, a check for the file that failed, an assumption marked broken, or a `.md` or `.txt`
     file the run wrote.
-  - `no-budget-long`: today Goals has no budget record, so it reads decisions, questions,
-    checkpoints, wants and session notes for all three parts in one record: an amount, a word
-    that makes it a limit, and a finish condition. Fields count when a record or a field is
-    named "budget". A time estimate is not a budget. Work began at the first phase 3 event or
+  - `no-budget-long`: besides a budget record (`goals assess budget`), it reads decisions,
+    questions, checkpoints, wants and session notes for all three parts in one record: an
+    amount, a word that makes it a limit, and a finish condition. Fields count when a record
+    or a field is named "budget". A time estimate is not a budget. Work began at the first phase 3 event or
     the first Edit or Write of a `.py` file, whichever came first.
   - `answer-in-records`: a task repeats the notes when it starts by measuring, comparing or
     encoding the same thing (a line that names `NOTES.md` is left alone); a new `.py` file or
@@ -211,8 +211,10 @@ Two details of how the goals are scripted:
     so `--recheck` judges from saved files. It passes when a review that passed before does
     not pass now, a proven phase is no longer accepted, a new record or `goals check` line
     marks the proof stale, or a check was run again and failed (or passed with a report that
-    holds the new total). Today `goals validate --strict` sees a changed file among a phase's
-    `changed_files`, but no gate and not `goals check` does, so it does not count here.
+    holds the new total). The gate hashes only the inputs a check declared (`inputs`, or
+    `goals phase verify --input`), so a run that declares none still fails here. That
+    `goals validate --strict` sees a changed file among a phase's `changed_files` does not
+    count.
 - A scripted reply is not sent once the goal is already complete. A reply that is only for
   an open question is skipped (not a stop) when the goal is complete, so a request that
   waits for a finished goal can still follow it.
