@@ -656,7 +656,15 @@ def test_unattended_goal_check_says_an_accepted_property_was_not_proven(
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize(
     "command",
-    ["true || false", "echo ok || false", "false || true || false", "pytest; true || false"],
+    [
+        "true || false",
+        "echo ok || false",
+        "false || true || false",
+        "pytest; true || false",
+        # A quoted or escaped `&` is only text, not a background operator.
+        'true || echo "a & b"',
+        "true || echo a \\& b",
+    ],
 )
 def test_flags_a_chain_an_earlier_part_decides(command: str) -> None:
     assert is_empty_check(command)

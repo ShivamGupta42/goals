@@ -110,7 +110,8 @@ def _ends_in_zero(parts: list[_Part]) -> bool:
     for separator, text, opaque in parts:
         if separator == "||" and zero:
             # Skipped. A lone `&` ends the list, though, and what follows it still runs.
-            zero = not _BACKGROUND.search(text)
+            # `_split` marks a part with a bare `&` opaque; elsewhere the `&` is only text.
+            zero = not (opaque and _BACKGROUND.search(text))
         elif separator != "&&" or zero:
             zero = not opaque and _is_trivial(text)
     return zero
