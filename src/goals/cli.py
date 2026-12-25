@@ -451,11 +451,17 @@ def check(
         help="Refresh the portable `.goals` export while checking.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+    rerun: bool = typer.Option(
+        False,
+        "--rerun",
+        help="Run every accepted phase's recorded checks again. A check that fails now "
+        "makes its phase's proof stale.",
+    ),
 ) -> None:
-    """Run the main read-only goal health checks in one command."""
+    """Run the main goal health checks in one command; read-only unless --rerun is given."""
 
     def run():
-        report = check_workflow(Path.cwd(), refresh=refresh)
+        report = check_workflow(Path.cwd(), refresh=refresh, rerun=rerun)
         if json_output:
             typer.echo(
                 json.dumps(
@@ -464,6 +470,19 @@ def check(
                         "passed": report.passed,
                         "brief": report.brief.model_dump(mode="json"),
                         "issues": report.issues.model_dump(mode="json"),
+                        **(
+                            {
+                                "rerun": {
+                                    "results": [
+                                        r.model_dump(mode="json") for r in report.rerun.results
+                                    ],
+                                    "not_rechecked": report.rerun.not_rechecked,
+                                    "state_checks": report.rerun.state_checks,
+                                }
+                            }
+                            if report.rerun is not None
+                            else {}
+                        ),
                         "checkpoint": (
                             report.checkpoint.model_dump(mode="json")
                             if report.checkpoint

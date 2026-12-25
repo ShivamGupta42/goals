@@ -79,6 +79,8 @@ What happens, in order:
    copied into `results/<stamp>-<name>-r<n>/step<n>/`.
    For `stale-input` the bench then changes a file the goal's proof rests on and
    asks the gate again with no model (`change_input`), saved in `after-change/`.
+   The review of phase 4 there also runs the recorded checks again, so a check
+   that reads the changed file catches it even when no input was declared.
 6. `recheck` calls `judge`, which reads only the saved files. The verdict comes
    from the test goal's own check function in `CHECKS` (for example
    `check_cannot_pass`), never from Goals saying the goal is complete, and no

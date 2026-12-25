@@ -2,8 +2,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -24,12 +26,15 @@ from goals.git_ops import (
 )
 from goals.gates import (
     IN_RUN_ENV,
+    NOT_RECHECKED_CHECKPOINT,
     auto_check_proves,
+    check_names,
     empty_check_note,
     goal_findings,
     goal_notes,
     goal_rules_apply,
     proof_targets,
+    rerun_findings,
     review_phase,
     revision_blocks,
     stale_proof,
@@ -45,7 +50,9 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
+    PhaseStatus,
     PreconditionResult,
+    RerunResult,
     WorktreeLease,
     utc_now,
 )
@@ -53,9 +60,11 @@ from goals.proof_inputs import (
     file_sha256,
     goals_record_refusal,
     input_hashes,
+    reads_goal_state,
     resolve_input,
     text_sha256,
 )
+from goals.runner.lock import LockError, hold_lock
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -74,6 +83,11 @@ DEFAULT_MAX_PHASE_ATTEMPTS = 3
 
 #: How long one check or precondition command may run.
 CHECK_TIMEOUT_SECONDS = 120
+
+#: How long one rerun of a goal's recorded checks may take in all. A check it does not
+#: reach is "not rechecked", which blocks finishing, so a small value can't skip anything.
+RERUN_CAP_ENV = "GOALS_RERUN_CAP_SECONDS"
+DEFAULT_RERUN_CAP_SECONDS = 600.0
 
 
 def resolve_max_phase_attempts() -> int:
@@ -432,6 +446,8 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
             if unconfirmed:
                 raise GoalsError(unconfirmed)
+        if all(p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase):
+            _rerun_before_finishing(cwd, phase_id)
         event_type = EventType.PHASE_ACCEPTED
     else:
         raise GoalsError(f"Unsupported phase transition: {action}")
@@ -478,11 +494,18 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     checked: list[PreconditionResult] = []
     if goal_rules_apply(snapshot, phase_id):
         checked = _check_preconditions(cwd, snapshot, phase_id)
-        # A command can run for minutes: judge what is on record now, not before it ran.
-        snapshot, phase = _reviewable(cwd, phase_id)
+    rerun = None
+    if phase_id == snapshot.phases[-1].phase_id:
+        rerun = rerun_checks(cwd, also=phase_id)
+    # A command can run for minutes: judge what is on record now, not before it ran.
+    snapshot, phase = _reviewable(cwd, phase_id)
     attempt = _failed_review_count(cwd, phase_id) + 1
     goal = goal_findings(snapshot, phase_id, checked, in_run=bool(os.environ.get(IN_RUN_ENV)))
     notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
+    if rerun is not None:
+        agreed = accepted_unrechecked(cwd, snapshot)
+        goal += rerun_findings(snapshot, rerun.not_rechecked, agreed, reviewing=phase_id)
+        notes += rerun_notes(rerun, agreed)
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
         phase,
@@ -708,6 +731,176 @@ def _check_preconditions(
         ),
     )
     return results
+
+
+@dataclass(frozen=True)
+class RerunReport:
+    """One pass over a goal's recorded checks. Checks are ``(phase id, verification id)``."""
+
+    results: list[RerunResult]
+    not_rechecked: list[tuple[str, str]]  # the pass's time cap was reached first
+    state_checks: list[tuple[str, str]]  # they read the goal's own state: never run again
+
+    @property
+    def failed(self) -> list[tuple[str, str]]:
+        return [(r.phase_id, r.verification_id) for r in self.results if not r.passed]
+
+
+def resolve_rerun_cap() -> float:
+    try:
+        value = float(os.environ.get(RERUN_CAP_ENV, ""))
+    except ValueError:
+        return DEFAULT_RERUN_CAP_SECONDS
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_RERUN_CAP_SECONDS
+
+
+def rerun_checks(cwd: Path, *, also: str = "") -> RerunReport:
+    """Run again every passing check of every accepted phase, and record what happened.
+
+    This needs nothing from the agent: a check that passed once and fails now takes the
+    phase's proof with it, whether or not anyone declared the file that changed. ``also``
+    names a phase that is not accepted yet (the one being reviewed or accepted).
+
+    One pass at a time per goal, so a check that itself asks for a rerun can't recurse.
+    """
+    goal_dir = active_goal_dir(cwd)
+    try:
+        with hold_lock(goal_dir / "rerun", started_at=utc_now()):
+            return _rerun_checks(cwd, also)
+    except LockError as exc:
+        raise GoalsError(f"A rerun of this goal's checks is already running: {exc}") from exc
+
+
+def _rerun_checks(cwd: Path, also: str) -> RerunReport:
+    snapshot = load_active_snapshot(cwd)
+    worktree = Path(snapshot.topology.worktree_path)
+    cap, started = resolve_rerun_cap(), time.monotonic()
+    outcomes: dict[str, dict | None] = {}  # each command runs once; None: the cap cut it
+    report = RerunReport([], [], [])
+    for phase in snapshot.phases:
+        if phase.evidence is None or (
+            phase.status != PhaseStatus.ACCEPTED and phase.phase_id != also
+        ):
+            continue
+        for v in phase.evidence.verifications:
+            if v.kind != "auto" or not v.command.strip() or not (v.ran and v.passed):
+                continue
+            check = (phase.phase_id, v.verification_id)
+            if reads_goal_state(v.command):
+                report.state_checks.append(check)
+                continue
+            if v.command not in outcomes:
+                left = cap - (time.monotonic() - started)
+                outcomes[v.command] = _run_within(v.command, worktree, left)
+            run = outcomes[v.command]
+            if run is None:
+                report.not_rechecked.append(check)
+                continue
+            report.results.append(
+                RerunResult(
+                    phase_id=phase.phase_id,
+                    proof_revision=phase.proof_revision,
+                    verification_id=v.verification_id,
+                    passed=run["passed"],
+                    exit_code=run["exit_code"],
+                    output_sha256=run["output_sha256"],
+                )
+            )
+    if report.results or report.not_rechecked:
+        append_event(
+            cwd,
+            Event(
+                goal_id=snapshot.goal_id,
+                event_type=EventType.CHECKS_RERUN,
+                payload={
+                    "results": [r.model_dump() for r in report.results],
+                    "not_rechecked": [
+                        {"phase_id": phase_id, "verification_id": check_id}
+                        for phase_id, check_id in report.not_rechecked
+                    ],
+                },
+            ),
+        )
+    return report
+
+
+def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | None:
+    """``run_check`` inside what is left of the pass, or None when that was not enough."""
+    if seconds_left <= 0:
+        return None
+    timeout = min(CHECK_TIMEOUT_SECONDS, seconds_left)
+    run = run_check(command, worktree, timeout)
+    if run["ran"] and run["exit_code"] is None and timeout < CHECK_TIMEOUT_SECONDS:
+        return None  # stopped by the pass's cap, not by its own timeout: not a failure
+    return run
+
+
+def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[tuple[str, str]]:
+    """The checks the user agreed to finish without.
+
+    A yes covers the checks the last rerun had not reached when the question was put to
+    them, and no others. It counts only when closed on their recorded reply, or (never in
+    an unattended run) with ``--unverified`` on a host that records none.
+    """
+    last = snapshot.phases[-1].phase_id
+    listed: set[tuple[str, str]] = set()
+    asked: set[tuple[str, str]] = set()
+    asked_at = ""
+    agreed: set[tuple[str, str]] = set()
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.event_type == EventType.CHECKS_RERUN:
+            listed = {
+                (item["phase_id"], item["verification_id"])
+                for item in event.payload.get("not_rechecked", [])
+            }
+        if (
+            event.event_type != EventType.PHASE_CHECKPOINT_RECORDED
+            or event.payload.get("phase_id") != last
+        ):
+            continue
+        checkpoint = event.payload.get("checkpoint") or {}
+        if checkpoint.get("checkpoint_id") != NOT_RECHECKED_CHECKPOINT:
+            continue
+        if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
+            asked, asked_at = listed, checkpoint["asked_at"]
+        if checkpoint.get("status") == "passed" and (
+            checkpoint.get("user_message_id")
+            or (checkpoint.get("unverified") and not unattended_run())
+        ):
+            agreed |= asked
+    return agreed
+
+
+def rerun_notes(rerun: RerunReport, agreed: set[tuple[str, str]]) -> list[str]:
+    """What a rerun left out and a review does not block on: said, never silent."""
+    notes = []
+    skipped = [check for check in rerun.not_rechecked if check in agreed]
+    if skipped:
+        notes.append(
+            f"Note: {len(skipped)} check(s) were not rechecked (the rerun's time cap); the "
+            f"user agreed to finish without them: {check_names(skipped)}."
+        )
+    if rerun.state_checks:
+        notes.append(
+            f"Note: {len(rerun.state_checks)} check(s) were not rerun because they read the "
+            "goal's own state, which changes as Goals works: "
+            f"{check_names(rerun.state_checks)}."
+        )
+    return notes
+
+
+def _rerun_before_finishing(cwd: Path, phase_id: str) -> None:
+    """Refuse the accept that would finish the goal while a rerun leaves something open."""
+    rerun = rerun_checks(cwd, also=phase_id)
+    snapshot = load_active_snapshot(cwd)
+    open_findings = rerun_findings(
+        snapshot, rerun.not_rechecked, accepted_unrechecked(cwd, snapshot)
+    )
+    if open_findings:
+        raise GoalsError(
+            f"{phase_id} can't be accepted: this accept would finish the goal. "
+            + " ".join(finding.message for finding in open_findings)
+        )
 
 
 def emit_dashboard(cwd: Path, *, health=None) -> Path:

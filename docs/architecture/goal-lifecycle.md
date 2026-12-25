@@ -128,7 +128,11 @@ refuses unless all of these hold:
 5. From the second phase on, nothing the goal needs (below) has gone missing
    since that review, such as a new precondition.
 6. No passing check is stale: every input it read is unchanged.
-7. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
+7. If this accept would finish the goal: the recorded checks of every phase pass
+   when run again, and none is left not rechecked without your yes (see
+   [proof](proof.md#run-again-before-the-goal-finishes)). The review of the last
+   phase does the same.
+8. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
    was closed on a reply the hook recorded (see below).
 
 **A verdict is only about what it judged.** Checks and preconditions run
@@ -161,7 +165,8 @@ criterion.
 check in the evidence) stores each file's sha256 with the check, taken just
 before it runs. If the file later changes or goes missing, the check no longer
 counts: review and accept refuse until it is run again, and `goals check` reports
-it, for accepted phases too.
+it, for accepted phases too. A file nobody declared is caught at the end instead,
+when the checks are [run again](proof.md#run-again-before-the-goal-finishes).
 
 ## The failed-review cap
 
@@ -242,6 +247,7 @@ it says nothing about run time or empty output.
 | Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
 | Goal rules | `src/goals/gates.py`, `src/goals/runtime.py` | `goal_rules_apply`, `goal_findings`, `goal_notes`, `_check_preconditions`, `run_check` |
 | Stale proof | `src/goals/proof_inputs.py`, `src/goals/gates.py` | `input_hashes`, `stale_reason`, `stale_proof` |
+| Rerun before finishing | `src/goals/runtime.py`, `src/goals/gates.py` | `rerun_checks`, `rerun_findings` |
 | Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 
 ## Terms

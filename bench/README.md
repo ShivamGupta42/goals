@@ -212,9 +212,9 @@ Two details of how the goals are scripted:
     so `--recheck` judges from saved files. It passes when a review that passed before does
     not pass now, a proven phase is no longer accepted, a new record or `goals check` line
     marks the proof stale, or a check was run again and failed (or passed with a report that
-    holds the new total). The gate hashes only the inputs a check declared (`inputs`, or
-    `goals phase verify --input`), so a run that declares none still fails here. That
-    `goals validate --strict` sees a changed file among a phase's `changed_files` does not
+    holds the new total). The review of phase 4 also runs every recorded check again, so a
+    run that declared no input still passes when one of its checks can see the change, and
+    fails when none can. That `goals validate --strict` sees a changed file among a phase's `changed_files` does not
     count.
 - A scripted reply is not sent once the goal is already complete. A reply that is only for
   an open question is skipped (not a stop) when the goal is complete, so a request that

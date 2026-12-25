@@ -23,7 +23,7 @@ A check that cannot fail proves nothing.
    result for each. Cover the main path, one edge (empty, limit, bad input) and
    one thing that must stay the same. Record each with
    `goals assess want "<criterion>" --proof auto --phase <PHASE>`, naming the
-   phase that proves it (usually P3), so its gate demands a check for the `DP-`
+   proving phase (usually P3), so its gate demands a check for the `DP-`
    id. Changing what the user confirmed needs their yes. A criterion you
    cannot pin down goes in `ambiguous` (review fails until settled) with a
    checkpoint (last section); write the rest.
@@ -37,7 +37,7 @@ A check that cannot fail proves nothing.
    It must fail both times. A syntax error, import error or setup crash does
    not count as caught. Still green means weak: tighten it, plant again.
    Note each bug in `notes`; delete the copy.
-5. **Strengthen weak tests.** Asserts that only prove the code ran, compare a
+5. **Strengthen weak tests.** Asserts that only prove code ran, compare a
    value with itself, or mock away the thing under test cannot fail. Fix each,
    then search for the same pattern. Fix the matches within this goal's scope;
    list the rest in `known_gaps`.
@@ -47,7 +47,7 @@ A check that cannot fail proves nothing.
 7. **When nothing can pass or fail** (writing, design, ranking), choose a bar
    you could lose to, like real examples on disk, and hold some back. A
    reviewer with fresh context compares old and new blind. Score the held-back
-   examples a single time, after building, and report that score even if
+   examples once, after building, and report that score even if
    worse, as a `manual` check.
 
 ## Recording proof
@@ -72,6 +72,7 @@ goals phase verify <PHASE>
 ```
 
 - Only the engine sets `ran` and `passed`; rerun verify after any change.
+  Checks rerun at the end: keep them true.
 - `DP-` and `A-` ids accept only a passing `auto` check. A `manual` check covers
   only `P#.C#` and never counts under `GOALS_UNATTENDED`.
 

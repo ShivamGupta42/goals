@@ -46,6 +46,7 @@ flowchart TB
     features --> views
     features --> core
     core -.-> views
+    core --> runner
 ```
 
 ### What the arrows tell you
@@ -65,6 +66,8 @@ flowchart TB
 - **Views read helpers from one workflow module.** `dashboard.py`,
   `discovery_notes.py` and `issues.py` import read-only helpers from
   `checkpoint_workflows.py`.
+- **Core uses one runner module, the lock.** `runtime.py` takes it so that only
+  one rerun of a goal's recorded checks happens at a time.
 - **The runner's own modules stand alone.** Every module in `runner/` (the
   session starter, ledger, decision core, lock and stop file) imports nothing from
   the rest of Goals; `decide.py` imports only the ledger beside it. Four modules in
@@ -153,7 +156,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `storage.py` | core | event log | `EventStore`: the append-only `events.jsonl` under a file lock, replay into a snapshot (`derive_snapshot`), atomic file writes. |
 | `runtime.py` | core | engine | Creating a goal and choosing its folder, finding the active goal, `append_event`, phase transitions, `run_check` (the one way a command is run), `verify_phase` (runs the checks) and `run_gate` (runs the goal's preconditions first), with `failed_review_count`, the one rule for counting a phase's failed reviews. |
 | `gates.py` | core | review gate | Passes a phase only on executed, passing checks; holds the goal-level rules (decision, budget, preconditions, stale proof) and the `GOALS_UNATTENDED` rules. |
-| `proof_inputs.py` | core | stale proof | Hashes the files a check reads, and says when a passing check no longer matches them. |
+| `proof_inputs.py` | core | stale proof | Hashes the files a check reads, says when a passing check no longer matches them, and which commands read the goal's own state. |
 | `criteria.py` | core | criteria | Criterion ids such as `P3.C1`. |
 | `empty_checks.py` | core | empty checks | Says whether a check command always succeeds (`true`, `echo ok`, `cmd \|\| true`), so a pass proves nothing. Pure text rule: no model, no file, nothing stored. |
 | `checkpoints.py` | core | checkpoint rules | Which checkpoints block a phase, which wait on the user, which replies came after a question, and the words the reply hook records for a prompt (`reply_as_recorded`). |

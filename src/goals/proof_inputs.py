@@ -12,6 +12,7 @@ the portable spec, which must not carry machine paths.
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 
 from goals.models import Verification
@@ -45,6 +46,29 @@ def goals_record_refusal(worktree: Path, raw: str) -> str:
         "`inputs` (then record the evidence again) and out of `--input`; a check can still "
         "read it. In a goal's folder only PLAN.md and REVIEW.md, which you write, can be inputs."
     )
+
+
+#: `goals` run as a command: first, or after `;`, `&`, `|`, `(`, a backtick or a new line,
+#: optionally after `!`, `NAME=value` settings, `uv run` or `python -m`, or by its path.
+_RUNS_GOALS = re.compile(
+    r"(?:^|[;&|(`\n])\s*(?:!\s*)?(?:\w+=\S*\s+)*"
+    r"(?:uv\s+run\s+(?:-\S+\s+)*)?(?:python[\d.]*\s+-m\s+)?(?:\S*/)?goals(?=[\s;&|)`]|$)"
+)
+#: A file Goals rewrites as it works, named in a command.
+_GOALS_RECORD = re.compile(
+    r"\.agent-workflow\b.*\b(?:goal\.json|events\.jsonl|dashboard\.html|handoff\.md)\b"
+    r"|\.goals/(?:goal\.md|goal-state\.json)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def reads_goal_state(command: str) -> bool:
+    """Whether a check asks about the goal's own state: it runs ``goals`` or reads a record.
+
+    Such a check holds at one moment of the goal ("P2 is the current phase") and Goals
+    changes what it reads by working, so running it again says nothing about the work.
+    """
+    return bool(_RUNS_GOALS.search(command) or _GOALS_RECORD.search(command))
 
 
 def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:

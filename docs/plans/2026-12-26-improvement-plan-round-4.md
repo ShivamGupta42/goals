@@ -65,6 +65,11 @@ action in the user's terms. It needs no code.
 
 The five gates are built without the bench runs of item 0, so no test goal has yet
 shown that Haiku makes the error. The bench is still the way to find that out.
+
+**Gate 5, second part.** In three live Haiku runs of `stale-input` the agent
+declared the input once, so two proofs of changed data still counted. The recorded
+checks are now also run again before a goal can finish, which needs nothing from
+the agent: [proof](../architecture/proof.md#run-again-before-the-goal-finishes).
 See `docs/architecture/goal-lifecycle.md`, "What the goal itself must have".
 
 Known gaps of the budget (gate 2):

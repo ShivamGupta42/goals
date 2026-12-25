@@ -67,6 +67,7 @@ class GateFactType(StrEnum):
     NO_DECISION = "no_decision"
     NO_BUDGET = "no_budget"
     PRECONDITION_FAILED = "precondition_failed"
+    NOT_RECHECKED = "not_rechecked"
 
 
 class GateFindingCategory(StrEnum):
@@ -104,6 +105,7 @@ class EventType(StrEnum):
     BUDGET_RECORDED = "budget_recorded"
     PRECONDITION_RECORDED = "precondition_recorded"
     PRECONDITIONS_CHECKED = "preconditions_checked"
+    CHECKS_RERUN = "checks_rerun"
 
 
 class SessionNote(BaseModel):
@@ -213,6 +215,20 @@ class PreconditionResult(BaseModel):
     output_sha256: str = ""
 
 
+class RerunResult(BaseModel):
+    """What the engine keeps of one check run again: never the command or its output."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phase_id: str
+    # The evidence the check belonged to: a result says nothing about newer evidence.
+    proof_revision: str = ""
+    verification_id: str
+    passed: bool
+    exit_code: int | None = None
+    output_sha256: str = ""
+
+
 class Phase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -274,6 +290,9 @@ class Verification(BaseModel):
     # file makes a passing check stale: see ``goals.proof_inputs``.
     inputs: list[str] = Field(default_factory=list)
     input_sha256: dict[str, str] = Field(default_factory=dict)
+    # Engine-owned: it passed when verified and failed when run again before the goal
+    # finished. Only verifying it again, or new evidence, clears this.
+    rerun_failed: bool = False
 
 
 class EvidenceArtifact(BaseModel):
@@ -360,6 +379,7 @@ _REF_BEARING_FACTS = frozenset(
         GateFactType.CRITERION_UNVERIFIED,
         GateFactType.STALE_PROOF,
         GateFactType.PRECONDITION_FAILED,
+        GateFactType.NOT_RECHECKED,
     }
 )
 
@@ -397,6 +417,7 @@ _ADDED_FACTS = frozenset(
         GateFactType.NO_DECISION,
         GateFactType.NO_BUDGET,
         GateFactType.PRECONDITION_FAILED,
+        GateFactType.NOT_RECHECKED,
     }
 )
 

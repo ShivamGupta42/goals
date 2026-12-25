@@ -38,6 +38,7 @@ from goals.models import (
     PreconditionResult,
     ToolHealthCheck,
     ProblemBreakdown,
+    RerunResult,
     SourceClaim,
     SourceRecord,
     UserMessage,
@@ -288,6 +289,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 verification.exit_code = None
                 verification.output_sha256 = ""
                 verification.input_sha256 = {}
+                verification.rerun_failed = False
             evidence.artifacts = []
             phase.evidence = evidence
             phase.proof_revision = event.event_id
@@ -318,6 +320,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                         verification.output_sha256 = result.get("output_sha256", "")
                         verification.inputs = result.get("inputs", verification.inputs)
                         verification.input_sha256 = result.get("input_sha256", {})
+                        verification.rerun_failed = False
                 phase.evidence.artifacts = [
                     EvidenceArtifact.model_validate(
                         _drop_unknown_fields(item, EvidenceArtifact)
@@ -463,6 +466,8 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 )
                 for item in payload["results"]
             ]
+        elif event.event_type == EventType.CHECKS_RERUN:
+            _apply_rerun(snapshot, event)
         elif event.event_type == EventType.LEARNING_CAPTURED:
             snapshot.learnings.append(payload["learning"])
         elif event.event_type == EventType.TOOL_HEALTH_RECORDED:
@@ -471,6 +476,38 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 for item in payload.get("checks", [])
             ]
     return GoalSnapshot.model_validate(snapshot.model_dump())
+
+
+def _apply_rerun(snapshot: GoalSnapshot, event: Event) -> None:
+    """A check that fails when run again takes its phase's proof with it.
+
+    A pass changes nothing. A failure marks the check, so the phase is no longer accepted
+    and no earlier review of it counts; only verifying it again clears the mark.
+    """
+    ran_against = {phase.phase_id: phase.proof_revision for phase in snapshot.phases}
+    for item in event.payload.get("results", []):
+        result = RerunResult.model_validate(_drop_unknown_fields(item, RerunResult))
+        if result.passed:
+            continue
+        phase = _phase(snapshot, result.phase_id)
+        if phase.evidence is None or (
+            result.proof_revision and result.proof_revision != ran_against[phase.phase_id]
+        ):
+            continue  # evidence recorded while the checks ran: this result is not its
+        for verification in phase.evidence.verifications:
+            if verification.verification_id != result.verification_id:
+                continue
+            verification.passed = False
+            verification.rerun_failed = True
+            verification.exit_code = result.exit_code
+            verification.output_sha256 = result.output_sha256
+            verification.output_excerpt = ""
+            phase.proof_revision = event.event_id
+            phase.reviews.clear()
+            if phase.status == PhaseStatus.ACCEPTED:
+                phase.status = PhaseStatus.NEEDS_REVIEW
+                _mark_active_if_reopened(snapshot)
+                snapshot.current_phase = _next_pending_phase_id(snapshot)
 
 
 def _proof_moved_on(phase, written: dict) -> bool:

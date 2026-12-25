@@ -79,6 +79,41 @@ Step by step:
 Recording new evidence or running the checks again both empty the phase's list
 of reviews, so a pass can never ride on older proof.
 
+## Run again before the goal finishes
+
+A declared input catches a change only when the agent named the file. So before a
+goal can finish, Goals also runs the recorded checks again, which needs nothing
+from the agent (`rerun_checks` in `src/goals/runtime.py`, the same `run_check` as
+verify).
+
+- **When.** The review of the goal's last phase, the accept that would finish the
+  goal, `goals finish`, and `goals check --rerun`. A plain `goals check` runs no
+  command: it is read-only and fast, and recorded checks often call it.
+- **What.** Every passing `auto` check of every accepted phase, and of the phase
+  being reviewed or accepted. A command that several checks share runs once.
+  Manual, waived and production proof has no command and is left alone.
+- **Effect.** A check that now exits non-zero or times out is marked
+  `rerun_failed`: its phase is no longer accepted, its reviews are dropped, and
+  the finding names the phase and check. Fix the cause, then verify, review and
+  accept that phase again. A pass changes nothing.
+- **Limits.** 120 seconds a check, and 600 seconds for one pass
+  (`GOALS_RERUN_CAP_SECONDS`). A check the pass did not reach is **not
+  rechecked**: it is listed, and the goal can't finish until you accept that. The
+  agent asks with a `not-rechecked` checkpoint on the last phase; your recorded
+  yes covers the checks listed when you were asked, and no others.
+- **Not rerun.** A check that runs `goals`, or reads a record Goals rewrites
+  (`goal.json`, the log, the dashboard, `.goals/`), says something about one
+  moment of the goal ("P2 is the current phase") that is false later for no
+  fault of the work. It is listed as not rerun and blocks nothing
+  (`reads_goal_state` in `src/goals/proof_inputs.py`).
+- **Keep checks true.** A check that only holds in the middle of the goal ("the
+  file does not exist yet") fails here. Record one that holds at the end.
+- **Kept.** The `checks_rerun` event holds, per check, its id and phase, the
+  evidence revision, passed, the exit code and a hash of the output. No output
+  and no command.
+- One pass at a time per goal (a lock in the goal's folder), so a check that asks
+  for a rerun cannot recurse.
+
 ## What the review looks for
 
 `_evidence_findings` in `src/goals/gates.py` returns one finding per problem.
@@ -94,12 +129,13 @@ The phase passes only when the list is empty.
 | `no_passing_check` | no check counts as proof at all (and none failed) |
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
 | `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
-| `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran; the check counts for nothing until it is run again |
+| `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
+| `not_rechecked` | the last phase's review or accept: the rerun's time cap left checks unrun and you have not accepted that |
 
 `review_phase` can add three findings about the goal itself, not its evidence:
 `no_decision`, `no_budget` and `precondition_failed` (see
 [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These three
-and `stale_proof` are saved under `added_findings`, not `findings`: an older
+`stale_proof` and `not_rechecked` are saved under `added_findings`, not `findings`: an older
 Goals refuses a type it does not know there, but drops a field it does not know.
 
 ## When does a check count as proof?
@@ -171,6 +207,7 @@ is wrong (see [skills](skills.md)).
 | Evidence shape | `src/goals/models.py` | `Evidence`, `Verification`, `EvidenceArtifact` |
 | Stale proof | `src/goals/proof_inputs.py`, `src/goals/gates.py` | `input_hashes`, `stale_reason`, `stale_proof` |
 | Run the checks | `src/goals/runtime.py` | `verify_phase`, `_hash_evidence_artifacts` |
+| Run them again | `src/goals/runtime.py`, `src/goals/gates.py`, `src/goals/storage.py` | `rerun_checks`, `accepted_unrechecked`, `rerun_findings`, `_apply_rerun` |
 | Review | `src/goals/runtime.py`, `src/goals/gates.py` | `run_gate`, `review_phase`, `_evidence_findings`, `_criterion_coverage_findings` |
 | Plain categories | `src/goals/rubric.py` | `category_for` |
 | Accept | `src/goals/runtime.py` | `transition_phase` |

@@ -25,12 +25,16 @@ from goals.models import (
     PhaseStatus,
     PortableExport,
 )
+from goals.gates import check_names
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     GOALS_METADATA_PREFIXES,
+    RerunReport,
+    accepted_unrechecked,
     claim_worktree,
     create_goal,
     load_active_snapshot,
+    rerun_checks,
 )
 from goals.user_memory import build_goal_memory_digest
 
@@ -63,10 +67,13 @@ class WorkflowCheck:
     capability: CapabilityCheckReport
     registry_count: int
     portable_path: Path | None = None
+    rerun: RerunReport | None = None  # only when the recorded checks were run again
+    unrechecked: tuple[tuple[str, str], ...] = ()  # not reached, and nobody agreed to that
 
     @property
     def passed(self) -> bool:
-        return self.health.passed
+        failed = self.rerun is not None and bool(self.rerun.failed)
+        return self.health.passed and not failed and not self.unrechecked
 
 
 @dataclass(frozen=True)
@@ -154,8 +161,9 @@ def next_workflow(cwd: Path, *, agent: ModeAAdapter = "auto", full: bool = False
     return WorkflowNext(snapshot=snapshot, plan=plan, dashboard_path=dashboard_path)
 
 
-def check_workflow(cwd: Path, *, refresh: bool = False) -> WorkflowCheck:
+def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> WorkflowCheck:
     claim_worktree(cwd)
+    ran = rerun_checks(cwd) if rerun else None
     snapshot = load_active_snapshot(cwd)
     worktree = Path(snapshot.topology.worktree_path)
     export = export_goal(cwd) if refresh else None
@@ -173,7 +181,39 @@ def check_workflow(cwd: Path, *, refresh: bool = False) -> WorkflowCheck:
         capability=health.capability,
         registry_count=health.registry_count,
         portable_path=Path(export.markdown_path) if export is not None else None,
+        rerun=ran,
+        unrechecked=_unrechecked(cwd, snapshot, ran) if ran is not None else (),
     )
+
+
+def _unrechecked(
+    cwd: Path, snapshot: GoalSnapshot, ran: RerunReport
+) -> tuple[tuple[str, str], ...]:
+    agreed = accepted_unrechecked(cwd, snapshot)
+    return tuple(check for check in ran.not_rechecked if check not in agreed)
+
+
+def _rerun_section(report: WorkflowCheck) -> list[str]:
+    ran = report.rerun
+    if ran is None:
+        return []
+    lines = [f"{len(ran.results) - len(ran.failed)} check(s) passed again."]
+    if ran.failed:
+        again = ", ".join(
+            f"`goals phase verify {phase_id}`"
+            for phase_id in dict.fromkeys(phase_id for phase_id, _ in ran.failed)
+        )
+        lines.append(
+            f"Failed now, so the proof is stale: {check_names(ran.failed)}. Fix the cause, run "
+            f"{again}, then review and accept."
+        )
+    if ran.not_rechecked:
+        lines.append(f"Time cap reached, not rechecked: {check_names(ran.not_rechecked)}.")
+    if ran.state_checks:
+        lines.append(
+            f"Not rerun, they read the goal's own state: {check_names(ran.state_checks)}."
+        )
+    return ["", "## Rerun Of Recorded Checks", _bullets(lines, empty="")]
 
 
 def view_workflow(cwd: Path) -> WorkflowView:
@@ -190,7 +230,7 @@ def view_workflow(cwd: Path) -> WorkflowView:
 
 
 def finish_workflow(cwd: Path) -> WorkflowFinish:
-    check = check_workflow(cwd, refresh=True)
+    check = check_workflow(cwd, refresh=True, rerun=True)
     export = export_goal(cwd)
     snapshot = load_active_snapshot(cwd)
     try:
@@ -317,6 +357,7 @@ def render_check_workflow(report: WorkflowCheck) -> str:
             empty="Nothing important is waiting on the user.",
         ),
         *_confirmation_section(report.snapshot),
+        *_rerun_section(report),
         "",
         "## Agent Can Do",
         _bullets(
@@ -463,6 +504,7 @@ def render_finish_workflow(report: WorkflowFinish) -> str:
             f"- {render_proof_line(report.snapshot)}",
             # A finished goal still says which of the user's answers weren't on record.
             *_confirmation_section(report.snapshot),
+            *_rerun_section(report.check),
         ]
     )
     if report.memory_digest:

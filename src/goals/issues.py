@@ -166,15 +166,21 @@ def _state_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
 
 
 def _stale_proof_issues(snapshot: GoalSnapshot, phase: Phase, refs: list[str]) -> list[GoalIssue]:
-    """An input can change after a phase passed, or was accepted: say so, once per phase."""
+    """A proof can stop counting after a phase passed, or was accepted: say so, once."""
     stale = stale_proof(phase, Path(snapshot.topology.worktree_path))
     if not stale:
         return []
+    checks = phase.evidence.verifications if phase.evidence is not None else []
+    why = (
+        "a check failed when it was run again"
+        if any(v.rerun_failed for v in checks)
+        else "a file a check read has changed"
+    )
     return [
         GoalIssue(
             severity="p1",
             area="evidence",
-            summary=f"{phase.phase_id}'s proof is stale: a file a check read has changed.",
+            summary=f"{phase.phase_id}'s proof is stale: {why}.",
             detail=" ".join(finding.message for finding in stale),
             suggested_action=(
                 f"Run `goals phase verify {phase.phase_id}`, then "

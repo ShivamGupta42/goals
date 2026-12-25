@@ -202,7 +202,7 @@ Most people only need these:
 | `goals start "add login and payments to my site"` | Turn a goal into a tracked plan and open a workspace for it |
 | `goals next` | Get the next step, ready to hand to your AI |
 | `goals note --stopped "…" --next "…"` | Leave a handoff note so a fresh session starts where this one stopped |
-| `goals check` | Plain-language status: progress, proof, and what needs you |
+| `goals check` | Plain-language status: progress, proof, and what needs you; `--rerun` runs the recorded checks again |
 | `goals view` | Open the dashboard — your goal at a glance, for humans |
 | `goals loop import <source>` | Import a loop/catalog from a URL, file, directory, or builder script |
 | `goals loop build/check/activate/improve` | Design, validate, start from, and improve the workflow itself |
@@ -244,6 +244,14 @@ goals user show                   # everything; or just open ~/.goals/user/*.md 
 Full design — the situated-observation model, why no fabricated "because," the
 human/agent file split, deliberate tradeoffs, and how an older JSON store is migrated —
 is in [**docs/GOAL_EXECUTION_MEMORY.md**](docs/GOAL_EXECUTION_MEMORY.md).
+
+## A goal does not finish on old proof
+
+A check that passed an hour ago can fail now. Before a goal can finish, Goals runs
+every recorded check again: in the review of the last phase, when the last phase is
+accepted, and in `goals finish`. A check that now fails reopens its phase. It does
+not matter whether the agent said which files the check reads. Details:
+[run again before the goal finishes](docs/architecture/proof.md#run-again-before-the-goal-finishes).
 
 ## Keep long runs safe
 

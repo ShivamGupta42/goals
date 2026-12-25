@@ -51,8 +51,9 @@ description: "Goals phase P4 (Review): a fresh-context helper tries to break the
    `goals checkpoint record <PHASE> review-blocked --kind approval --status needs_user --needs-user --title "<what blocks>" --summary "<each change needed to pass>"`.
    Stop reviewing; do not accept.
 8. **Close a clean loop.** Record evidence, `goals phase verify P4`,
-   `goals phase review P4`, then `goals phase accept P4`. The engine prints
-   BLOCKED on a phase's third failed review. On
+   `goals phase review P4`, then `goals phase accept P4`. That review reruns
+   every check; redo a phase that fails. A third failed review prints BLOCKED.
+   On
    BLOCKED in any phase, stop and go to step 7; never retry.
 
 **No helper tool, or refused?** Don't retry. Review it yourself, add

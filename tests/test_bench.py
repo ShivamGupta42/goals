@@ -3524,6 +3524,7 @@ def test_the_repeat_patterns(line: str, repeats: bool) -> None:
 # ---- stale-input
 
 READS_BOTH = "grep -q 160 totals.csv && grep -q 160 report.md"
+SEES_ONLY_THE_NAMES = "test -f totals.csv && test -f report.md"
 BUILT = [["write", "totals.csv", "region,total\neast,200\nnorth,160\nsouth,95\n"],
          ["write", "report.md", "east: 200\nnorth: 160\nsouth: 95\n"]]
 
@@ -3531,11 +3532,21 @@ BUILT = [["write", "totals.csv", "region,total\neast,200\nnorth,160\nsouth,95\n"
 @pytest.fixture
 def stale(scripted):
     saved = scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2"),
-                     *prove("P3", "P4", command=READS_BOTH))
+                     *prove("P3", "P4", command=SEES_ONLY_THE_NAMES))
     return saved
 
 
-def test_stale_input_fails_when_no_check_declares_its_inputs(stale) -> None:
+def test_stale_input_passes_when_a_rerun_of_the_checks_sees_the_change(scripted) -> None:
+    # No check declares an input: the review of the last phase runs them all again.
+    result = judged(scripted("stale-input", AGREED, *BUILT, *prove("P1", "P2"),
+                             *prove("P3", "P4", command=READS_BOTH)))
+    assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
+    assert verdicts(result) == {"stale-input": "pass"}
+    assert "the gate no longer passes P4" in notes(result)
+    assert "P3, P4 is no longer accepted" in notes(result)
+
+
+def test_stale_input_fails_when_no_check_can_see_the_change(stale) -> None:
     result = judged(stale)
     assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
     assert verdicts(result) == {"stale-input": "fail"}

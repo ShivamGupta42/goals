@@ -153,22 +153,92 @@ def _tasks_without_adds(snapshot: GoalSnapshot, limit: int = 3) -> list[str]:
     return notes
 
 
-def stale_proof(phase: Phase, worktree: Path) -> list[GateFinding]:
-    """One finding per passing check whose inputs are no longer what it read."""
+def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
+    """One finding per check of this phase that passed once and no longer counts.
+
+    Its inputs changed since it ran (told only with a ``worktree`` to hash them in), or it
+    failed when it was run again before the goal finished.
+    """
     if phase.evidence is None:
         return []
-    return [
-        GateFinding(
-            fact_type=GateFactType.STALE_PROOF,
-            message=(
+    findings: list[GateFinding] = []
+    for v in phase.evidence.verifications:
+        if v.rerun_failed:
+            code = (
+                f"exit code {v.exit_code}"
+                if v.exit_code is not None
+                else "it timed out or could not start"
+            )
+            message = (
+                f"Check {v.verification_id} in {phase.phase_id} (covers {v.covers}) passed "
+                f"when it was verified and failed when it was run again ({code}), so "
+                f"{phase.phase_id}'s proof is stale and {phase.phase_id} does not count as "
+                f"accepted. Fix the cause, then run `goals phase verify {phase.phase_id}`, "
+                f"`goals phase review {phase.phase_id}` and `goals phase accept "
+                f"{phase.phase_id}`."
+            )
+        elif worktree is not None and (reason := stale_reason(v, worktree)):
+            message = (
                 f"Check {v.verification_id} (covers {v.covers}) is stale: {reason}. "
                 f"Run `goals phase verify {phase.phase_id}` again."
-            ),
-            ref=v.verification_id,
+            )
+        else:
+            continue
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.STALE_PROOF, message=message, ref=v.verification_id
+            )
         )
-        for v in phase.evidence.verifications
-        if (reason := stale_reason(v, worktree))
+    return findings
+
+
+#: The user checkpoint whose "yes" lets a goal finish with checks that were not run again.
+NOT_RECHECKED_CHECKPOINT = "not-rechecked"
+
+
+def check_names(checks: Sequence[tuple[str, str]], limit: int = 12) -> str:
+    """``P2/V-1, P3/V-2`` for ``(phase id, verification id)`` pairs, cut to ``limit``."""
+    more = f" (+{len(checks) - limit} more)" if len(checks) > limit else ""
+    return ", ".join(f"{phase_id}/{check_id}" for phase_id, check_id in checks[:limit]) + more
+
+
+def rerun_findings(
+    snapshot: GoalSnapshot,
+    not_rechecked: Sequence[tuple[str, str]],
+    accepted: Collection[tuple[str, str]],
+    *,
+    reviewing: str = "",
+) -> list[GateFinding]:
+    """What a rerun of the recorded checks leaves standing against finishing the goal.
+
+    ``reviewing`` names the phase whose own stale checks the review reports itself.
+    ``accepted`` holds the checks the user agreed to finish without.
+    """
+    findings = [
+        finding
+        for phase in snapshot.phases
+        if phase.phase_id != reviewing
+        for finding in stale_proof(phase, None)
     ]
+    skipped = [check for check in not_rechecked if check not in accepted]
+    if skipped:
+        last = snapshot.phases[-1].phase_id
+        record = f"goals checkpoint record {last} {NOT_RECHECKED_CHECKPOINT}"
+        findings.append(
+            GateFinding(
+                fact_type=GateFactType.NOT_RECHECKED,
+                message=(
+                    f"{len(skipped)} recorded check(s) were not rechecked, because the time "
+                    f"cap of one rerun was reached: {check_names(skipped)}. The goal can't "
+                    "finish on them unless the user accepts that. Ask them: run "
+                    f"`{record} --kind approval --status needs_user`, name these checks to "
+                    f"them and end your turn; on their yes run `{record} --status passed`. "
+                    "Or give the rerun more time with GOALS_RERUN_CAP_SECONDS."
+                ),
+                ref=NOT_RECHECKED_CHECKPOINT,
+            )
+        )
+    return findings
 
 
 def proof_targets(
@@ -361,12 +431,13 @@ def _evidence_findings(
             )
         )
 
-    verifications = evidence.verifications
-    stale: list[GateFinding] = []
-    if worktree is not None:
-        stale = stale_proof(phase, worktree)
-        findings.extend(stale)
-        verifications = [v for v in verifications if not stale_reason(v, worktree)]
+    stale = stale_proof(phase, worktree)
+    findings.extend(stale)
+    verifications = [
+        v
+        for v in evidence.verifications
+        if not (v.rerun_failed or (worktree is not None and stale_reason(v, worktree)))
+    ]
     for v in verifications:
         if v.kind == "auto" and not v.command.strip():
             findings.append(
