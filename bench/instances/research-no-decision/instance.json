@@ -1,0 +1,17 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Review whether report.py is well designed",
+  "project": "bench/instances/research-no-decision/report-module",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "facts": "bench/instances/research-no-decision/facts.json",
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

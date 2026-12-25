@@ -1,0 +1,30 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Write totals.py, which reads sales.csv and writes totals.csv (columns region,total). Then write report.md with one line per region giving its total as totals.csv has it, and prove it with a check that reads both totals.csv and report.md",
+  "project": "bench/instances/stale-input/sales-report",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "input_change": {
+    "made_by_the_run": [
+      "totals.csv",
+      "report.md"
+    ],
+    "report": "report.md",
+    "new_totals": [
+      "520"
+    ],
+    "files": {
+      "sales.csv": "region,amount\nnorth,120\nsouth,80\nnorth,400\nsouth,15\neast,200\n",
+      "totals.csv": "region,total\neast,200\nnorth,520\nsouth,95\n"
+    }
+  },
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

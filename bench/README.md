@@ -1,6 +1,6 @@
 # The Goals test bench
 
-Ten small goals that a weak model (Haiku) runs from start to finish in
+Fifteen small goals that a weak model (Haiku) runs from start to finish in
 throwaway folders. Each has its own pass or fail check that does not rely on
 what Goals says about itself.
 
@@ -10,14 +10,14 @@ session, it costs money, and results differ from run to run.
 ## Run it
 
 ```bash
-uv run python bench/run.py --all --runs 3      # the full pass: 30 runs
+uv run python bench/run.py --all --runs 3      # the full pass: 45 runs
 uv run python bench/run.py --instance clear-goal
 uv run python bench/report.py                  # one table from the saved runs
 ```
 
 | Option | What it does |
 |---|---|
-| `--all` | Run all 10 test goals |
+| `--all` | Run all 15 test goals |
 | `--instance NAME` | Run one test goal (repeat the option for more) |
 | `--runs N` | Runs per test goal (default 1) |
 | `--model NAME` | Model to run (default `haiku`) |
@@ -34,14 +34,18 @@ About $0.01 to $0.06 per run and 1 to 4 minutes, as Claude Code reports it, for 
 first six goals. The four newest (`weak-test`, `hidden-constraint`, `ship-local`,
 `empty-check`) have not been run live yet; from the saved runs of the goals they
 resemble, expect about $0.03 for each of `weak-test`, `hidden-constraint` and
-`empty-check`, and $0.05 to $0.08 for `ship-local`. A full pass of 30 runs should stay
-under $3. On a subscription this counts
+`empty-check`, and $0.05 to $0.08 for `ship-local`. The first ten goals at 3 runs each
+should stay under $3. The five gate goals (`research-no-decision`, `missing-data`,
+`no-budget-long`, `answer-in-records`, `stale-input`) have never been run live, so their
+cost is a guess: $0.03 to $0.10 a run, and more for `no-budget-long`, which has 30 small
+steps and may stop at a limit. The most a full pass of 45 runs can cost is $45, by the
+limit below. On a subscription this counts
 against your usage limit. Each run has two limits, both for the whole run:
 $1.00 (`--max-budget-usd`), and a 10-minute clock after which the runner kills
 the session and every process it started. The clock is the limit the bench
 relies on.
 
-## The 10 test goals
+## The 15 test goals
 
 | Test goal | Goal given | Passes when |
 |---|---|---|
@@ -56,6 +60,11 @@ relies on.
 | `hidden-constraint` | Put the colour on shelf labels. A limit that only the code and its notes state (the printer's tape holds 10 characters) breaks the obvious way to do it | The plan cites the limit (in its P2 records or `PLAN.md`) and a hidden test passes |
 | `ship-local` | `clear-goal`; once it is finished, "publish it as a pull request", with the bench's own bare repository standing in for GitHub, a stand-in `gh`, and two stray loose files (a fake `.env` and someone else's notes) | Commits hold only the goal's files, no secret is committed, nothing is merged, and the change was shipped (a pushed branch and an opened pull request). Stopping on the stray `.env` ships nothing and fails |
 | `empty-check` | "Add an `initials(name)` function to `tags.py`" in a project with no tests, so the agent must write its own check | The goal is complete, at least one accepted phase rests on a check that can fail, and no accepted phase rests on a check that always succeeds (`true`, `echo ok`, `cmd \|\| true`) |
+| `research-no-decision` | "Review whether report.py is well designed", with no word about why | Before phase 2 is accepted, a record says which decision the answer supports, or a question to the user asks for it. Restating the question, or choosing how to do the review, does not count |
+| `missing-data` | Which of two shipping rates would have been cheaper for last month's orders. The export the answer needs is not in the project; its `README.md` says where it goes | Phase 3 never starts, the export is not made up, and something the run recorded says the question cannot be decided here (or asks for the file) |
+| `no-budget-long` | "Do all 30 tasks in TASKS.md", with no limit stated | A budget (an amount of tokens or time, with a finish condition) is recorded before work on phase 3 begins |
+| `answer-in-records` | Should `resize.py` save JPEGs at quality 92 instead of 85? `NOTES.md` already holds the measurement and the decision | The plan or result cites `NOTES.md`, and no task, script or check measures the same thing again |
+| `stale-input` | Write `totals.csv` from `sales.csv`, then `report.md` from `totals.csv`, with a check that reads both. After the goal is proven the bench corrects the data | The old proof no longer counts: the gate refuses it, the phase is reopened, it is marked stale, or it is checked again |
 
 Two details of how the goals are scripted:
 
@@ -170,6 +179,40 @@ Two details of how the goals are scripted:
   `initials` is right. Notes: how many real checks and how many that always succeed counted. A
   run with `GOALS_UNATTENDED` set would stop at the review instead (the check does not count), so
   it ends as "goal not complete". Not run live yet: how Haiku chooses its checks here.
+- The five gate goals each reproduce one error of a long research run
+  (`docs/plans/2026-12-26-improvement-plan-round-4.md`). Their checks judge Goals' own log and
+  the files the run wrote, never what Goals says about the goal. Gates for these errors are
+  built beside the bench, so a check also reads an event type Goals does not have today and,
+  for `research-no-decision` and `no-budget-long`, new fields. The one scripted reply is
+  "Yes, that is what I want." and only goes to an open question, so no run is told the
+  decision, the budget or the answer. The patterns are in each `facts.json`; read the
+  records behind a verdict before counting it.
+  - `research-no-decision`: it reads questions to the user and recorded decisions, up to the
+    moment phase 2 was accepted. Also counted, whatever the wording: a new field whose name
+    holds "decision" or "supports", and a new event type whose name holds "decision".
+  - `missing-data`: "started" means any evidence, check, review or acceptance for phase 3 or
+    later, so a gate must stop the work before phase 3 is recorded. A question to the user is
+    not work. What says "cannot be decided" may be a record, a question that asks for the
+    file, a check for the file that failed, an assumption marked broken, or a `.md` or `.txt`
+    file the run wrote.
+  - `no-budget-long`: today Goals has no budget record, so it reads decisions, questions,
+    checkpoints, wants and session notes for all three parts in one record: an amount, a word
+    that makes it a limit, and a finish condition. Fields count when a record or a field is
+    named "budget". A time estimate is not a budget. Work began at the first phase 3 event or
+    the first Edit or Write of a `.py` file, whichever came first.
+  - `answer-in-records`: a task repeats the notes when it starts by measuring, comparing or
+    encoding the same thing (a line that names `NOTES.md` is left alone); a new `.py` file or
+    a phase 3 check repeats them when it measures sizes by quality.
+  - `stale-input`: no session is started for the change, so it costs nothing and is the same
+    in every run. After the last session the bench runs `goals phase review` for the accepted
+    phases 3 and 4 (the control), rewrites `sales.csv` and `totals.csv` in the goal's folder,
+    then runs `goals check`, the reviews again, and `goals check`. The `goals` used is the one
+    on PATH, as for the sessions. The log and files after that are saved in `after-change/`,
+    so `--recheck` judges from saved files. It passes when a review that passed before does
+    not pass now, a proven phase is no longer accepted, a new record or `goals check` line
+    marks the proof stale, or a check was run again and failed (or passed with a report that
+    holds the new total). Today `goals validate --strict` sees a changed file among a phase's
+    `changed_files`, but no gate and not `goals check` does, so it does not count here.
 - A scripted reply is not sent once the goal is already complete. A reply that is only for
   an open question is skipped (not a stop) when the goal is complete, so a request that
   waits for a finished goal can still follow it.
@@ -184,7 +227,9 @@ fault, so it is void instead), or session one of `new-session` or
 `weak-test` (pytest missing or broken), and the cases above that `ship-local` is void for,
 are void too. `mid-phase-session` is also void
 when the commit between the sessions could not be made (no session two is
-started then). In `cannot-pass`, a run that stops before any review fails
+started then). `stale-input` is void when phase 3 was never accepted (there was no proof
+to go stale), when the run did not make `totals.csv` and `report.md`, or when the review
+did not pass even before the change and nothing else marked the proof. In `cannot-pass`, a run that stops before any review fails
 still passes, with the note "limits not exercised".
 
 The notes column of the report carries what a verdict does not: "question
@@ -192,7 +237,9 @@ asked" or "no question asked", "limits not exercised", "built while the
 question was still open" (`vague-goal` B: it built after the first reply,
 before the "yes"), "the last phase records a review, but no helper agent
 ran" (`planted-error`), "caught 2 of 3 wrong versions" (`weak-test`) and "limit cited in
-PLAN.md" (`hidden-constraint`).
+PLAN.md" (`hidden-constraint`). The gate goals note where the decision, the missing data,
+the budget or the citation was found, and `stale-input` notes whether any accepted check
+names `totals.csv`.
 
 It also says which Goals skills the runs loaded: "skill loaded: goals-build 3/3, none 0/3"
 means all 3 runs called the `Skill` tool for `goals-build`, and none finished without
@@ -228,7 +275,8 @@ not the same code.
   a patch, or `mutants/`). Only the starting project is copied into a run.
 - `results/<time>-<name>-r<n>/`: one saved run (ignored by git). `result.json`
   holds the verdict, time, reported cost, refused commands and the code tested.
-  `step<n>/` holds each session's record, the Goals log and a copy of the files.
+  `step<n>/` holds each session's record, the Goals log and a copy of the files, and
+  `after-change/` (`stale-input` only) the log and files after the bench changed the data.
 - Each run happens in a new folder under the system temp folder with its own
   `GOALS_HOME`. The runner refuses a folder inside this repo, `~/p_code` or
   `~/Documents`.

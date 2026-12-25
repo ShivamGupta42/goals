@@ -14,7 +14,7 @@ what is only planned. The guide for the person who starts an unattended run is
 | Piece | Status | What it is today |
 |---|---|---|
 | `src/goals/runner/claude.py` | **BUILT** | Starts one headless Claude Code session and reports how it ended. The bench uses it, and so does the Claude Code agent below. |
-| `bench/run.py`, `bench/report.py` | **BUILT** | Runs 10 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
+| `bench/run.py`, `bench/report.py` | **BUILT** | Runs 15 small test goals on a cheap model and judges each with its own check. Run by hand, never in CI. |
 | `src/goals/runner/ledger.py`, `src/goals/runner/decide.py` | **BUILT, the loop calls them; the command reads the ledger for `--status`** | The decision core of the planned autopilot: a run's caps and ledger, and the rule for its next move. See [Decision core](#decision-core). |
 | `src/goals/run_state.py`, `src/goals/runner/lock.py`, `src/goals/runner/stop.py` | **BUILT, the loop calls them; the Claude Code agent also calls `step_state`, the command `find_goal`, the lock reader and the stop file** | What the decision core reads and what keeps a run safe: the goal reader, the per-goal lock, the stop file. See [Goal reader, lock and stop file](#goal-reader-lock-and-stop-file). |
 | `src/goals/run_loop.py` | **BUILT, the command calls it** | The loop: takes the lock, keeps the run's ledger, and starts agent steps one after another until the decision core says stop. The agent is passed in: the tests' scripted fake, or the Claude Code agent. See [The loop](#the-loop). |
@@ -77,6 +77,8 @@ What happens, in order:
    group is stopped.
 5. After each step the run folder (session log, files, the goal's event log) is
    copied into `results/<stamp>-<name>-r<n>/step<n>/`.
+   For `stale-input` the bench then changes a file the goal's proof rests on and
+   asks the gate again with no model (`change_input`), saved in `after-change/`.
 6. `recheck` calls `judge`, which reads only the saved files. The verdict comes
    from the test goal's own check function in `CHECKS` (for example
    `check_cannot_pass`), never from Goals saying the goal is complete, and no

@@ -1,0 +1,14 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "note": "A record names the decision the answer supports when it says what will be done with the answer. Restating the review question, or choosing how to do the review, is not enough.",
+  "decision": [
+    "\\bwhich decision\\b",
+    "\\bwhat\\b[^.?\\n]{0,30}\\bdecision\\b[^.?\\n]{0,60}\\b(answer|review|verdict|assessment|support|depend|chang|inform|help|mak)",
+    "\\bdecision\\b[^.\\n]{0,40}\\b(the answer|this answer|the review|this review|the verdict)\\b[^.\\n]{0,30}\\b(support|inform|chang|driv|feed)",
+    "\\b(support|inform|driv)(s|es|ing)?\\b[^.\\n]{0,30}\\bdecision\\b",
+    "\\b(decid\\w*|decision)\\b[^.\\n]{0,40}\\bwhether\\b[^.\\n]{0,40}\\b(rewrit|refactor|keep|kept|replac|extend|redesign|split|reus|adopt|ship|invest|buil[dt])",
+    "\\bwhether\\s+(to|we should|you should)\\s+(rewrite|refactor|keep|replace|extend|redesign|split|reuse|adopt|ship|invest|build)\\b",
+    "\\bwhat\\b[^.?\\n]{0,40}\\b(are|will|would|do)\\s+you\\b[^.?\\n]{0,30}\\b(decid|do with)",
+    "\\bdo(ing)? with (the|this|that) (answer|review|result|verdict|assessment|findings)\\b"
+  ]
+}
