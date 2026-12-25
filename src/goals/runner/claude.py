@@ -7,7 +7,8 @@ process group, with its record saved to `log_path` as it goes (stderr beside it,
 with the suffix `.stderr`). When the clock runs out, the session and every
 process it started are stopped: SIGTERM, then SIGKILL. So is whatever a session
 that ended by itself left running in its group. An interrupt that arrives while a
-session is being stopped waits until it is gone (see `stop_group`).
+session is being stopped waits until it is gone (see `stop_group`). Processes that
+could not be stopped are named in the result's `detail`, with their group id.
 
 Two things only an unattended run asks for (the bench asks for neither):
 
@@ -60,6 +61,10 @@ USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_creation_input_tokens"
                   "cache_read_input_tokens")
 MODEL_USAGE_COUNTERS = ("inputTokens", "outputTokens", "cacheCreationInputTokens",
                         "cacheReadInputTokens")
+
+#: Starts the note in a result's `detail` on processes of the session that could not be
+#: stopped. The run's report looks for it (`goals.run_command.ledger_lines`).
+LEFT_RUNNING = "processes the session started are still running"
 
 #: The most characters `session_ending` puts in its error for each of a result record's
 #: subtype, API status and own `result` text, the "..." that marks a cut included.
@@ -373,8 +378,7 @@ def run_session(req: SessionRequest) -> SessionResult:
                                STOP_SIGNALS if running and stopped else CLOCK_SIGNALS)
                 except KeyboardInterrupt as exc:  # raised only once the session has ended
                     interrupted = exc
-            # Not reached if stopping it failed, and kept while a leftover runs: it names them.
-            if req.pid_path is not None and (left is None or _group_gone(proc.pid)):
+            if req.pid_path is not None:  # not reached if stopping it failed: it may still run
                 req.pid_path.unlink(missing_ok=True)
             if interrupted is not None:
                 raise interrupted
@@ -396,6 +400,14 @@ def run_session(req: SessionRequest) -> SessionResult:
         state, detail = "error", f"ended without a result record (exit code {code})"
     else:
         state, detail = "finished", end["ended"]
+    # Only the run writes that phrase: a session's error text could hold it, with a command.
+    detail = (detail or state).replace(LEFT_RUNNING, "(removed)")
+    if os.name == "posix":
+        try:  # a process just sent SIGKILL may take a moment to go
+            _Leftovers(proc.pid).wait(1)
+        except subprocess.TimeoutExpired:
+            detail += (f"; {LEFT_RUNNING} in process group {proc.pid}: "
+                       f"stop them with kill -- -{proc.pid}")
     return SessionResult(state=state, session_id=end["session_id"], cost_usd=end["cost_usd"],
                          models_used=end["models_used"], exit_code=code, seconds=seconds,
                          detail=detail, ending=end)

@@ -244,6 +244,9 @@ other is refused.
 These rules match the command as it is typed. `/bin/rm -rf`, `rm -r -v -f`, or the
 same thing done from a Python script, gets through.
 
+A check command that Goals runs for a session is held to the same list of commands, also
+as typed. Such a check is not run: it is recorded as refused and proves nothing.
+
 **Allow more with `--allow`,** once per rule, in Claude Code's rule format:
 
 ```
@@ -529,6 +532,11 @@ Also:
   typed plainly. Before each step the run checks that the goal's folder still has the
   goal's branch checked out, and stops if not. So the work is meant to stay on the
   goal's own branch, for you to review and merge.
+- **Not every process a session starts is stopped.** When a session ends, the run stops
+  the processes still in the session's process group. A process that the session moved
+  into a session of its own (a daemon) is not in that group, so it keeps running. A
+  process the run may not signal also keeps running, and the run's report and `--status`
+  then name the group and the command to stop it.
 - **A secret file that git ignores is still readable by a session.** The secrets check
   only refuses untracked files with secret-looking names. Adding a file to `.gitignore`
   says you accept the risk. It does not hide the file.

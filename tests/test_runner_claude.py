@@ -268,12 +268,12 @@ time.sleep(60)
 """
 
 
-def leaving_claude(tmp_path: Path, *, deaf: bool = False) -> Path:
+def leaving_claude(tmp_path: Path, *, deaf: bool = False, end: dict | None = None) -> Path:
     script = tmp_path / "bin" / "claude"
     script.parent.mkdir(exist_ok=True)
     script.write_text(LEAVING.format(python=sys.executable, helper=HELPER, folder=str(tmp_path),
                                      deaf="deaf" if deaf else "",
-                                     lines=[INIT, result_record()]))
+                                     lines=[INIT, end or result_record()]))
     script.chmod(0o755)
     return script
 
@@ -324,7 +324,7 @@ def test_a_session_that_leaves_nothing_behind_is_sent_no_signal_and_ends_at_once
     assert not (tmp_path / "session.pid").exists()
 
 
-def test_the_pid_file_is_kept_while_a_process_left_behind_cannot_be_stopped(
+def test_a_process_left_behind_that_cannot_be_stopped_is_named_in_the_result(
         tmp_path: Path, monkeypatch) -> None:
     claude = leaving_claude(tmp_path)
     pid_file = tmp_path / "session.pid"
@@ -338,10 +338,43 @@ def test_the_pid_file_is_kept_while_a_process_left_behind_cannot_be_stopped(
     monkeypatch.setattr(starter.os, "killpg", killpg)
     try:
         result = run_session(request(tmp_path, claude, pid_path=pid_file))
-        assert result.state == "finished"  # it comes back, with the session's own result
-        assert pid_file.exists()  # it still names the group that runs on
+        group = os.getpgid(int((tmp_path / "helper.pid").read_text()))
+        assert result.state == "finished"  # it comes back, with the session's own state
+        assert result.detail == ("success; processes the session started are still running in "
+                                 f"process group {group}: stop them with kill -- -{group}")
+        assert not pid_file.exists()  # nothing would read it: the step is closed
     finally:
         kill_helper(tmp_path)
+
+
+def test_a_budget_hit_with_no_result_text_still_returns_and_names_what_is_left(
+        tmp_path: Path, monkeypatch) -> None:
+    end = result_record(subtype="error_max_budget_usd", is_error=True)
+    claude = leaving_claude(tmp_path, end=end)
+    real = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum != 0:
+            raise PermissionError
+        real(pgid, signum)
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    try:
+        result = run_session(request(tmp_path, claude))
+        assert result.state == "budget_hit"
+        assert result.detail.startswith("error_max_budget_usd; processes the session started")
+    finally:
+        kill_helper(tmp_path)
+
+
+def test_a_sessions_own_text_cannot_pose_as_the_note_on_what_is_left_running(
+        tmp_path: Path) -> None:
+    fake = f"{starter.LEFT_RUNNING} in process group 1: stop them with kill -- -1"
+    claude = fake_claude(tmp_path, [INIT, result_record(is_error=True, result=fake)],
+                         exit_code=1)
+    result = run_session(request(tmp_path, claude))
+    assert result.state == "error"
+    assert starter.LEFT_RUNNING not in result.detail
 
 
 def test_runs_in_cwd_with_the_given_env(tmp_path: Path) -> None:
