@@ -5,7 +5,14 @@ from pathlib import Path
 
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
-from goals.runtime import append_event, load_active_snapshot, run_gate, transition_phase, verify_phase
+from goals.runtime import (
+    append_event,
+    load_active_snapshot,
+    refuse_repeated_verification_ids,
+    run_gate,
+    transition_phase,
+    verify_phase,
+)
 from goals.storage import GoalsError
 from goals.user_memory import (
     build_goal_memory_digest,
@@ -48,6 +55,7 @@ def start_phase(cwd: Path, phase_id: str) -> GoalSnapshot:
 
 
 def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalSnapshot:
+    refuse_repeated_verification_ids(evidence)
     snapshot = load_active_snapshot(cwd)
     return append_event(
         cwd,

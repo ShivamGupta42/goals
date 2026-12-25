@@ -55,7 +55,8 @@ Step by step:
    `command` (for `auto`) or a `rationale` (for the other three). The model
    rejects unknown keys. If the agent filled in `ran` or `passed`, the CLI
    prints a note and replay throws those values away
-   (`derive_snapshot` in `src/goals/storage.py`).
+   (`derive_snapshot` in `src/goals/storage.py`). Two checks with the same
+   `verification_id` are refused, here and again at verify.
 2. **Verify** (`goals phase verify`). `verify_phase` in `src/goals/runtime.py`
    runs every `auto` check that has a command, in the goal's worktree, with a
    120-second limit each. It records `ran`, `passed` (exit code 0), the exit
@@ -122,16 +123,17 @@ criterion text (an older form still accepted by `criterion_cover_aliases` in
 
 What the engine does not judge: whether a check is a good test. It does read the
 command text for a check that can never fail: `true`, `:`, `exit 0`, `echo` or
-`printf` alone, `test 1`, `[ 1 ]`, any of these joined with `;`, `&&` or `||`, or
-any command whose last part always exits 0 (`pytest || true`, `pytest; true`,
-`pytest; echo done`;
+`printf` alone, `test 1`, `[ 1 ]`, any of these joined with `;`, `&&` or `||`, any
+command whose last part always exits 0 (`pytest || true`, `pytest; true`,
+`pytest; echo done`), or a chain an earlier part already decided (`true || false`;
 `is_empty_check` in `src/goals/empty_checks.py`). An earlier `exit 1`, or a
 failing step under `set -e`, keeps it from being flagged. It is computed when read
 and never stored. Under `GOALS_UNATTENDED` such a check does not cover a
 criterion, a load-bearing assumption or a `--proof auto` property, and the finding
 names it. In a normal run it still counts, and the review and accept output, `goals
 check` and `goals brief` warn about it. A pipe, a redirect or `$(...)` keeps a
-command from being flagged, and nothing here looks at run time or empty output.
+command from being flagged, unless it exits 0 whatever that part does, and
+nothing here looks at run time or empty output.
 The `goals-test` skill exists to make agents write checks that fail when the work
 is wrong (see [skills](skills.md)).
 

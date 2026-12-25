@@ -65,7 +65,9 @@ flowchart TB
   the name. Goals only reads it when you run `goals phase evidence`, and from
   then on the copy in the log is what counts.
 - **`.goals/GOAL.md` and `.goals/goal-state.json`** are the portable spec:
-  sanitized of local paths so they can be committed and read by any agent.
+  meant to be committed and read by any agent. Local paths in check commands,
+  artifact paths and tool details are replaced and raw check output is left out;
+  other text is written as recorded.
   `goals loop build` and `goals loop import` also write their loop design files
   into `.goals/` by default.
 - **Self-evolution memory** (`.agent-workflow/self-evolution/memory.json`)
@@ -101,7 +103,9 @@ sequenceDiagram
 
 - **The lock** is a file created with "fail if it exists"
   (`lock_file` in `src/goals/storage.py`). On macOS and Linux a lock left by a
-  process that died is removed; a live one is waited on for up to 5 seconds.
+  process that died is removed; a live one is waited on for up to 5 seconds. The
+  removal happens under a second file, `events.jsonl.lock.takeover`, which you
+  remove by hand if a process died while holding it.
 - **Writes are atomic**: each file is written to a temporary file and moved into
   place (`atomic_write_text`), so a crash never leaves half a file.
 - **Cause links**: `_with_causality` fills `caused_by` with the event that most
@@ -125,7 +129,7 @@ older Goals can still open a newer goal.
 | `goal_created` | `runtime.create_goal` | Holds the starting snapshot; must be the first line |
 | `phase_started` | `runtime.transition_phase` (start) | Phase becomes in progress and current |
 | `phase_evidence` | `phase_workflows.record_phase_evidence` | Stores evidence, wipes any agent-set check results, status becomes needs review, reviews cleared |
-| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code and output hash onto each check; hashes changed files; reviews cleared |
+| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code and output hash onto each check; hashes changed files; reviews cleared. If an older log holds several results under one id, one that did not pass wins |
 | `phase_reviewed` | `runtime.run_gate` | Appends the gate result to the phase's reviews |
 | `phase_accepted` | `runtime.transition_phase` (accept) | Phase accepted; current phase moves on; goal complete when none is left |
 | `phase_checkpoint_recorded` | `checkpoint_workflows.record_checkpoint`, `waive_checkpoint` | Adds or replaces a checkpoint; notes which reply it cites |

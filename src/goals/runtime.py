@@ -514,6 +514,7 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
         raise GoalsError(
             f"No evidence recorded for {phase_id}. Record evidence with verifications first."
         )
+    refuse_repeated_verification_ids(phase.evidence)
     worktree = Path(snapshot.topology.worktree_path)
     auto = [
         v
@@ -534,6 +535,7 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
                 cwd=worktree,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=timeout,
             )
             ran, passed = True, proc.returncode == 0
@@ -670,6 +672,20 @@ def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:
         stderr=subprocess.PIPE,
     )
     return new_project.resolve()
+
+
+def refuse_repeated_verification_ids(evidence: Evidence) -> None:
+    """Raise when two checks share an id: results are matched to checks by id.
+
+    Not a model validator, because older logs that repeat an id must still load.
+    """
+    ids = [v.verification_id for v in evidence.verifications]
+    repeated = sorted({i for i in ids if ids.count(i) > 1})
+    if repeated:
+        raise GoalsError(
+            f"The evidence repeats these verification ids: {', '.join(repeated)}. "
+            "Give each check its own verification_id, then record the evidence again."
+        )
 
 
 def _find_phase(snapshot: GoalSnapshot, phase_id: str) -> Phase:
