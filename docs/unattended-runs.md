@@ -208,7 +208,9 @@ Also:
 - **`--step-share`** is a fraction: `--step-share 0.2` lets one session spend a fifth of
   the cap. One session's share must come to at least one cent.
 - **`--max-tokens`** needs `--max-usd` too: every Claude Code session needs a money
-  budget.
+  budget. Tokens are counted after each session ends, and the cap is checked between
+  sessions. So a session can go past the token cap. Its money budget and its clock still
+  limit it.
 - **`--model`** picks the model for every session. Without it, Claude Code picks.
 - **Some options are not saved with the run:** `--step-share`, `--model`, `--allow` and
   `--pass-env`. Give them again with `--resume` or `--reply`. The commands the run

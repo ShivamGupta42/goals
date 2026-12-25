@@ -74,7 +74,8 @@ What happens, in order:
    list of allowed tools, `--plugin-dir` set to the Goals checkout under test,
    a dollar budget and a clock. A reply resumes the same session; a step marked
    `fresh_session` starts a new one. When the clock runs out, the whole process
-   group is stopped.
+   group is stopped. So is anything a session that ended by itself left running
+   in that group.
 5. After each step the run folder (session log, files, the goal's event log) is
    copied into `results/<stamp>-<name>-r<n>/step<n>/`.
 6. `recheck` calls `judge`, which reads only the saved files. The verdict comes
@@ -105,7 +106,7 @@ own checkout even when another `goals` is installed.
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
 | Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
-| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
+| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it and everything in its group ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error (the result record's subtype and API status, then the first line of its own `result` text, flattened and cut to 200 characters, so "Not logged in" shows in the run's reason); the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
@@ -652,8 +653,9 @@ run ends (see [Your reply](#your-reply)).
 - Edits refused in the goal's own folder (`.agent-workflow/goals/<goal id>/`), as
   `Edit(//<path>)` and `Write(//<path>)` rules: everything under `runs/` (the ledgers,
   the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
-  (`events.jsonl`, where your recorded replies live, its lock, and `goal.json`), so a
-  session cannot forge your yes with a file tool. Each path is named as given, resolved,
+  (`events.jsonl`, where your recorded replies live, its lock, the guard that a
+  stale-lock takeover holds, and `goal.json`), so a session cannot forge your yes with
+  a file tool. Each path is named as given, resolved,
   as reached from the folder the session works in (git gives it resolved; a folder
   reached through a symlink is named through it too), and on macOS in its short form
   (`/var/...` for `/private/var/...`). The rest of the

@@ -370,7 +370,8 @@ def test_the_tool_lists_hold_the_approved_rules_and_deny_what_the_run_trusts(tmp
     # An Edit rule covers every tool that edits files; `//` starts an absolute path.
     for tool in ("Edit", "Write"):
         assert f"{tool}(/{state / 'runs'}/**)" in denied
-        for name in ("events.jsonl", "events.jsonl.lock", "goal.json"):
+        for name in ("events.jsonl", "events.jsonl.lock", "events.jsonl.lock.takeover",
+                     "goal.json"):
             assert f"{tool}(/{state / name})" in denied
     assert f"Edit(/{state}/runs/**)".startswith("Edit(//")
     assert not [rule for rule in allowed if rule in ("Edit", "Write") or "push" in rule]
@@ -848,6 +849,16 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
     assert cli.invoke(app, ["run", "--unattended", "--status"]).exit_code == 0
     assert cli.invoke(app, ["run", "--status", "--max-usd", "5"]).exit_code == REFUSED
     assert cli.invoke(app, ["run", "--stop", "--run-id", "r1"]).exit_code == REFUSED
+
+
+def test_the_help_and_the_guide_say_when_the_token_cap_is_checked() -> None:
+    params = get_command(app).commands["run"].params
+    token_help = next(param.help for param in params if param.name == "max_tokens")
+    assert token_help == "An extra cap on tokens, checked between sessions (needs --max-usd too)."
+    guide = (SRC.parent / "docs" / "unattended-runs.md").read_text(encoding="utf-8")
+    bullet = " ".join(guide.split("- **`--max-tokens`**")[1].split("\n- **")[0].split())
+    assert "counted after each session ends" in bullet
+    assert "a session can go past the token cap" in bullet
 
 
 def test_resume_goes_on_under_the_saved_limits_and_share(tmp_path) -> None:
@@ -2271,6 +2282,8 @@ def test_a_run_that_fails_to_log_in_ends_whole_in_a_terminal_that_cannot_show_it
     env = {name: value for name, value in os.environ.items()
            if name not in ("PYTHONIOENCODING", "PYTHONUTF8", "LC_ALL", "LC_CTYPE", "LANG")}
     env.update(terminal, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1")
+    if "LC_ALL" in terminal:  # UTF-8 mode, on by default from 3.15, would overrule the locale
+        env["PYTHONUTF8"] = "0"
     goals = [sys.executable, "-c", "from goals.cli import app; app()", "run"]
 
     ran = subprocess.run([*goals, "--unattended", "--max-usd", "2", "--max-steps", "1",

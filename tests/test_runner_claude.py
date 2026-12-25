@@ -235,6 +235,115 @@ def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
         pytest.fail("a child of the timed-out session is still running")
 
 
+#: A session that starts a helper in its group, then ends by itself and leaves it running.
+LEAVING = '''#!{python}
+import json, subprocess, sys, time
+from pathlib import Path
+
+helper = subprocess.Popen([sys.executable, "-c", {helper!r}, {folder!r}, {deaf!r}])
+Path({folder!r}, "helper.pid").write_text(str(helper.pid))
+while not Path({folder!r}, "ready").exists():
+    time.sleep(0.02)
+for line in {lines!r}:
+    print(json.dumps(line), flush=True)
+'''
+
+#: The helper. A deaf one notes SIGTERM and goes on, so only SIGKILL ends it.
+HELPER = """
+import signal, sys, time
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+
+
+def note(signum, frame):
+    with (folder / "noted").open("a") as out:
+        out.write("SIGTERM\\n")
+
+
+if sys.argv[2] == "deaf":
+    signal.signal(signal.SIGTERM, note)
+(folder / "ready").write_text("ready")
+time.sleep(60)
+"""
+
+
+def leaving_claude(tmp_path: Path, *, deaf: bool = False) -> Path:
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(LEAVING.format(python=sys.executable, helper=HELPER, folder=str(tmp_path),
+                                     deaf="deaf" if deaf else "",
+                                     lines=[INIT, result_record()]))
+    script.chmod(0o755)
+    return script
+
+
+def kill_helper(tmp_path: Path) -> None:
+    """So that a failing test leaves no process behind."""
+    path = tmp_path / "helper.pid"
+    if path.exists():
+        try:
+            os.kill(int(path.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.parametrize("deaf", [False, True], ids=["stops-on-sigterm", "needs-sigkill"])
+def test_a_process_left_behind_by_a_session_that_ended_is_stopped(tmp_path: Path,
+                                                                  deaf: bool) -> None:
+    claude = leaving_claude(tmp_path, deaf=deaf)
+    pid_file = tmp_path / "session.pid"
+    try:
+        result = run_session(request(tmp_path, claude, pid_path=pid_file))
+
+        assert gone(int((tmp_path / "helper.pid").read_text()), seconds=1)
+        assert (result.state, result.exit_code, result.cost_usd, result.detail) == (
+            "finished", 0, 0.02, "success")  # as if it had left nothing behind
+        assert not pid_file.exists()
+        assert noted(tmp_path) == (["SIGTERM"] if deaf else [])  # SIGTERM came first
+        assert (result.seconds >= 3) is deaf  # no wait once the group is empty
+    finally:
+        kill_helper(tmp_path)
+
+
+def test_a_session_that_leaves_nothing_behind_is_sent_no_signal_and_ends_at_once(
+        tmp_path: Path, monkeypatch) -> None:
+    claude = fake_claude(tmp_path, [INIT, result_record()])
+    real, sent = os.killpg, []
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append(int(signum))
+        real(pgid, signum)
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    started = time.monotonic()
+    result = run_session(request(tmp_path, claude, pid_path=tmp_path / "session.pid"))
+    assert time.monotonic() - started < 3
+    assert result.state == "finished"
+    assert [signum for signum in sent if signum != 0] == []  # signal 0 only looks
+    assert not (tmp_path / "session.pid").exists()
+
+
+def test_the_pid_file_is_kept_while_a_process_left_behind_cannot_be_stopped(
+        tmp_path: Path, monkeypatch) -> None:
+    claude = leaving_claude(tmp_path)
+    pid_file = tmp_path / "session.pid"
+    real = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum != 0:
+            raise PermissionError
+        real(pgid, signum)
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    try:
+        result = run_session(request(tmp_path, claude, pid_path=pid_file))
+        assert result.state == "finished"  # it comes back, with the session's own result
+        assert pid_file.exists()  # it still names the group that runs on
+    finally:
+        kill_helper(tmp_path)
+
+
 def test_runs_in_cwd_with_the_given_env(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -1225,6 +1334,22 @@ def test_a_signal_after_the_clock_ran_out_does_not_leave_the_session(tmp_path: P
         pytest.fail("the session was left running")
     assert not pid_file.exists()
     assert time.monotonic() - started < 15  # the clock, one 3 s wait, SIGKILL: no longer
+
+
+@pytest.mark.usefixtures("sigint_raises_keyboard_interrupt")
+def test_an_interrupt_while_what_a_session_left_is_stopped_waits_until_it_is_gone(
+        tmp_path: Path) -> None:
+    claude = leaving_claude(tmp_path, deaf=True)
+    pid_file = tmp_path / "session.pid"
+    try:
+        watcher = interrupt_once_noted(tmp_path, "SIGTERM", signal.SIGINT)
+        with pytest.raises(KeyboardInterrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file))
+        watcher.join(5)
+        assert gone(int((tmp_path / "helper.pid").read_text()), seconds=1)
+        assert not pid_file.exists()
+    finally:
+        kill_helper(tmp_path)
 
 
 class Interrupted:

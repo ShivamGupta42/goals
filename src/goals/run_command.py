@@ -134,11 +134,12 @@ DENIED_TOOLS = (
     "Bash(goals run:*)",
 )
 #: The goal's event store, in its own folder: the log of everything recorded, the
-#: person's replies included, its lock, and the snapshot built from it. Sessions may not
-#: edit them with a file tool, so they cannot forge a reply. The rest of the goal's folder
-#: stays writable: the handoff tells sessions to write their evidence draft
-#: (`evidence-p1.json`) and keep `architecture.md` there.
-EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "goal.json")
+#: person's replies included, its lock, the guard that a stale-lock takeover holds, and the
+#: snapshot built from it. Sessions may not edit them with a file tool, so they cannot
+#: forge a reply. The rest of the goal's folder stays writable: the handoff tells sessions
+#: to write their evidence draft (`evidence-p1.json`) and keep `architecture.md` there.
+EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "events.jsonl.lock.takeover",
+                     "goal.json")
 #: Passed from this process's environment to every session, when set.
 BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
 #: Goals' own folder setting, also passed when set: not a secret, and without it a

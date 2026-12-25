@@ -5,8 +5,9 @@
 The session runs as `claude -p ... --output-format stream-json`, in its own
 process group, with its record saved to `log_path` as it goes (stderr beside it,
 with the suffix `.stderr`). When the clock runs out, the session and every
-process it started are stopped: SIGTERM, then SIGKILL. An interrupt that arrives
-while a session is being stopped waits until it is gone (see `stop_group`).
+process it started are stopped: SIGTERM, then SIGKILL. So is whatever a session
+that ended by itself left running in its group. An interrupt that arrives while a
+session is being stopped waits until it is gone (see `stop_group`).
 
 Two things only an unattended run asks for (the bench asks for neither):
 
@@ -136,7 +137,7 @@ def build_command(req: SessionRequest) -> list[str]:
     return cmd
 
 
-def stop_group(proc: subprocess.Popen, signals: Sequence[str] = CLOCK_SIGNALS) -> None:
+def stop_group(proc: subprocess.Popen | _Leftovers, signals: Sequence[str] = CLOCK_SIGNALS) -> None:
     """Stop a session and every process it started: they all share its process group.
 
     Each signal in turn, with up to 3 seconds' wait after it. An interrupt that arrives
@@ -158,7 +159,24 @@ def stop_group(proc: subprocess.Popen, signals: Sequence[str] = CLOCK_SIGNALS) -
         raise interrupts[0]
 
 
-def _wait_through_interrupts(proc: subprocess.Popen, seconds: float | None,
+class _Leftovers:
+    """What a session that ended by itself left in its process group, as `stop_group` takes
+    it: `wait` returns once the group is gone."""
+
+    def __init__(self, pgid: int) -> None:
+        self.pid = pgid
+
+    def wait(self, timeout: float | None = None) -> None:
+        # With no timeout it still gives up after 3 s: a process this user may not signal
+        # must not hold the runner for as long as it lives.
+        deadline = time.monotonic() + (3 if timeout is None else timeout)
+        while not _group_gone(self.pid):
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("process group", timeout)
+            time.sleep(0.05)
+
+
+def _wait_through_interrupts(proc: subprocess.Popen | _Leftovers, seconds: float | None,
                              interrupts: list[KeyboardInterrupt]) -> None:
     """Wait for the process up to `seconds` from now (None: until it ends), as one plain
     `wait` when nothing interrupts it. An interrupt is added to `interrupts` and the wait
@@ -341,14 +359,22 @@ def run_session(req: SessionRequest) -> SessionResult:
                 stopped = _wait_unless_stopped(proc, req, started + max(req.timeout_seconds, 0.1))
         except subprocess.TimeoutExpired:
             timed_out = True
-        finally:  # the clock ran out, a stop was asked for, or the runner itself was interrupted
+        finally:  # the clock ran out, a stop was asked for, the runner itself was interrupted,
+            # or the session ended by itself, perhaps leaving processes in its group
             interrupted = None
-            if proc.poll() is None:
+            running = proc.poll() is None
+            # While any member lives the OS keeps the group id reserved, so members found
+            # right after the session ended are its own leftovers. POSIX only (`os.killpg`).
+            left = (None if running or os.name != "posix" or _group_gone(proc.pid)
+                    else _Leftovers(proc.pid))
+            if running or left:
                 try:
-                    stop_group(proc, STOP_SIGNALS if stopped else CLOCK_SIGNALS)
+                    stop_group(proc if running else left,
+                               STOP_SIGNALS if running and stopped else CLOCK_SIGNALS)
                 except KeyboardInterrupt as exc:  # raised only once the session has ended
                     interrupted = exc
-            if req.pid_path is not None:  # not reached if stopping it failed: it may still run
+            # Not reached if stopping it failed, and kept while a leftover runs: it names them.
+            if req.pid_path is not None and (left is None or _group_gone(proc.pid)):
                 req.pid_path.unlink(missing_ok=True)
             if interrupted is not None:
                 raise interrupted
