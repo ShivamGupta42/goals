@@ -20,6 +20,8 @@ def load_permission_policies(worktree: Path) -> list[PermissionPolicy]:
     if not path.exists():
         return []
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        return []
     entries = data.get("permissions", {})
     if not isinstance(entries, dict):
         return []

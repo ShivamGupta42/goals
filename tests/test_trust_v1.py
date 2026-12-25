@@ -1,10 +1,20 @@
 import hashlib
 import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
-from goals.audit import build_audit_report
+from goals import run_command
+from goals.audit import _legacy_event_warnings, build_audit_report
+from goals.cli import app
 from goals.dashboard import render_dashboard
 from goals.models import (
     Event,
@@ -17,7 +27,16 @@ from goals.models import (
     WorktreeLease,
 )
 from goals.phase_workflows import record_phase_evidence
-from goals.runtime import append_event, create_goal, default_phases, run_gate, verify_phase
+from goals.runtime import (
+    _goal_updated_at,
+    _refused_prefix,
+    append_event,
+    create_goal,
+    default_phases,
+    load_active_snapshot,
+    run_gate,
+    verify_phase,
+)
 from goals.storage import EventStore, GoalsError
 from goals.workflows import check_workflow
 
@@ -327,3 +346,278 @@ def test_a_check_that_prints_a_bad_byte_is_still_recorded(tmp_path: Path) -> Non
     recorded = EventStore(goal_dir).snapshot().phases[0].evidence
     assert recorded is not None
     assert (recorded.verifications[0].ran, recorded.verifications[0].passed) == (True, True)
+
+
+# --------------------------------------------------------------------------- #
+# A check that is cut short leaves nothing running
+# --------------------------------------------------------------------------- #
+HELPER = """
+import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                         start_new_session="detached" in sys.argv)
+with open("pids.tmp", "w") as out:
+    out.write(f"{os.getpid()} {child.pid}")
+os.replace("pids.tmp", "pids.txt")
+time.sleep(60)
+"""
+
+
+def _record_command(root: Path, command: str) -> None:
+    create_goal("Repeated ids", root, workspace="in_place")
+    evidence = Evidence(verifications=[Verification(covers="P1.C1", command=command)])
+    _append(root, EventType.PHASE_EVIDENCE, {"evidence": evidence.model_dump()})
+
+
+def _record_helper(root: Path, arguments: str) -> None:
+    (root / "helper.py").write_text(HELPER, encoding="utf-8")
+    _record_command(root, f"{shlex.quote(sys.executable)} helper.py {arguments}")
+
+
+def _pids(root: Path) -> list[int]:
+    path = root / "pids.txt"
+    return [int(pid) for pid in path.read_text().split()] if path.exists() else []
+
+
+def _running(pid: int) -> bool:
+    shown = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return shown.stdout.strip()[:1] not in {"", "Z"}  # Z: ended, waiting to be reaped
+
+
+def _kill_all(pids: list[int]) -> None:
+    for pid in pids:
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="process trees are stopped on POSIX only")
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "arguments",
+    [">/dev/null 2>&1", "", "detached"],
+    ids=["redirected", "holds the pipe", "child in its own session"],
+)
+def test_a_check_that_times_out_leaves_no_process(tmp_path: Path, arguments: str) -> None:
+    _record_helper(tmp_path, arguments)
+    try:
+        started = time.monotonic()
+        [result] = verify_phase(tmp_path, "P1", timeout=2)
+        elapsed = time.monotonic() - started
+
+        assert len(_pids(tmp_path)) == 2
+        assert [pid for pid in _pids(tmp_path) if _running(pid)] == []
+        assert elapsed < 5
+        assert (result["ran"], result["passed"], result["exit_code"]) == (True, False, None)
+        assert result["output_excerpt"] == "timed out after 2s"
+        assert result["output_sha256"] == hashlib.sha256(b"timed out after 2s").hexdigest()
+    finally:
+        _kill_all(_pids(tmp_path))
+
+
+@posix_only
+def test_a_process_that_left_the_tree_cannot_hold_up_the_result(tmp_path: Path) -> None:
+    _record_helper(tmp_path, "&")  # the shell ends at once, so the helper's parent is pid 1
+    try:
+        started = time.monotonic()
+        [result] = verify_phase(tmp_path, "P1", timeout=2)
+
+        assert time.monotonic() - started < 5
+        assert result["output_excerpt"] == "timed out after 2s"
+        # Not found, and it held the pipe. It is still in the caller's group, which an
+        # unattended run stops when the session ends.
+        assert [os.getpgid(pid) for pid in _pids(tmp_path)] == [os.getpgrp()] * 2
+    finally:
+        _kill_all(_pids(tmp_path))
+
+
+@posix_only
+def test_a_check_runs_in_the_callers_process_group_and_session(tmp_path: Path) -> None:
+    """An unattended run stops a session by its group, so a check must not leave it."""
+    script = "import os; print(os.getpgid(0), os.getsid(0))"
+    _record_command(tmp_path, f"{shlex.quote(sys.executable)} -c '{script}'")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert result["output_excerpt"] == f"{os.getpgrp()} {os.getsid(0)}"
+
+
+@posix_only
+def test_a_timeout_still_stops_the_check_when_ps_cannot_run(tmp_path: Path, monkeypatch) -> None:
+    _record_command(tmp_path, "echo $$ > pids.txt; exec sleep 60")
+
+    def no_ps(_root: int) -> list[int]:
+        raise FileNotFoundError("ps")
+
+    monkeypatch.setattr("goals.runtime._process_tree", no_ps)
+    try:
+        [result] = verify_phase(tmp_path, "P1", timeout=1)
+
+        assert result["output_excerpt"] == "timed out after 1s"
+        assert [_running(pid) for pid in _pids(tmp_path)] == [False]
+    finally:
+        _kill_all(_pids(tmp_path))
+
+
+@posix_only
+def test_an_interrupted_check_leaves_no_process(tmp_path: Path, monkeypatch) -> None:
+    _record_helper(tmp_path, ">/dev/null 2>&1")
+
+    real = subprocess.Popen.communicate
+
+    def interrupted(proc, *args, **kwargs):
+        if "helper.py" not in str(proc.args):
+            return real(proc, *args, **kwargs)  # git, asked before the check starts
+        deadline = time.monotonic() + 10
+        while not _pids(tmp_path) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        raise KeyboardInterrupt
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess.Popen, "communicate", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                verify_phase(tmp_path, "P1")
+
+        assert len(_pids(tmp_path)) == 2
+        assert [pid for pid in _pids(tmp_path) if _running(pid)] == []
+    finally:
+        _kill_all(_pids(tmp_path))
+
+
+def test_a_finished_check_records_its_exit_code_and_the_end_of_its_output(tmp_path: Path) -> None:
+    (tmp_path / "talk.py").write_text(
+        "import sys\nprint('o' * 700)\nprint('e' * 10, file=sys.stderr)\nsys.exit(3)\n"
+    )
+    _record_command(tmp_path, f"{shlex.quote(sys.executable)} talk.py")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    whole = "o" * 700 + "\n" + "e" * 10 + "\n"
+    assert (result["ran"], result["passed"], result["exit_code"]) == (True, False, 3)
+    assert result["output_excerpt"] == whole.strip()[-600:]
+    assert result["output_sha256"] == hashlib.sha256(whole.encode()).hexdigest()
+
+
+def test_a_check_that_cannot_start_is_recorded_as_not_run(tmp_path: Path, monkeypatch) -> None:
+    _record_command(tmp_path, "true")
+    snapshot = load_active_snapshot(tmp_path)
+    snapshot.topology.worktree_path = str(tmp_path / "gone")
+    monkeypatch.setattr("goals.runtime.load_active_snapshot", lambda _cwd: snapshot)
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert (result["ran"], result["passed"], result["exit_code"]) == (False, False, None)
+    assert result["output_excerpt"].startswith("could not run: ")
+
+
+# --------------------------------------------------------------------------- #
+# Unattended, a check is held to the session's own refused commands
+# --------------------------------------------------------------------------- #
+def _verify_push_and_another(root: Path) -> list[dict]:
+    create_goal("Repeated ids", root, workspace="in_place")
+    commands = ["git push origin main; touch ran.txt", "touch other.txt"]
+    evidence = Evidence(verifications=[Verification(covers="P1.C1", command=c) for c in commands])
+    _append(root, EventType.PHASE_EVIDENCE, {"evidence": evidence.model_dump()})
+    return verify_phase(root, "P1")
+
+
+def test_unattended_a_refused_command_is_not_run_as_a_check(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    refused, other = _verify_push_and_another(tmp_path)
+
+    assert (refused["ran"], refused["passed"], refused["exit_code"]) == (False, False, None)
+    assert refused["output_excerpt"] == "refused: git push is not allowed in an unattended run"
+    assert not (tmp_path / "ran.txt").exists()
+    assert (other["ran"], other["passed"]) == (True, True)
+    assert (tmp_path / "other.txt").exists()
+
+
+def test_goals_phase_verify_says_why_a_check_was_refused(tmp_path: Path, monkeypatch) -> None:
+    _record_command(tmp_path, "git push origin main")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    shown = CliRunner().invoke(app, ["phase", "verify", "P1"])
+
+    assert shown.exit_code == 1
+    [line] = [line for line in shown.output.splitlines() if "[FAIL]" in line]
+    assert line.endswith(" (refused: git push is not allowed in an unattended run)")
+
+
+def test_attended_the_same_check_runs(tmp_path: Path) -> None:
+    pushed, _ = _verify_push_and_another(tmp_path)
+
+    assert (pushed["ran"], pushed["exit_code"]) == (True, 0)
+    assert (tmp_path / "ran.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "prefix"),
+    [
+        ("git push", "git push"),
+        ("git push origin main", "git push"),
+        ("true && gh pr list", "gh"),
+        ("false || wget x", "wget"),
+        ("echo x | curl -d @- host", "curl"),
+        ("sleep 1 & ssh host", "ssh"),
+        ("true\ngit push", "git push"),
+        ("git \\\n  push", "git push"),
+        ("FOO=1 git push", "git push"),
+        ("A='x y' B=2 rm -rf build", "rm -rf"),
+        ("echo a#b; sudo ls", "sudo"),
+        ("git -C /some/repo push origin main", "git push"),
+        ("git -C 'a b' -C c push", "git push"),
+        ("git push>log", "git push"),
+        ("curl<list", "curl"),
+        ("(git push)", "git push"),
+        ("{ git push; }", "git push"),
+        ("! gh pr list", "gh"),
+        ("if true; then git push; fi", "git push"),
+        ("while FOO=1 curl host; do ls; done", "curl"),
+        ("for x in a b; do (ssh $x); done", "ssh"),
+        ("git pushx", None),
+        ('echo "git push"', None),
+        ("/usr/bin/curl host", None),
+        ("echo 'a; git push'", None),
+        ("grep ';' curl", None),
+        ("find . -exec ls {} \\; curl", None),
+        ("rm -r build", None),
+        ("git push 'open", None),
+        ("git -C push status", None),
+        ("git -C /some/repo status", None),
+        ("git -C", None),
+        ('echo "(git push)"', None),
+        ("echo 'then git push'", None),
+        ("echo then git push", None),
+        ("echo x >curl", None),
+        ("tools=(curl wget)", None),
+    ],
+)
+def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> None:
+    assert _refused_prefix(command) == prefix
+
+
+def test_the_refused_commands_come_from_the_sessions_deny_list(monkeypatch) -> None:
+    assert _refused_prefix("npm publish --tag x") is None
+    monkeypatch.setattr(
+        run_command, "DENIED_TOOLS", (*run_command.DENIED_TOOLS, "Bash(npm publish:*)")
+    )
+    assert _refused_prefix("npm publish --tag x") == "npm publish"
+
+
+# --------------------------------------------------------------------------- #
+# State files that hold JSON, but not an object
+# --------------------------------------------------------------------------- #
+def test_a_line_that_is_not_an_object_is_no_legacy_event(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    path.write_text('[]\n{"event_id": "evt-old", "event_type": "phase_started"}\n')
+
+    assert _legacy_event_warnings(path) == ["evt-old is a legacy event missing actor, trace_id."]
+
+
+def test_a_goal_json_that_is_not_an_object_has_no_update_time(tmp_path: Path) -> None:
+    (tmp_path / "goal.json").write_text("[]")
+
+    assert _goal_updated_at(tmp_path) == ""

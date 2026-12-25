@@ -27,6 +27,13 @@ def test_builtin_permission_policy_marks_external_connectors_as_user_decisions(
     assert "external service" in decision.user_question.lower()
 
 
+def test_a_project_policy_file_that_is_not_a_mapping_holds_no_policies(tmp_path: Path) -> None:
+    (tmp_path / "registries").mkdir()
+    (tmp_path / "registries" / "permissions.yml").write_text("- local-browser\n")
+
+    assert load_permission_policies(tmp_path) == []
+
+
 def test_project_permission_policy_overrides_builtin_defaults(tmp_path: Path) -> None:
     registry_root = tmp_path / "registries"
     registry_root.mkdir()

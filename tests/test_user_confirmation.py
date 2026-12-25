@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, record_user_prompt
+from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, _might_be_waiting, record_user_prompt
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
 from goals.cli import app
 from goals.models import CheckpointKind, CheckpointStatus, Event, EventType, GoalStatus, UserMessage
@@ -448,6 +448,29 @@ def test_dashboard_shows_the_reply_escaped(repo: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Reliability: locks and the hook wrapper
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "state",
+    [
+        [],
+        {"status": []},
+        {"status": "active", "phases": None},
+        {"status": "active", "phases": ["P1"]},
+        {"status": "active", "phases": [{"checkpoints": None}]},
+        {"status": "active", "phases": [{"checkpoints": [[]]}]},
+        {"status": "active", "phases": [{"checkpoints": [{"status": []}]}]},
+    ],
+)
+def test_a_goal_json_of_the_wrong_shape_is_replayed_to_be_safe(tmp_path: Path, state) -> None:
+    (tmp_path / "goal.json").write_text(json.dumps(state))
+    assert _might_be_waiting(tmp_path) is True
+
+
+def test_a_goal_that_waits_on_nothing_is_still_skipped(tmp_path: Path) -> None:
+    for state in ({"status": "active", "phases": [{"checkpoints": []}]}, {"status": "complete"}):
+        (tmp_path / "goal.json").write_text(json.dumps(state))
+        assert _might_be_waiting(tmp_path) is False
+
+
 def test_a_lock_left_by_a_dead_process_is_broken(repo: Path) -> None:
     dead = subprocess.Popen(["true"])
     dead.wait()

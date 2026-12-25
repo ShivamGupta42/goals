@@ -2457,7 +2457,8 @@ def phase_verify(phase_id: str) -> None:
         report = verify_phase_workflow(Path.cwd(), phase_id)
         for r in report.results:
             mark = "PASS" if r["passed"] else "FAIL"
-            typer.echo(f"  [{mark}] {r['verification_id']}")
+            why = "" if r["ran"] else f" ({r['output_excerpt']})"  # refused, or could not start
+            typer.echo(f"  [{mark}] {r['verification_id']}{why}")
         typer.echo(
             f"Verified {phase_id}: {report.passed_count}/{len(report.results)} automated check(s) passed."
         )

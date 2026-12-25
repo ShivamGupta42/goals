@@ -285,9 +285,10 @@ def _goal_updated_at(goal_dir: Path) -> str:
     try:
         import json
 
-        return str(json.loads(state.read_text(encoding="utf-8")).get("last_updated", ""))
+        data = json.loads(state.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
+    return str(data.get("last_updated", "")) if isinstance(data, dict) else ""
 
 
 def _goal_location_hint(repo: Path) -> str:
@@ -497,6 +498,147 @@ def failed_review_count(events: Sequence[Event], phase_id: str) -> int:
     return count
 
 
+class _CheckRefused(Exception):
+    """The check holds a command an unattended session is refused; nothing was run."""
+
+
+#: What a shell takes before a command, besides ``(``.
+_BEFORE_A_COMMAND = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
+
+
+def _refused_prefix(command: str) -> str | None:
+    """The refused command (``DENIED_TOOLS``) the check holds, typed plainly, or None.
+
+    As narrow as the session's own deny rules: an absolute path, ``sh -c`` or a script
+    gets past it, and a command with an open quote is not judged.
+    """
+    import re
+    import shlex
+
+    from goals import run_command  # it imports this module
+
+    rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
+    prefixes = [rule[1] for rule in rules if rule]
+    command = command.replace("\\\n", "")  # a line that goes on, as the shell joins it
+    # Cut at ; & | and new lines, but not at a quoted or escaped one.
+    pieces = re.findall(r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^;&|\n])+""", command)
+    try:
+        shlex.split(command)  # an open quote anywhere
+        for piece in pieces:
+            lexer = shlex.shlex(piece, posix=True, punctuation_chars="<>()")  # these end a word
+            lexer.whitespace_split, lexer.commenters = True, ""
+            words = list(lexer)
+            while words and (words[0] in _BEFORE_A_COMMAND or not words[0].strip("(")):
+                words.pop(0)
+            while words and re.match(r"[A-Za-z_]\w*=", words[0]):
+                words.pop(0)
+            while words[:1] == ["git"] and words[1:2] == ["-C"]:
+                del words[1:3]  # `git -C <folder> push` is `git push`, whatever the folder
+            for prefix in prefixes:
+                if words[: len(prefix.split())] == prefix.split():
+                    return prefix
+    except ValueError:
+        pass
+    return None
+
+
+def _run_check(command: str, cwd: Path, timeout: int):
+    """``subprocess.run`` for one check, but a timeout or an interrupt stops its whole tree.
+
+    Killing the shell alone would leave what it started running. The check stays in
+    the caller's process group, because an unattended run stops a session by its group.
+    POSIX only; elsewhere just the one process is killed.
+    """
+    import subprocess
+
+    refused = _refused_prefix(command) if unattended_run() else None
+    if refused:
+        raise _CheckRefused(f"refused: {refused} is not allowed in an unattended run")
+    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace"}
+    if os.name != "posix":
+        return subprocess.run(command, capture_output=True, timeout=timeout, **options)
+    pipe = subprocess.PIPE
+    with subprocess.Popen(command, stdout=pipe, stderr=pipe, **options) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # The output is not read any more: a process that left the tree may hold the pipe.
+            _stop_tree(proc)
+            raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _stop_tree(proc) -> None:
+    """Kill the process and all its descendants, and wait up to 2 seconds for them to go.
+
+    They are frozen first, until a listing shows no new one, so the tree cannot grow
+    meanwhile. A process that left the tree before (its parent ended, so it now belongs
+    to pid 1) is not found; it is still in the caller's group, which ends with the session.
+    """
+    import signal
+    import subprocess
+    import time
+
+    if proc.returncode is not None:
+        return  # already reaped: its pid may be another process by now
+    found: list[int] = []
+    try:
+        for _ in range(5):
+            new = [pid for pid in _process_tree(proc.pid) if pid not in found]
+            if not new:
+                break
+            found += new
+            for pid in new:
+                _signal(pid, signal.SIGSTOP)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # no listing: kill the process itself and what is known so far
+    finally:
+        for pid in found:
+            _signal(pid, signal.SIGKILL)
+        proc.kill()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        proc.poll()  # reaps it
+        if proc.returncode is not None and not any(_signal(pid, 0) for pid in found):
+            break
+        time.sleep(0.02)
+
+
+def _signal(pid: int, number: int) -> bool:
+    """Send a signal; False when the process has ended or may not be signalled."""
+    try:
+        os.kill(pid, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _process_tree(root: int) -> list[int]:
+    """The pid and all its descendants in one ``ps`` listing, parents first."""
+    import subprocess
+
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/bin:/usr/bin"},
+        timeout=10,
+        check=True,
+    ).stdout
+    parents: dict[int, int] = {}
+    for line in listing.splitlines():
+        pid, parent = line.split()
+        parents[int(pid)] = int(parent)
+    tree = [root] if parents.get(root) == os.getpid() else []
+    for known in tree:  # grows while it is read
+        tree += [
+            pid
+            for pid, parent in parents.items()
+            if parent == known and pid > 1 and pid != os.getpid() and pid not in tree
+        ]
+    return tree
+
+
 def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     """Run the phase's automated verifications and record the real results.
 
@@ -529,21 +671,17 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     results: list[dict] = []
     for v in auto:
         try:
-            proc = subprocess.run(
-                v.command,
-                shell=True,
-                cwd=worktree,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=timeout,
-            )
+            proc = _run_check(v.command, worktree, timeout)
             ran, passed = True, proc.returncode == 0
             full_output = proc.stdout + proc.stderr
             output = full_output.strip()[-600:]
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             ran, passed, output = True, False, f"timed out after {timeout}s"
+            full_output = output
+            exit_code = None
+        except _CheckRefused as exc:
+            ran, passed, output = False, False, str(exc)
             full_output = output
             exit_code = None
         except OSError as exc:
