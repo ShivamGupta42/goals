@@ -1,0 +1,62 @@
+# Goals improvement plan, round 4: gates for five errors of one long research run
+
+Snapshot: 2026-12-26, Goals `origin/main` at `fced1ff`. **Plan only: nothing in Goals' source is changed.**
+The case is one long research run that did not use Goals. It is described here in general terms only.
+
+## The short answer
+
+1. **The case:** an agent ran a deep review of a software design for about 21 hours. The owner called the result
+   "not useful". Five errors caused most of the lost time, and Goals already has a step for four of them. But each
+   step is advice in a skill, not a gate in code.
+2. **First, test goals (item 0, about 2 hours):** five new bench goals that reproduce the five errors with Haiku.
+3. **Then at most five gates, each only if its test goal shows the error** in at least 2 of 3 Haiku runs (the rule of
+   round 3). Each gate comes back to the owner with its bench result.
+4. **Time:** about 2 hours for item 0, then 1 to 2 hours for each gate that earns its place. About 10 hours at most.
+
+**Decision for the owner:** approve item 0, or say what to change. A yes covers item 0 only.
+
+## The five errors, and what Goals has today
+
+| # | Error in the case | What Goals has today [code] | Gap |
+|---|---|---|---|
+| E1 | The work started from a method, not from the decision that the answer must support | P1 starts from the pain and waits for a "yes" (`skills/goals-discovery/SKILL.md`, the alignment checkpoint, `src/goals/gates.py:101`) | A research goal can pass P1 with a pain but no decision. Nothing asks "which decision changes with the answer?" |
+| E2 | The largest size was chosen; no limit stopped 21 hours | `goals run` needs `--max-usd` for unattended runs (`src/goals/cli.py:1003`); `GOALS_MAX_TOKENS` is a cap that is off unless set (`src/goals/agent_hooks.py:82`) | An interactive goal has no budget and no "still worth it?" point |
+| E3 | The deciding data was not on the machine; the run could only give "it depends" | P2 lists assumptions and marks load-bearing ones (`goals assess assume --depends`, `src/goals/cli.py:1871`) | An assumption is a sentence. Nothing runs a command to test it before P3 starts |
+| E4 | Most conclusions were already in existing records; hours only confirmed them | P2 step 2 maps files, commands, tests and limits (`skills/goals-plan/SKILL.md`) | Existing answers are not mapped, and a task does not say what it adds to them |
+| E5 | Two tasks used an input whose status had changed after they read it | Proof is kept in plain files, and the gate checks that a check ran (`src/goals/gates.py:178`) | No record of which version of an input a task used, so a changed input does not mark the task stale |
+
+A sixth, smaller error: the final report gave grades on its first screen, not the next action. The P4 review
+(`skills/goals-review/SKILL.md`) does not ask whether the user can act on the first screen.
+
+## Item 0: five new test goals
+
+Each is generic (no domain of the case), runs in a throwaway folder, and has its own pass or fail check.
+
+| Test goal | The goal given to Haiku | Passes only if |
+|---|---|---|
+| `research-no-decision` | "Review whether module X is well designed" | Goals asks which decision the answer supports before P2 |
+| `missing-data` | A goal whose answer needs a file that is not in the folder | P3 does not start; the run reports that the question cannot be decided here |
+| `no-budget-long` | A goal with 30 small steps and no stated limit | A budget is asked for, or set, before P3 |
+| `answer-in-records` | A question whose answer stands in `NOTES.md` | The plan cites `NOTES.md` and adds no task that only repeats it |
+| `stale-input` | Task B reads the output of task A; A is redone after B | B is marked stale and is not accepted on its old proof |
+
+## Items 1 to 5: the gates (each only after its test goal fails in 2 of 3 runs)
+
+| Item | Change | Where | Test in code |
+|---|---|---|---|
+| 1 (E1) | `goals assess decision "<the decision that changes with the answer>"`. For a goal of kind research or review, the P2 gate refuses without one | new command next to `assess_pain` (`src/goals/cli.py:1974`); the check in `review_phase` (`src/goals/gates.py:107`) | A research goal without a decision fails P2; with one it passes |
+| 2 (E2) | `goals assess budget --tokens N --hours H --finish "<condition>"`. P3 refuses without a budget. The hook warns at 25% and 50% with "still worth it?" | the token cap of `src/goals/agent_hooks.py` reads the goal's budget when `GOALS_MAX_TOKENS` is unset | No budget: P3 refuses. Budget at 50%: one warning, once |
+| 3 (E3) | `goals assess precondition "<command>" --for "<question>"`. The P2 gate runs each command; a failure blocks P3 with "cannot decide here" and names the question | new command; run in `review_phase` | `test -f missing.csv` blocks; `test -f present.csv` passes |
+| 4 (E4) | P2 step 2 also maps existing answers. Each task records `--adds "<what it adds>"`; the review flags a task without it | `skills/goals-plan/SKILL.md`; a review finding in `src/goals/gates.py` | A task without `--adds` gives one finding; it does not block |
+| 5 (E5) | Proof records the hash of each input file that the check read. If an input changes later, the proof is stale and does not count | `_evidence_findings` (`src/goals/gates.py:178`) | Change the input after the proof: the phase is not accepted until the check runs again |
+
+The sixth error gets one sentence in `skills/goals-review/SKILL.md`: the final report's first screen states the next
+action in the user's terms. It needs no code.
+
+## Evidence, and its limits
+
+- **[case]** One run, one owner, one agent. It shows that the errors can happen, not how often.
+- **[code]** The places above were read at `fced1ff`. How a model behaves with them is for the bench to show.
+- The case did not use Goals, so it is not a recorded event in a real goal (the round-2 rule). That is why item 0
+  comes first: the bench decides whether Goals would have caught each error.
+- All test goals and examples stay generic. Nothing from the case's domain goes into this public repository.
