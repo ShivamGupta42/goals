@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 from typing import Literal
 
@@ -28,6 +29,7 @@ from goals.gates import (
     proof_targets,
     review_phase,
     revision_blocks,
+    stale_proof,
     unattended_confirmation_blocks,
     unattended_run,
 )
@@ -43,6 +45,7 @@ from goals.models import (
     WorktreeLease,
     utc_now,
 )
+from goals.proof_inputs import file_sha256, input_hashes, resolve_input
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -57,6 +60,10 @@ from goals.storage import (
 #: falls back to the default so a typo can never disable the cap.
 MAX_PHASE_ATTEMPTS_ENV = "GOALS_MAX_PHASE_ATTEMPTS"
 DEFAULT_MAX_PHASE_ATTEMPTS = 3
+
+
+#: How long one check or precondition command may run.
+CHECK_TIMEOUT_SECONDS = 120
 
 
 def resolve_max_phase_attempts() -> int:
@@ -395,6 +402,14 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
                 f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
                 + (empty_check_note(verifications) if unattended_run() else "")
             )
+        # The same holds for a check's inputs: one may have changed since the review.
+        lacking = stale_proof(phase, Path(snapshot.topology.worktree_path))
+        if lacking:
+            raise GoalsError(
+                f"{phase_id} can't be accepted on its last review. "
+                + " ".join(finding.message for finding in lacking)
+                + f" Then run `goals phase review {phase_id}` again."
+            )
         if unattended_run():
             unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
             if unconfirmed:
@@ -446,6 +461,7 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         attempt=attempt,
         max_attempts=max_attempts,
         unattended=unattended_run(),
+        worktree=Path(snapshot.topology.worktree_path),
     )
     append_event(
         cwd,
@@ -497,7 +513,49 @@ def failed_review_count(events: Sequence[Event], phase_id: str) -> int:
     return count
 
 
-def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
+def run_check(command: str, cwd: Path, timeout: int | None = None) -> dict:
+    """Run one command in ``cwd`` and report what really happened.
+
+    The one way the engine proves anything: ``ran``/``passed`` come from the exit code,
+    with the tail of the output and a hash of all of it.
+    """
+    timeout = CHECK_TIMEOUT_SECONDS if timeout is None else timeout
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        ran, passed = True, proc.returncode == 0
+        full_output = proc.stdout + proc.stderr
+        output = full_output.strip()[-600:]
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        ran, passed, output = True, False, f"timed out after {timeout}s"
+        full_output = output
+        exit_code = None
+    except OSError as exc:
+        # The command never started (e.g. missing/moved worktree): it did not
+        # run, so it cannot count as an executed check.
+        ran, passed, output = False, False, f"could not run: {exc}"
+        full_output = output
+        exit_code = None
+    return {
+        "ran": ran,
+        "passed": passed,
+        "output_excerpt": output,
+        "ran_at": utc_now(),
+        "exit_code": exit_code,
+        "output_sha256": _text_sha256(full_output),
+    }
+
+
+def verify_phase(
+    cwd: Path, phase_id: str, *, timeout: int | None = None, inputs: Sequence[str] = ()
+) -> list[dict]:
     """Run the phase's automated verifications and record the real results.
 
     This is what makes trust un-fakeable: the *engine* runs each ``auto``
@@ -505,9 +563,11 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     actual exit code. The agent cannot assert a pass — it can only declare a
     command, which this executes. Commands run in the worktree; route anything
     networked or destructive through the permission policy before relying on it.
-    """
-    import subprocess
 
+    ``inputs`` are files every check of this run reads, on top of those each check
+    declares. Their hashes are taken before the check runs, and they stay with the
+    check, so a later run hashes them again.
+    """
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
     if phase.evidence is None:
@@ -525,40 +585,22 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
             f"{phase_id} has no automated verifications to run. Add at least one "
             "`auto` verification with a runnable command, then verify."
         )
+    for raw in inputs:
+        _, why = resolve_input(worktree, raw)
+        if why:
+            raise GoalsError(
+                f"--input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
+            )
     results: list[dict] = []
     for v in auto:
-        try:
-            proc = subprocess.run(
-                v.command,
-                shell=True,
-                cwd=worktree,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
-            ran, passed = True, proc.returncode == 0
-            full_output = proc.stdout + proc.stderr
-            output = full_output.strip()[-600:]
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            ran, passed, output = True, False, f"timed out after {timeout}s"
-            full_output = output
-            exit_code = None
-        except OSError as exc:
-            # The command never started (e.g. missing/moved worktree): it did not
-            # run, so it cannot count as an executed check.
-            ran, passed, output = False, False, f"could not run: {exc}"
-            full_output = output
-            exit_code = None
+        paths = list(dict.fromkeys([*v.inputs, *inputs]))
+        hashes = input_hashes(worktree, paths)
         results.append(
             {
                 "verification_id": v.verification_id,
-                "ran": ran,
-                "passed": passed,
-                "output_excerpt": output,
-                "ran_at": utc_now(),
-                "exit_code": exit_code,
-                "output_sha256": _text_sha256(full_output),
+                **run_check(v.command, worktree, timeout),
+                "inputs": paths,
+                "input_sha256": hashes,
             }
         )
     artifacts = _hash_evidence_artifacts(worktree, phase.evidence)
@@ -612,32 +654,15 @@ def _hash_evidence_artifact(worktree: Path, raw: str) -> EvidenceArtifact | None
     raw = raw.strip()
     if not raw:
         return None
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        return EvidenceArtifact(path=raw, error="absolute paths are not hashable")
-    resolved = (worktree / candidate).resolve()
-    try:
-        resolved.relative_to(worktree.resolve())
-    except ValueError:
-        return EvidenceArtifact(path=raw, error="path escapes worktree")
-    if not resolved.exists():
-        return EvidenceArtifact(path=raw, missing=True, error="missing")
-    if not resolved.is_file():
-        return EvidenceArtifact(path=raw, error="not a file")
+    resolved, why = resolve_input(worktree, raw)
+    if resolved is None:
+        return EvidenceArtifact(path=raw, missing=why == "missing", error=why)
     return EvidenceArtifact(
         path=raw,
-        sha256=_file_sha256(resolved),
+        sha256=file_sha256(resolved),
         size_bytes=resolved.stat().st_size,
         hashed_at=utc_now(),
     )
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _text_sha256(text: str) -> str:
@@ -649,7 +674,6 @@ def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:
         return git_root(cwd)
     new_project.mkdir(parents=True, exist_ok=True)
     subprocess_args = [["git", "init"]]
-    import subprocess
 
     for args in subprocess_args:
         subprocess.run(

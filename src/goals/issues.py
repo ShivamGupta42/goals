@@ -13,6 +13,7 @@ from goals.gates import (
     proof_targets,
     review_phase,
     revision_blocks,
+    stale_proof,
     unattended_run,
 )
 from goals.merge_readiness import analyze_merge_readiness
@@ -27,6 +28,7 @@ from goals.models import (
     GoalSnapshot,
     GoalStatus,
     MergeReadinessReport,
+    Phase,
     PhaseStatus,
     SourceFreshnessReport,
 )
@@ -163,6 +165,26 @@ def _state_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     return issues
 
 
+def _stale_proof_issues(snapshot: GoalSnapshot, phase: Phase, refs: list[str]) -> list[GoalIssue]:
+    """An input can change after a phase passed, or was accepted: say so, once per phase."""
+    stale = stale_proof(phase, Path(snapshot.topology.worktree_path))
+    if not stale:
+        return []
+    return [
+        GoalIssue(
+            severity="p1",
+            area="evidence",
+            summary=f"{phase.phase_id}'s proof is stale: a file a check read has changed.",
+            detail=" ".join(finding.message for finding in stale),
+            suggested_action=(
+                f"Run `goals phase verify {phase.phase_id}`, then "
+                f"`goals phase review {phase.phase_id}`."
+            ),
+            evidence_refs=refs,
+        )
+    ]
+
+
 def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     issues: list[GoalIssue] = []
     current_phase = snapshot.current_phase
@@ -176,6 +198,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
             # already put to the user still shows.
             checkpoints = [c for c in checkpoints if checkpoint_is_asked(c)]
         issues.extend(_checkpoint_issues(phase.phase_id, checkpoints, refs))
+        issues.extend(_stale_proof_issues(snapshot, phase, refs))
         if phase.status == PhaseStatus.ACCEPTED:
             issues.extend(_unproven_property_issues(snapshot, phase, refs))
             if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:

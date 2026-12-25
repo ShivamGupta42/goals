@@ -284,6 +284,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 verification.ran_at = ""
                 verification.exit_code = None
                 verification.output_sha256 = ""
+                verification.input_sha256 = {}
             evidence.artifacts = []
             phase.evidence = evidence
             phase.status = PhaseStatus.NEEDS_REVIEW
@@ -308,6 +309,8 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                         verification.ran_at = result.get("ran_at", "")
                         verification.exit_code = result.get("exit_code")
                         verification.output_sha256 = result.get("output_sha256", "")
+                        verification.inputs = result.get("inputs", verification.inputs)
+                        verification.input_sha256 = result.get("input_sha256", {})
                 phase.evidence.artifacts = [
                     EvidenceArtifact.model_validate(
                         _drop_unknown_fields(item, EvidenceArtifact)

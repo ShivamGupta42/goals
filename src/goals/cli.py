@@ -2430,6 +2430,7 @@ def phase_evidence(
             or v.output_excerpt
             or v.ran_at
             or v.output_sha256
+            or v.input_sha256
         )
         if preset:
             typer.echo(
@@ -2445,7 +2446,15 @@ def phase_evidence(
 
 
 @phase_app.command("verify")
-def phase_verify(phase_id: str) -> None:
+def phase_verify(
+    phase_id: str,
+    inputs: Optional[list[str]] = typer.Option(
+        None,
+        "--input",
+        help="A file every check reads, relative to the goal's folder (repeatable). "
+        "If it changes later, the proof is stale.",
+    ),
+) -> None:
     """Run the phase's automated verifications and record real results.
 
     The engine runs each `auto` verification's command in the worktree and writes
@@ -2454,7 +2463,7 @@ def phase_verify(phase_id: str) -> None:
     """
 
     def run():
-        report = verify_phase_workflow(Path.cwd(), phase_id)
+        report = verify_phase_workflow(Path.cwd(), phase_id, inputs or [])
         for r in report.results:
             mark = "PASS" if r["passed"] else "FAIL"
             typer.echo(f"  [{mark}] {r['verification_id']}")

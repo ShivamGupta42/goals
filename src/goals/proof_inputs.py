@@ -1,0 +1,68 @@
+"""The files a check reads, and whether they still are what it read.
+
+A passing check proves something about one version of its inputs. ``goals phase
+verify`` takes each input's sha256 just before it runs the check; anything that
+reads the proof later hashes the file again, and a changed or missing input makes
+the proof stale.
+
+Paths are relative to the goal's folder and may not leave it: they are written to
+the portable spec, which must not carry machine paths.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+from goals.models import Verification
+
+
+def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
+    """The path inside ``worktree`` that ``raw`` names, or (None, why it can't be hashed)."""
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return None, "absolute paths are not hashable"
+    resolved = (worktree / candidate).resolve()
+    try:
+        resolved.relative_to(worktree.resolve())
+    except ValueError:
+        return None, "path escapes worktree"
+    if not resolved.exists():
+        return None, "missing"
+    if not resolved.is_file():
+        return None, "not a file"
+    return resolved, ""
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def input_hashes(worktree: Path, paths: list[str]) -> dict[str, str]:
+    """``{path: sha256}`` for the inputs that are there; one that is not has no entry."""
+    hashes: dict[str, str] = {}
+    for raw in paths:
+        resolved, _ = resolve_input(worktree, raw)
+        if resolved is not None:
+            hashes[raw] = file_sha256(resolved)
+    return hashes
+
+
+def stale_reason(check: Verification, worktree: Path) -> str:
+    """Why a passing auto check's proof no longer counts, or "" when it still does."""
+    if check.kind != "auto" or not (check.ran and check.passed):
+        return ""
+    for raw in check.inputs:
+        recorded = check.input_sha256.get(raw)
+        resolved, why = resolve_input(worktree, raw)
+        if resolved is None:
+            return f"input `{raw}` is {why}" if why == "missing" else f"input `{raw}`: {why}"
+        if recorded is None:
+            return f"input `{raw}` was not there when the check ran"
+        if file_sha256(resolved) != recorded:
+            return f"input `{raw}` changed since the check ran"
+    return ""

@@ -63,6 +63,7 @@ class GateFactType(StrEnum):
     NO_PASSING_CHECK = "no_passing_check"
     MISSING_FALSIFIER = "missing_falsifier"
     CRITERION_UNVERIFIED = "criterion_unverified"
+    STALE_PROOF = "stale_proof"
 
 
 class GateFindingCategory(StrEnum):
@@ -238,6 +239,11 @@ class Verification(BaseModel):
     ran_at: str = ""
     exit_code: int | None = None
     output_sha256: str = ""
+    # Files the check reads, relative to the goal's folder. The paths are declared; the
+    # hashes are the engine's (taken just before the check ran). A changed or missing
+    # file makes a passing check stale: see ``goals.proof_inputs``.
+    inputs: list[str] = Field(default_factory=list)
+    input_sha256: dict[str, str] = Field(default_factory=dict)
 
 
 class EvidenceArtifact(BaseModel):
@@ -322,6 +328,7 @@ _REF_BEARING_FACTS = frozenset(
         GateFactType.CHECK_FAILED,
         GateFactType.MISSING_FALSIFIER,
         GateFactType.CRITERION_UNVERIFIED,
+        GateFactType.STALE_PROOF,
     }
 )
 

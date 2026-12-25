@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
+from goals.proof_inputs import resolve_input
 from goals.runtime import append_event, load_active_snapshot, run_gate, transition_phase, verify_phase
 from goals.storage import GoalsError
 from goals.user_memory import (
@@ -48,7 +50,22 @@ def start_phase(cwd: Path, phase_id: str) -> GoalSnapshot:
 
 
 def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalSnapshot:
+    untracked = [v.verification_id for v in evidence.verifications if v.inputs and v.kind != "auto"]
+    if untracked:
+        raise GoalsError(
+            f"Inputs are only tracked for auto checks, not for {', '.join(untracked)}: only "
+            "a check the engine runs can record what it read."
+        )
     snapshot = load_active_snapshot(cwd)
+    worktree = Path(snapshot.topology.worktree_path)
+    for raw in [path for v in evidence.verifications for path in v.inputs]:
+        # A file that is not there yet is judged when the check runs; a path that could
+        # never be hashed would also put a machine path into the portable spec.
+        _, why = resolve_input(worktree, raw)
+        if why not in ("", "missing"):
+            raise GoalsError(
+                f"Input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
+            )
     return append_event(
         cwd,
         Event(
@@ -59,8 +76,10 @@ def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalS
     )
 
 
-def verify_phase_workflow(cwd: Path, phase_id: str) -> PhaseVerifyReport:
-    return PhaseVerifyReport(results=verify_phase(cwd, phase_id))
+def verify_phase_workflow(
+    cwd: Path, phase_id: str, inputs: Sequence[str] = ()
+) -> PhaseVerifyReport:
+    return PhaseVerifyReport(results=verify_phase(cwd, phase_id, inputs=inputs))
 
 
 def review_phase_workflow(cwd: Path, phase_id: str) -> GateResult:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Collection, Sequence
+from pathlib import Path
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
@@ -22,6 +23,7 @@ from goals.models import (
     Phase,
     Verification,
 )
+from goals.proof_inputs import stale_reason
 
 #: Env var for a run with nobody watching. Like ``GOALS_ENFORCE``, any non-empty
 #: value turns it on. When on, only an engine-run, passing ``auto`` check covers
@@ -34,6 +36,24 @@ UNATTENDED_ENV = "GOALS_UNATTENDED"
 def unattended_run() -> bool:
     """Whether this run is unattended — the one place that reads the setting."""
     return bool(os.environ.get(UNATTENDED_ENV))
+
+
+def stale_proof(phase: Phase, worktree: Path) -> list[GateFinding]:
+    """One finding per passing check whose inputs are no longer what it read."""
+    if phase.evidence is None:
+        return []
+    return [
+        GateFinding(
+            fact_type=GateFactType.STALE_PROOF,
+            message=(
+                f"Check {v.verification_id} (covers {v.covers}) is stale: {reason}. "
+                f"Run `goals phase verify {phase.phase_id}` again."
+            ),
+            ref=v.verification_id,
+        )
+        for v in phase.evidence.verifications
+        if (reason := stale_reason(v, worktree))
+    ]
 
 
 def proof_targets(
@@ -112,6 +132,7 @@ def review_phase(
     attempt: int = 1,
     max_attempts: int = 3,
     unattended: bool = False,
+    worktree: Path | None = None,
 ) -> GateResult:
     """Gate a phase on *executed* proof, not narrated proof.
 
@@ -123,6 +144,8 @@ def review_phase(
     ``unattended_run``), a manual, production or waived check no longer covers a
     criterion, and neither does an ``auto`` check whose command always succeeds;
     only an engine-run, passing ``auto`` check that can fail does.
+
+    ``worktree`` lets the gate re-hash each check's inputs; a stale check does not count.
     """
     capped_attempt = max(1, min(attempt, max_attempts))
     checkpoint_issues = phase_checkpoint_blockers(phase)
@@ -155,7 +178,9 @@ def review_phase(
             findings=[no_evidence],
             attempts=capped_attempt,
         )
-    findings = _evidence_findings(phase, evidence, load_bearing, desired, unattended=unattended)
+    findings = _evidence_findings(
+        phase, evidence, load_bearing, desired, unattended=unattended, worktree=worktree
+    )
     if findings:
         return GateResult(
             gate_id="phase-review",
@@ -182,6 +207,7 @@ def _evidence_findings(
     desired: Sequence[tuple[str, str]] = (),
     *,
     unattended: bool = False,
+    worktree: Path | None = None,
 ) -> list[GateFinding]:
     """Block unless the claims are backed by checks the engine ran and passed.
 
@@ -212,6 +238,11 @@ def _evidence_findings(
         )
 
     verifications = evidence.verifications
+    stale: list[GateFinding] = []
+    if worktree is not None:
+        stale = stale_proof(phase, worktree)
+        findings.extend(stale)
+        verifications = [v for v in verifications if not stale_reason(v, worktree)]
     for v in verifications:
         if v.kind == "auto" and not v.command.strip():
             findings.append(
@@ -248,7 +279,7 @@ def _evidence_findings(
         # suppress the generic line so the CLI and the memory friction note do not
         # double-report. The no-check-ran case still emits it (preserving the gate's
         # prose-rejection guarantee).
-        if not failed:
+        if not failed and not stale:
             findings.append(
                 GateFinding(
                     fact_type=GateFactType.NO_PASSING_CHECK,
@@ -260,7 +291,7 @@ def _evidence_findings(
                 )
             )
 
-    findings.extend(_criterion_coverage_findings(evidence, phase, unattended=unattended))
+    findings.extend(_criterion_coverage_findings(verifications, phase, unattended=unattended))
 
     for assumption_id, statement in load_bearing:
         if not any(auto_check_proves(v, assumption_id, unattended) for v in verifications):
@@ -300,10 +331,9 @@ def _evidence_findings(
 
 
 def _criterion_coverage_findings(
-    evidence: Evidence, phase: Phase, *, unattended: bool = False
+    verifications: Sequence[Verification], phase: Phase, *, unattended: bool = False
 ) -> list[GateFinding]:
     findings: list[GateFinding] = []
-    verifications = evidence.verifications
     for ref in criterion_refs(phase):
         aliases = criterion_cover_aliases(phase, ref)
         if any(
