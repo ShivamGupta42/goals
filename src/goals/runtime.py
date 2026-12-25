@@ -49,7 +49,13 @@ from goals.models import (
     WorktreeLease,
     utc_now,
 )
-from goals.proof_inputs import file_sha256, input_hashes, resolve_input, text_sha256
+from goals.proof_inputs import (
+    file_sha256,
+    goals_record_refusal,
+    input_hashes,
+    resolve_input,
+    text_sha256,
+)
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -631,6 +637,11 @@ def verify_phase(
             f"{phase_id} has no automated verifications to run. Add at least one "
             "`auto` verification with a runnable command, then verify."
         )
+    # Those the checks declare too: evidence can have been recorded before this was refused.
+    for raw in [*inputs, *(path for v in auto for path in v.inputs)]:
+        refusal = goals_record_refusal(worktree, raw)
+        if refusal:
+            raise GoalsError(refusal)
     for raw in inputs:
         _, why = resolve_input(worktree, raw)
         if why:

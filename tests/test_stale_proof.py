@@ -12,7 +12,8 @@ from typer.testing import CliRunner
 from goals import proof_inputs
 from goals.cli import app
 from goals.issues import analyze_goal_issues
-from goals.runtime import create_goal, load_active_snapshot
+from goals.models import Event, EventType, Evidence
+from goals.runtime import append_event, create_goal, load_active_snapshot
 
 runner = CliRunner()
 
@@ -200,3 +201,66 @@ def test_accepted_phase_with_a_changed_input_shows_in_the_issues(repo: Path) -> 
     ]
 
     assert len(stale) == 1 and "goals phase verify P2" in stale[0].suggested_action
+
+
+# ---- Goals' own records are not inputs: Goals rewrites them, so a proof on one is stale at once
+
+GOALS_OWN = [
+    "{goal}/goal.json", "{goal}/events.jsonl", "{goal}/dashboard.html", "{goal}/HANDOFF.md",
+    ".goals/goal-state.json", ".goals/GOAL.md",
+    "x/../.goals/goal.md",  # another spelling of the same file
+]
+
+
+def _goal_folder(repo: Path) -> str:
+    return f".agent-workflow/goals/{load_active_snapshot(repo).goal_id}"
+
+
+@pytest.mark.parametrize("name", GOALS_OWN)
+def test_evidence_refuses_a_file_goals_rewrites_as_an_input(repo: Path, name: str) -> None:
+    raw = name.format(goal=_goal_folder(repo))
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": _checks(inputs=[raw])}))
+
+    out = _fails("phase", "evidence", "P2", "--file", str(path))
+
+    assert raw in out and "Goals rewrites" in out and "Leave it out" in out
+    assert next(p for p in load_active_snapshot(repo).phases if p.phase_id == "P2").evidence is None
+
+
+@pytest.mark.parametrize("name", GOALS_OWN)
+def test_verify_refuses_a_file_goals_rewrites_as_an_input(repo: Path, name: str) -> None:
+    raw = name.format(goal=_goal_folder(repo))
+    _record(repo, _checks())
+
+    out = _fails("phase", "verify", "P2", "--input", raw)
+
+    assert raw in out and "Goals rewrites" in out
+    assert not any(check.ran for check in _verifications(repo))
+
+
+def test_verify_refuses_one_that_evidence_already_holds(repo: Path) -> None:
+    # Evidence recorded by a Goals that did not refuse it yet.
+    raw = f"{_goal_folder(repo)}/goal.json"
+    evidence = Evidence.model_validate({"verifications": _checks(inputs=[raw])})
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.PHASE_EVIDENCE,
+        payload={"phase_id": "P2", "evidence": evidence.model_dump()}))
+
+    out = _fails("phase", "verify", "P2")
+
+    assert raw in out and "record the evidence again" in out
+    assert not any(check.ran for check in _verifications(repo))
+
+
+@pytest.mark.parametrize("name", ["PLAN.md", "REVIEW.md"])
+def test_a_document_the_agent_writes_in_the_goal_folder_can_be_an_input(
+    repo: Path, name: str
+) -> None:
+    raw = f"{_goal_folder(repo)}/{name}"
+    (repo / raw).write_text("## Risks and limits\n")
+    _record(repo, _checks(inputs=[raw]))
+
+    _ok("phase", "verify", "P2")
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")

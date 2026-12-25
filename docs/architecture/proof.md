@@ -62,8 +62,12 @@ Step by step:
    code, the final 600 characters printed, and a SHA-256 hash of the full
    output. A command that could not start counts as not run. It also hashes each
    file listed in `changed_files`, and, just before each check runs, each of the
-   check's inputs (`--input`, or an `inputs` list in the evidence). The command
-   exits 1 when any check failed.
+   check's inputs (`--input`, or an `inputs` list in the evidence). Goals' own
+   records are refused as inputs, by `phase evidence` and `phase verify`: Goals
+   rewrites them, so the proof would be stale at once. They are everything under
+   `.agent-workflow/` except `PLAN.md` and `REVIEW.md` in a goal's folder, and
+   `.goals/GOAL.md` and `.goals/goal-state.json`. A check can still read them.
+   The command exits 1 when any check failed.
 3. **Review** (`goals phase review`). `run_gate` counts earlier failed reviews,
    then `review_phase` in `src/goals/gates.py` returns a verdict with typed
    findings. The CLI prints each finding with a plain category from

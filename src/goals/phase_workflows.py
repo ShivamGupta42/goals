@@ -6,7 +6,7 @@ from pathlib import Path
 
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
-from goals.proof_inputs import resolve_input
+from goals.proof_inputs import goals_record_refusal, resolve_input
 from goals.runtime import append_event, load_active_snapshot, run_gate, transition_phase, verify_phase
 from goals.storage import GoalsError
 from goals.user_memory import (
@@ -61,6 +61,9 @@ def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalS
     for raw in [path for v in evidence.verifications for path in v.inputs]:
         # A file that is not there yet is judged when the check runs; a path that could
         # never be hashed would also put a machine path into the portable spec.
+        refusal = goals_record_refusal(worktree, raw)
+        if refusal:
+            raise GoalsError(refusal)
         _, why = resolve_input(worktree, raw)
         if why not in ("", "missing"):
             raise GoalsError(

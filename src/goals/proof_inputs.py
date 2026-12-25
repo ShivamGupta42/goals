@@ -17,6 +17,36 @@ from pathlib import Path
 from goals.models import Verification
 
 
+#: The files in a goal's folder that the agent writes and Goals never rewrites.
+AGENT_DOCUMENTS = ("plan.md", "review.md")
+
+
+def goals_record_refusal(worktree: Path, raw: str) -> str:
+    """Why ``raw`` can't be a check's input because it is one of Goals' own records, or "".
+
+    Goals rewrites its records as it works (every recorded result rewrites goal.json and
+    the log), so a proof that rests on one is stale at once. Names are compared without
+    case: some file systems open `goal.md` for `GOAL.md`.
+    """
+    try:
+        inside = (worktree / raw).resolve().relative_to(worktree.resolve())
+    except ValueError:
+        return ""  # outside the goal's folder: resolve_input refuses that
+    parts = tuple(part.casefold() for part in inside.parts)
+    if parts[:1] == (".agent-workflow",):
+        ours = not (len(parts) == 4 and parts[1] == "goals" and parts[3] in AGENT_DOCUMENTS)
+    else:
+        ours = parts in ((".goals", "goal-state.json"), (".goals", "goal.md"))
+    if not ours:
+        return ""
+    return (
+        f"Input {raw}: this is one of Goals' own records, which Goals rewrites itself, so a "
+        "proof that rests on it would go stale with no change to the work. Leave it out of "
+        "`inputs` (then record the evidence again) and out of `--input`; a check can still "
+        "read it. In a goal's folder only PLAN.md and REVIEW.md, which you write, can be inputs."
+    )
+
+
 def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
     """The path inside ``worktree`` that ``raw`` names, or (None, why it can't be hashed)."""
     candidate = Path(raw)
