@@ -17,7 +17,12 @@ cheaper to fix a misunderstanding now than after it's built.
    outcome, **name what you don't yet understand** instead of assuming it, reflect
    their goal back in plain English, then lay out the approach with **honest
    pros/cons a non-technical person can weigh** (including doing nothing).
-3. Capture it durably as you go, exactly as SKILL.md shows: pain points via
+3. Capture it durably as you go, exactly as SKILL.md shows. If the goal asks for
+   an answer, review or evaluation rather than a built thing, record
+   `goals assess kind research` and `goals assess decision "<the decision that
+   changes with the answer>"`. Before anything is built, record the limit the user
+   agrees to: `goals assess budget --tokens <n> --hours <h> --finish "<condition>"`
+   (a new goal cannot pass the P2 review without it). Record pain points via
    `goals assess pain`; each desired property via `goals assess want` with how it's
    proven (measurable → `--proof auto --phase P3`; a feel only the user can judge →
    `--proof user`, checked on the last phase — never bind one to P1, where nothing

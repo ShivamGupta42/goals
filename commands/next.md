@@ -19,7 +19,13 @@ Advance the active Goals goal.
    the open questions. Record them so the user can trace the *why*:
    `goals assess assume "I'm assuming X" --building "…" --toward "…" --depends
    --phase <PHASE>` for each, and `goals assess breakdown --file breakdown.json`.
-   Keep each `statement` plain enough for a high-school reader.
+   Keep each `statement` plain enough for a high-school reader. In a research
+   goal, give each `--subproblem` an `--adds "<what is new>"`. Before the P2
+   review, a new goal needs `goals assess budget --tokens <n> --hours <h> --finish
+   "<condition>"`; when data or a tool may be missing, add
+   `goals assess precondition "<command>" --for "<question>"`. A check that reads
+   a file can record it: `goals phase verify <PHASE> --input <path>`, so a later
+   change to the file makes the proof stale.
 3. Make the change (in P3 Execute, load the `goals:goals-build` skill with the
    Skill tool and follow it), then **prove it by execution, not description**. First
    **invert** — try to break it: how could it fail (boundaries/signs, time/locale,

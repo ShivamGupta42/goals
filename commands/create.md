@@ -34,6 +34,12 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    private details out of the breakdown (committed with `.goals/`); pain points
    and desired properties stay local, and Goals writes `DISCOVERY.md` next to the
    goal's dashboard.
+   **Answer or thing, and the limit.** For a goal that asks for an answer, review
+   or evaluation, record `goals assess kind research` and `goals assess decision
+   "<the decision that changes with the answer>"`. For every goal, agree a limit
+   with the user and record it: `goals assess budget --tokens <n> --hours <h>
+   --finish "<condition>"`. From P2 on, the review refuses a new goal without it,
+   even when phase one was skipped.
 3. **Pause + Assess the goal** (PACERS). Load the `goals:goals-plan` skill with
    the Skill tool and follow it; the old name `goals-problem-solving` now means
    `goals-plan`.

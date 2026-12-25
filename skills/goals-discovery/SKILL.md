@@ -64,6 +64,16 @@ wait", not screens. Record each in their words, with how it is proven:
 Never bind a property to P1: nothing is built yet to check. On a custom loop, use
 its build phase. Pains and properties stay on this goal.
 
+**Answer or thing?** When the goal asks for an answer, review or evaluation
+rather than a built thing, record that, and the decision that changes with the
+answer. Ask which decision; do not guess it. From P2 on, a research goal cannot
+pass review without one:
+
+```bash
+goals assess kind research
+goals assess decision "<the decision that changes with the answer>"
+```
+
 **3. Name what you do NOT understand.** List the ambiguous words, unstated scope
 and forks only the user can settle, each as an open question under the part of the
 goal it belongs to:
@@ -94,7 +104,15 @@ goals decision record "How we'll approach <goal>" --choice "<the path>" --by age
 Keep `--by agent`: the CLI default, `--by user`, logs a choice they never made.
 
 **6. Get an explicit yes.** Ask plainly: "Here's what I understand and how I'd
-approach it. Is this what you want to build?" Record the checkpoint that blocks
+approach it, within this budget. Is this what you want to build?" Propose the
+budget in that question, and record what they agree to before P3. From P2 on, a
+new goal cannot pass review without one:
+
+```bash
+goals assess budget --tokens <n> --hours <h> --finish "<condition that ends the goal>"
+```
+
+Record the checkpoint that blocks
 the run until they answer, then stop and wait:
 
 ```bash
