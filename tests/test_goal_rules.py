@@ -184,6 +184,27 @@ def test_goals_start_makes_a_goal_that_needs_a_budget(tmp_path: Path, monkeypatc
     assert load_active_snapshot(repo).budget_required
 
 
+def test_goals_create_makes_a_goal_that_needs_a_budget(tmp_path: Path, monkeypatch) -> None:
+    repo = _git_repo(tmp_path / "created")
+    monkeypatch.chdir(repo)
+
+    _ok("create", "answer it")
+
+    assert load_active_snapshot(repo).budget_required
+
+
+def test_accept_refuses_a_goal_with_no_budget(repo: Path, monkeypatch) -> None:
+    _prove(repo, "P2")
+    with _the_runs_lock(repo):  # a review that passed inside a run is not enough outside it
+        monkeypatch.setenv("GOALS_IN_RUN", "1")
+        _ok("phase", "review", "P2")
+    monkeypatch.delenv("GOALS_IN_RUN")
+
+    out = _fails("phase", "accept", "P2")
+
+    assert "no budget" in out and _phase(repo, "P2").status != "accepted"
+
+
 def test_goal_from_before_budgets_is_warned_not_refused(old_repo: Path) -> None:
     _prove(old_repo, "P2")
 
@@ -675,3 +696,4 @@ def test_a_goal_from_before_budgets_need_not_say_its_kind(old_repo: Path) -> Non
     _prove(old_repo, "P2")
 
     assert "goals assess kind" not in _ok("phase", "review", "P2")
+

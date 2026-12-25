@@ -265,8 +265,9 @@ control back to you when either guard trips:
 
 A goal with a budget (`goals assess budget`) also asks "still worth it?" at a
 quarter and at half of it, with or without the gate. The budget only warns: the
-agent records it, so it never turns the gate off. A goal made by `goals start` or `goals create` cannot
-pass the P2 review without one.
+agent records it, so it never turns the gate off. A goal made by `goals start`,
+`goals create` or `goals loop activate` cannot pass the P2 review without one,
+or without saying its kind (`goals assess kind`).
 
 It never traps a finished, paused, or waiting-on-you goal, and fails open if
 anything goes wrong (a stuck hook never blocks you). Details:
