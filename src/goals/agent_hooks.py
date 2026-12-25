@@ -8,10 +8,11 @@ second code path.
 - **SessionStart** → inject the context of the goal really in progress: the session's own
   folder's goal, or, when that one is finished or missing, the goal in progress in another of
   the repo's working folders (several are listed). Silent no-op if none.
-- **Stop** (opt-in) → block stopping while the current phase still needs the
-  agent, so the loop doesn't end mid-phase. Off unless ``GOALS_ENFORCE`` is set.
-  Guards the goal the session-start block names, including one in another working
-  folder; when that is ambiguous, it allows the stop.
+- **Stop** → block stopping while the current phase still needs the agent, so the
+  loop doesn't end mid-phase (off unless ``GOALS_ENFORCE`` is set), and ask "still
+  worth it?" at a quarter and half of a goal's token budget (always on). Acts for
+  the goal the session-start block names, including one in another working folder;
+  when that is ambiguous, it allows the stop and says nothing.
 - **UserPromptSubmit** → record the user's own typed words in every goal that is
   waiting on them, so a user checkpoint can cite the actual reply instead of the
   agent's claim that they agreed. Silent; never blocks the prompt.
@@ -44,6 +45,7 @@ from goals.models import (
     Event,
     EventType,
     GateVerdict,
+    GoalBudget,
     GoalSnapshot,
     GoalStatus,
     Phase,
@@ -56,7 +58,7 @@ from goals.runtime import (
     refresh_handoff_quietly,
     resolve_max_phase_attempts,
 )
-from goals.storage import EventStore
+from goals.storage import EventStore, atomic_write_text
 from goals.token_budget import transcript_token_usage
 
 #: Re-exported so callers/tests can reach the cap env var via agent_hooks.
@@ -74,12 +76,18 @@ ENFORCE_ENV = "GOALS_ENFORCE"
 #: counts.
 RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
 
-#: Token ceiling for the enforced Stop gate. Opt-in (no default): when set, the
-#: gate stops trapping the agent once the session transcript's billed tokens
-#: reach this many — a deterministic budget guard in tokens, not USD. Unlike the
-#: attempt cap it has no default, since any fixed number would arbitrarily cut
-#: off legitimately long sessions.
+#: Token ceiling for the enforced Stop gate: the gate stops trapping the agent once the
+#: session transcript's billed tokens reach this many — a deterministic budget guard in
+#: tokens, not USD. Unset, the goal's own budget (`goals assess budget`) is the ceiling;
+#: a goal without one has none, since any fixed number would arbitrarily cut off
+#: legitimately long sessions.
 MAX_TOKENS_ENV = "GOALS_MAX_TOKENS"
+
+#: Shares of the goal's token budget at which the Stop hook asks "still worth it?".
+BUDGET_MARKS = (0.25, 0.5)
+#: Beside the goal's log: which marks each session was already told. Not an event: a
+#: warning is not progress, and `goals run` reads a step with no new event as silent.
+BUDGET_WARNED_FILE = "budget-warned.json"
 
 # Circuit breaker: how many phase-review attempts the Stop gate tolerates before
 # it stops trapping the agent and hands control back to the user. Without a cap,
@@ -289,57 +297,107 @@ def stop_payload(
     transcript_path: str | None = None,
     session_id: str = "",
 ) -> str:
-    """JSON that blocks Stop while the current phase needs the agent, or "".
+    """JSON for the host's Stop hook: block the stop, warn about the budget, both, or "".
 
-    Opt-in: returns "" (allow stop) unless ``enforce`` is true (defaults to the
-    ``GOALS_ENFORCE`` env var). The goal guarded is the one the session-start block
-    names (see ``_goal_to_guard``); when that is ambiguous or nothing matches, the
-    stop is allowed. Never blocks a finished/failed/paused/blocked
-    goal, nor one waiting on the user. Two circuit breakers also force a stop even
-    when agent work remains: the review-attempt cap, and — when ``transcript_path``
-    is supplied and ``GOALS_MAX_TOKENS`` is set — a token budget ceiling. Both
-    read durable signals only, never the transcript's prose. Fail-open: any
-    unexpected error allows the stop rather than trapping the agent (a Stop hook
-    that errors out would otherwise be treated as a block).
+    Blocking is opt-in: the stop is blocked only when ``enforce`` is true (defaults to the
+    ``GOALS_ENFORCE`` env var) and the current phase needs the agent. The goal guarded is
+    the one the session-start block names (see ``_goal_to_guard``); when that is ambiguous
+    or nothing matches, the stop is allowed. Never blocks a finished/failed/paused/blocked
+    goal, nor one waiting on the user. Two circuit breakers also force a stop even when
+    agent work remains: the review-attempt cap, and — when ``transcript_path`` is supplied
+    and there is a token ceiling (``GOALS_MAX_TOKENS``, else the goal's budget) — the
+    ceiling. A goal with a budget also gets one "still worth it?" message at each of
+    ``BUDGET_MARKS``, enforced or not. All of this reads durable signals only, never the
+    transcript's prose. Fail-open: any unexpected error allows the stop rather than
+    trapping the agent (a Stop hook that errors out would otherwise be treated as a block).
     """
     if enforce is None:
         enforce = bool(os.environ.get(ENFORCE_ENV))
-    if not enforce:
-        return ""
+    if not enforce and not transcript_path:
+        return ""  # nothing to block, and nothing to count
     try:
         snapshot, folder = _goal_to_guard(cwd, session_id)
         if snapshot is None:
             return ""
-        if snapshot.status in _NON_BLOCKING_STATUSES:
-            return ""
-        brief = build_goal_brief(snapshot)
-        if brief.waiting_on != "agent":
-            return ""  # waiting on the user (or no one) — don't block
-        if _token_budget_exceeded(transcript_path):
-            # The session has burned through its token budget. Re-blocking would
-            # keep spending; hand control back to the user instead.
-            return ""
-        phase = next(
-            (p for p in snapshot.phases if p.phase_id == snapshot.current_phase), None
-        )
-        if phase is not None and _circuit_breaker_tripped(phase):
-            # The phase has burned through its review-fix attempts (or the gate
-            # already returned BLOCKED). Re-blocking would just loop the same
-            # failing attempt and spend without converging — hand it back to the
-            # user instead. The reason for the stop is recorded on the phase's
-            # gate results and surfaces via `goals check`/`goals issues`.
-            return ""
-        where = f"{phase.phase_id} ({phase.title})" if phase else "the current phase"
-        reason = (
-            f"Goal '{snapshot.objective}' still has agent work on {where}. "
-            "Run `goals check`, record evidence, and accept the phase before "
-            "stopping."
-        )
-        if folder is not None:
-            reason += f" Goal folder: {folder} — run `goals` commands from it."
-        return json.dumps({"decision": "block", "reason": reason})
+        budget = snapshot.budget
+        used = None
+        if budget is not None or (enforce and _max_tokens() is not None):
+            used = _tokens_used(transcript_path)
+        warning = _budget_warning(snapshot, transcript_path, used)
+        reason = _block_reason(snapshot, folder, used) if enforce else ""
+        payload: dict[str, str] = {}
+        if reason:
+            payload = {"decision": "block", "reason": f"{reason} {warning}".strip()}
+        if warning:
+            payload["systemMessage"] = warning
+        return json.dumps(payload) if payload else ""
     except Exception:  # noqa: BLE001 - fail open: allow stop rather than trap the agent
         return ""
+
+
+def _block_reason(snapshot: GoalSnapshot, folder: Path | None, used: int | None) -> str:
+    """Why the agent should not stop yet, or "" to allow the stop."""
+    if snapshot.status in _NON_BLOCKING_STATUSES:
+        return ""
+    brief = build_goal_brief(snapshot)
+    if brief.waiting_on != "agent":
+        return ""  # waiting on the user (or no one) — don't block
+    cap = _max_tokens(snapshot.budget)
+    if cap is not None and used is not None and used >= cap:
+        # The session has burned through its token budget. Re-blocking would
+        # keep spending; hand control back to the user instead.
+        return ""
+    phase = next((p for p in snapshot.phases if p.phase_id == snapshot.current_phase), None)
+    if phase is not None and _circuit_breaker_tripped(phase):
+        # The phase has burned through its review-fix attempts (or the gate
+        # already returned BLOCKED). Re-blocking would just loop the same
+        # failing attempt and spend without converging — hand it back to the
+        # user instead. The reason for the stop is recorded on the phase's
+        # gate results and surfaces via `goals check`/`goals issues`.
+        return ""
+    where = f"{phase.phase_id} ({phase.title})" if phase else "the current phase"
+    reason = (
+        f"Goal '{snapshot.objective}' still has agent work on {where}. "
+        "Run `goals check`, record evidence, and accept the phase before "
+        "stopping."
+    )
+    if folder is not None:
+        reason += f" Goal folder: {folder} — run `goals` commands from it."
+    return reason
+
+
+def _budget_warning(
+    snapshot: GoalSnapshot, transcript_path: str | None, used: int | None
+) -> str:
+    """"Still worth it?", once per session at each mark of the budget, else "".
+
+    Never raises: a warning that cannot be worked out must not cost the block decision.
+    """
+    budget = snapshot.budget
+    if budget is None or used is None or not transcript_path:
+        return ""
+    reached = [mark for mark in BUDGET_MARKS if used >= mark * budget.tokens]
+    if not reached:
+        return ""
+    try:
+        worktree = Path(snapshot.topology.worktree_path)
+        said_file = worktree / ".agent-workflow" / "goals" / snapshot.goal_id / BUDGET_WARNED_FILE
+        try:
+            said = dict(json.loads(said_file.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError):
+            said = {}
+        # A new budget warns again.
+        key = f"{budget.recorded_at} {Path(transcript_path).stem}"
+        if said.get(key, 0) >= reached[-1]:
+            return ""
+        said[key] = reached[-1]
+        atomic_write_text(said_file, json.dumps(said))
+    except Exception:  # noqa: BLE001 - better no warning than one at every stop
+        return ""
+    return (
+        f"Goals budget: this session has used {used:,} of {budget.tokens:,} tokens, past "
+        f"{reached[-1]:.0%}. Still worth it? The goal ends when: {budget.finish}"
+    )
 
 
 def _goal_to_guard(cwd: Path, session_id: str) -> tuple[GoalSnapshot | None, Path | None]:
@@ -412,34 +470,29 @@ def _circuit_breaker_tripped(phase: Phase, *, max_attempts: int | None = None) -
     return max(latest.attempts, fail_count) >= max_attempts
 
 
-def _token_budget_exceeded(transcript_path: str | None) -> bool:
-    """True when the session transcript's billed tokens reach the ceiling.
+def _tokens_used(transcript_path: str | None) -> int | None:
+    """The session transcript's billed tokens, or None when there is no reading of them.
 
-    Deterministic — sums per-call ``usage`` from the transcript file. Returns
-    False (no ceiling) when the cap is unset, no transcript was supplied, or the
-    transcript can't be read, so a missing signal can never force a stop.
+    Deterministic — sums per-call ``usage`` from the transcript file. A missing signal
+    can never force a stop.
     """
-    cap = _max_tokens()
-    if cap is None or not transcript_path:
-        return False
+    if not transcript_path:
+        return None
     try:
-        usage = transcript_token_usage(transcript_path)
+        return transcript_token_usage(transcript_path).total
     except Exception:  # noqa: BLE001 - never let token accounting break the hook
-        return False
-    return usage.total >= cap
+        return None
 
 
-def _max_tokens() -> int | None:
-    """Read the token ceiling from the environment, or None when not enforced.
+def _max_tokens(budget: GoalBudget | None = None) -> int | None:
+    """The token ceiling: ``GOALS_MAX_TOKENS``, else the goal's budget, else None.
 
-    Unset means no ceiling. A non-integer or non-positive value also disables it
-    rather than guessing a number — a token budget is too session-specific to
-    invent a fallback for, and silently capping at a wrong value is worse than
-    not capping.
+    A set but non-integer or non-positive value disables the ceiling rather than
+    guessing a number: silently capping at a wrong value is worse than not capping.
     """
     raw = os.environ.get(MAX_TOKENS_ENV)
     if raw is None:
-        return None
+        return budget.tokens if budget is not None else None
     try:
         value = int(raw)
     except (TypeError, ValueError):

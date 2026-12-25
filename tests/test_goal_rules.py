@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from goals import runtime
+from goals.agent_hooks import MAX_TOKENS_ENV, stop_payload
 from goals.cli import app
 from goals.runtime import create_goal, load_active_snapshot
 
@@ -32,6 +33,12 @@ def _git_repo(path: Path) -> Path:
     subprocess.run(["git", "add", "-A"], cwd=path, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True)
     return path
+
+
+@pytest.fixture(autouse=True)
+def _plain_environment(monkeypatch) -> None:
+    monkeypatch.delenv(MAX_TOKENS_ENV, raising=False)
+    monkeypatch.delenv("GOALS_ENFORCE", raising=False)
 
 
 @pytest.fixture
@@ -221,6 +228,83 @@ def test_a_step_of_goals_run_is_bounded_by_the_runs_own_caps(repo: Path, monkeyp
     _prove(repo, "P2")
 
     _ok("phase", "review", "P2")
+
+
+# --- the Stop hook warns at 25% and 50% of the budget ----------------------- #
+def _transcript(tmp_path: Path, tokens: int) -> str:
+    path = tmp_path / "transcript.jsonl"
+    path.write_text(
+        json.dumps({"type": "assistant", "message": {"usage": {"output_tokens": tokens}}}) + "\n"
+    )
+    return str(path)
+
+
+def _stop(repo: Path, tmp_path: Path, tokens: int, **kwargs) -> dict:
+    out = stop_payload(repo, transcript_path=_transcript(tmp_path, tokens), **kwargs)
+    return json.loads(out) if out else {}
+
+
+def test_hook_warns_once_at_a_quarter_and_once_at_half(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+
+    assert _stop(repo, tmp_path, 100) == {}
+    quarter = _stop(repo, tmp_path, 300)
+    assert "25%" in quarter["systemMessage"] and "Still worth it?" in quarter["systemMessage"]
+    assert "the report is written" in quarter["systemMessage"]
+    assert "decision" not in quarter  # GOALS_ENFORCE is off: a warning never blocks
+    assert _stop(repo, tmp_path, 400) == {}
+    assert "50%" in _stop(repo, tmp_path, 600)["systemMessage"]
+    assert _stop(repo, tmp_path, 700) == {}
+
+
+def test_hook_that_jumps_past_both_marks_warns_once(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+
+    assert "50%" in _stop(repo, tmp_path, 800)["systemMessage"]
+    assert _stop(repo, tmp_path, 900) == {}
+
+
+def test_a_new_budget_warns_again(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+    _stop(repo, tmp_path, 300)
+    _budget("2000")
+
+    assert "25%" in _stop(repo, tmp_path, 600)["systemMessage"]
+
+
+def test_enforced_stop_blocks_and_carries_the_warning(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+
+    payload = _stop(repo, tmp_path, 300, enforce=True)
+
+    assert payload["decision"] == "block"
+    assert "Still worth it?" in payload["reason"] and "Still worth it?" in payload["systemMessage"]
+
+
+def test_budget_is_the_token_ceiling_when_the_env_is_unset(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+
+    assert "decision" not in _stop(repo, tmp_path, 1500, enforce=True)
+    assert _stop(repo, tmp_path, 1500, enforce=True) == {}
+
+
+def test_env_token_ceiling_beats_the_budget(repo: Path, tmp_path: Path, monkeypatch) -> None:
+    _budget("1000")
+    monkeypatch.setenv(MAX_TOKENS_ENV, "5000")
+
+    assert _stop(repo, tmp_path, 1500, enforce=True)["decision"] == "block"
+
+
+def test_hook_is_silent_without_a_budget(repo: Path, tmp_path: Path) -> None:
+    assert _stop(repo, tmp_path, 10**9) == {}
+
+
+def test_hook_survives_a_damaged_warning_file(repo: Path, tmp_path: Path) -> None:
+    _budget("1000")
+    goal_dir = next(repo.glob(".agent-workflow/goals/*"))
+    (goal_dir / "budget-warned.json").write_text("not json")
+
+    assert "25%" in _stop(repo, tmp_path, 300)["systemMessage"]
 
 
 # --- 3. preconditions: can the question be decided here? -------------------- #

@@ -3036,7 +3036,7 @@ def hooks_session_start() -> None:
 
 @hooks_app.command("stop")
 def hooks_stop() -> None:
-    """Emit the Stop payload (opt-in phase gate via GOALS_ENFORCE)."""
+    """Emit the Stop payload: the opt-in phase gate (GOALS_ENFORCE) and the budget warning."""
     payload = _hook_stdin_payload()
     transcript_path = payload.get("transcript_path")
     session_id = payload.get("session_id")
