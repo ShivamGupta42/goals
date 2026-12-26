@@ -357,6 +357,30 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     ]
 
 
+def _unproven_assumptions(snapshot: GoalSnapshot, phase: Phase) -> list[GateFinding]:
+    """What the phase's own review would say now of its load-bearing assumptions: one can be
+    bound to a phase after it was accepted."""
+    load_bearing, _ = proof_targets(snapshot, phase.phase_id)
+    phase_id = phase.phase_id
+    return [
+        finding.model_copy(
+            update={
+                "message": (
+                    f"{phase_id} is accepted, but its review would not pass now: "
+                    f"{finding.message} To add the check, record all of {phase_id}'s evidence "
+                    f"again with it (`goals phase evidence {phase_id} --file <evidence.json>`), "
+                    f"run `goals phase verify {phase_id}`, `goals phase review {phase_id}` and "
+                    f"`goals phase accept {phase_id}`, then run this command again."
+                )
+            }
+        )
+        for finding in _evidence_findings(
+            phase, phase.evidence or Evidence(), load_bearing, unattended=unattended_run()
+        )
+        if finding.fact_type == GateFactType.MISSING_FALSIFIER
+    ]
+
+
 def rerun_findings(
     snapshot: GoalSnapshot,
     not_rechecked: Sequence[SkippedCheck],
@@ -373,7 +397,8 @@ def rerun_findings(
     to be accepted. ``accepted`` holds the checks the rerun left out that the user agreed to
     finish without; ``refused`` those of ``not_rechecked`` left out because an unattended
     run refuses their commands (the rest met the time cap). With a ``worktree``, a check
-    of another phase whose declared input changed stands against finishing too. Checks
+    of another phase whose declared input changed stands against finishing too, and so does
+    a load-bearing assumption of an accepted phase that no check of it proves. Checks
     that only ask Goals about the goal are listed elsewhere and stand against nothing (see
     ``goals.proof_inputs.reads_goal_state``).
     """
@@ -384,6 +409,12 @@ def rerun_findings(
         for phase in others
         if phase.status == PhaseStatus.ACCEPTED or phase.phase_id == finishing
         for finding in unproven_acceptance(phase)
+    ]
+    findings += [
+        finding
+        for phase in others
+        if phase.status == PhaseStatus.ACCEPTED and phase.phase_id != finishing
+        for finding in _unproven_assumptions(snapshot, phase)
     ]
     cut = [check for check in not_rechecked if check not in accepted]
     if not cut:

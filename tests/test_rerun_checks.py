@@ -1476,6 +1476,94 @@ def test_a_record_written_after_the_last_look_refuses_the_finishing_accept(
     assert load_active_snapshot(repo).status == "active"
 
 
+# --- an accepted phase still holds to its own rules where the goal finishes ------------- #
+def _assume(phase_id: str, *extra: str) -> str:
+    _ok("assess", "assume", "the data is complete", "--phase", phase_id, *extra)
+    return load_active_snapshot(Path.cwd()).assumptions[-1].assumption_id
+
+
+def _prove_with(repo: Path, phase_id: str, covers: str) -> None:
+    """The phase's evidence again, with one more check that covers ``covers``."""
+    ids = [f"{phase_id}.C{n}" for n in range(1, CRITERIA[phase_id] + 1)] + [covers]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": [
+        {"covers": item, "kind": "auto", "command": PLAIN} for item in ids]}))  # fmt: skip
+    _ok("phase", "evidence", phase_id, "--file", str(path))
+    for step in ("verify", "review", "accept"):
+        _ok("phase", step, phase_id)
+
+
+def _names_the_unproven(out: str, assumption_id: str) -> None:
+    (line,) = [line for line in out.splitlines() if assumption_id in line]
+    assert "P2 is accepted" in line and "auto falsifier" in line
+    for step in ("evidence P2 --file", "verify P2", "review P2", "accept P2"):
+        assert f"goals phase {step}" in line
+
+
+def test_an_unproven_assumption_of_an_accepted_phase_blocks_the_final_review(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    assumption_id = _assume("P2", "--depends")
+
+    _names_the_unproven(_fails("phase", "review", "P4"), assumption_id)
+
+    _prove_with(repo, "P2", assumption_id)  # what the message says to do
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "complete"
+
+
+def test_an_unproven_assumption_of_an_accepted_phase_blocks_the_finishing_accept(
+    repo: Path,
+) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    assumption_id = _assume("P2", "--depends")
+
+    _names_the_unproven(_fails("phase", "accept", "P4"), assumption_id)
+    assert load_active_snapshot(repo).status == "active"
+
+    _prove_with(repo, "P2", assumption_id)
+    _ok("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "complete"
+
+
+def test_an_unproven_assumption_of_an_accepted_phase_fails_goals_finish(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    assumption_id = _assume("P2", "--depends")
+
+    _names_the_unproven(_fails("finish"), assumption_id)
+
+    _prove_with(repo, "P2", assumption_id)
+    _ok("finish")
+
+
+def test_an_assumption_that_is_not_load_bearing_does_not_block_the_finish(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    assumption_id = _assume("P2", "--depends")
+    _fails("phase", "review", "P4")
+    _ok("assess", "assume", "the data is complete", "--id", assumption_id, "--no-depends")
+
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    _ok("finish")
+
+
+@pytest.mark.parametrize("phase_id", ["P2", "P4"])
+def test_an_assumption_added_during_the_rerun_blocks_the_finishing_accept(
+    repo: Path, monkeypatch, phase_id: str
+) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _during_the_rerun(monkeypatch, lambda: _assume(phase_id, "--depends"))
+
+    out = _fails("phase", "accept", "P4")
+
+    assert load_active_snapshot(repo).assumptions[-1].assumption_id in out
+    assert load_active_snapshot(repo).status == "active"
+
+
 # --- the goal's preconditions run again in the finishing rerun (round-4 task 4) ------- #
 def test_a_precondition_that_no_longer_holds_blocks_the_finishing_accept(repo: Path) -> None:
     (repo / "sales.csv").write_text("1\n")

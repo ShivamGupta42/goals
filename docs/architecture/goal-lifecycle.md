@@ -132,7 +132,7 @@ refuses unless all of these hold:
    when run again, none is left unrun (by the time cap, or refused in an unattended
    run) without your yes, no check of any phase has a changed input, the goal's
    preconditions pass when run again, and every accepted phase still has a passing
-   review of its proof (see [proof](proof.md#run-again-before-the-goal-finishes)).
+   review of its proof and meets item 4 for its load-bearing assumptions (see [proof](proof.md#run-again-before-the-goal-finishes)).
    The rerun can take minutes, so the accept then judges items 1 to 6 and 8 again on
    what is on record after it, and its write is refused if anything but a user's
    message is recorded after that look. The review of the last phase does the same

@@ -190,7 +190,7 @@ The phase passes only when the list is empty.
 | `check_failed` | a check of kind `auto` was run and exited non-zero |
 | `no_passing_check` | no check counts as proof at all (and none failed) |
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
-| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
+| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count); where the goal finishes, also such an assumption of an accepted phase |
 | `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
 | `not_rechecked` | the last phase's review or accept: the rerun's time cap left checks unrun and you have not accepted that |
 
