@@ -1564,6 +1564,99 @@ def test_an_assumption_added_during_the_rerun_blocks_the_finishing_accept(
     assert load_active_snapshot(repo).status == "active"
 
 
+def _open_on_p2(*extra: str) -> None:
+    _ok("checkpoint", "record", "P2", "ask-first", "--title", "May we ship?", *extra)
+
+
+def _names_the_open_checkpoint(out: str, *commands: str) -> None:
+    (line,) = [line for line in out.splitlines() if "P2 is accepted" in line]
+    assert "May we ship?" in line
+    for command in commands:
+        assert f"`goals checkpoint record P2 ask-first {command}`" in line
+
+
+def _the_user_says_yes(repo: Path) -> None:
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.USER_MESSAGE_RECORDED,
+        actor="user-prompt-hook",
+        payload={"message": UserMessage(text="yes", session_id="s").model_dump()}))  # fmt: skip
+
+
+def test_an_open_checkpoint_of_an_accepted_phase_blocks_the_final_review(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+
+    _names_the_open_checkpoint(_fails("phase", "review", "P4"), "--status passed")
+
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "complete"
+
+
+def test_an_open_checkpoint_of_an_accepted_phase_blocks_the_finishing_accept(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+
+    _names_the_open_checkpoint(_fails("phase", "accept", "P4"), "--status passed")
+    assert load_active_snapshot(repo).status == "active"
+
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+    _ok("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "complete"
+
+
+def test_an_open_checkpoint_of_an_accepted_phase_fails_goals_finish(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+
+    _names_the_open_checkpoint(_fails("finish"), "--status passed")
+
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+    _ok("finish")
+
+
+def test_a_users_checkpoint_not_put_to_them_yet_is_asked_first(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--kind", "approval", "--status", "pending")
+
+    _names_the_open_checkpoint(
+        _fails("phase", "review", "P4"), "--status needs_user", "--status passed"
+    )
+
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "needs_user")
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+    _ok("phase", "review", "P4")
+
+
+def test_the_agents_own_open_checkpoint_asks_nobody(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--status", "pending")
+
+    out = _fails("phase", "review", "P4")
+
+    _names_the_open_checkpoint(out, "--status passed")
+    assert "user" not in next(line for line in out.splitlines() if "P2 is accepted" in line)
+    _ok("checkpoint", "waive", "P2", "ask-first", "--reason", "not needed")
+    _ok("phase", "review", "P4")
+
+
+def test_an_optional_open_checkpoint_does_not_block_the_finish(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--kind", "approval", "--status", "needs_user", "--optional")
+
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "complete"
+
+
 # --- the goal's preconditions run again in the finishing rerun (round-4 task 4) ------- #
 def test_a_precondition_that_no_longer_holds_blocks_the_finishing_accept(repo: Path) -> None:
     (repo / "sales.csv").write_text("1\n")

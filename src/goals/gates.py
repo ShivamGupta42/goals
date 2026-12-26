@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
+    checkpoint_is_asked,
     checkpoint_waits_on_user,
     is_user_checkpoint,
     phase_checkpoint_blockers,
@@ -381,6 +382,34 @@ def _unproven_assumptions(snapshot: GoalSnapshot, phase: Phase) -> list[GateFind
     ]
 
 
+def _open_checkpoints(phase: Phase) -> list[GateFinding]:
+    """The checkpoints that would block the phase's own review now: one can be opened on a
+    phase after it was accepted."""
+    findings = []
+    for checkpoint in phase.checkpoints:
+        alone = phase.model_copy(update={"checkpoints": [checkpoint]})
+        target = f"{phase.phase_id} {checkpoint.checkpoint_id}"
+        record = f"goals checkpoint record {target}"
+        when = "When it is met"
+        if is_user_checkpoint(checkpoint):
+            when = "On the user's yes"
+            if not checkpoint_is_asked(checkpoint):
+                when = f"Run `{record} --status needs_user`, ask the user and end your turn; on their yes"
+        findings += [
+            GateFinding(
+                fact_type=GateFactType.OPEN_CHECKPOINT,
+                message=(
+                    f"{phase.phase_id} is accepted, but its review would not pass now: {issue} "
+                    f"{when} run `{record} --status passed`, or drop it with `goals checkpoint "
+                    f'waive {target} --reason "<why>"`, then run this command again.'
+                ),
+                ref=checkpoint.checkpoint_id,
+            )
+            for issue in phase_checkpoint_blockers(alone)
+        ]
+    return findings
+
+
 def rerun_findings(
     snapshot: GoalSnapshot,
     not_rechecked: Sequence[SkippedCheck],
@@ -398,9 +427,9 @@ def rerun_findings(
     finish without; ``refused`` those of ``not_rechecked`` left out because an unattended
     run refuses their commands (the rest met the time cap). With a ``worktree``, a check
     of another phase whose declared input changed stands against finishing too, and so does
-    a load-bearing assumption of an accepted phase that no check of it proves. Checks
-    that only ask Goals about the goal are listed elsewhere and stand against nothing (see
-    ``goals.proof_inputs.reads_goal_state``).
+    a load-bearing assumption of an accepted phase that no check of it proves, and a
+    required checkpoint of one that is open. Checks that only ask Goals about the goal are
+    listed elsewhere and stand against nothing (see ``goals.proof_inputs.reads_goal_state``).
     """
     others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
     findings = [finding for phase in others for finding in stale_proof(phase, worktree)]
@@ -414,7 +443,7 @@ def rerun_findings(
         finding
         for phase in others
         if phase.status == PhaseStatus.ACCEPTED and phase.phase_id != finishing
-        for finding in _unproven_assumptions(snapshot, phase)
+        for finding in [*_unproven_assumptions(snapshot, phase), *_open_checkpoints(phase)]
     ]
     cut = [check for check in not_rechecked if check not in accepted]
     if not cut:

@@ -193,11 +193,12 @@ The phase passes only when the list is empty.
 | `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count); where the goal finishes, also such an assumption of an accepted phase |
 | `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
 | `not_rechecked` | the last phase's review or accept: the rerun's time cap left checks unrun and you have not accepted that |
+| `open_checkpoint` | where the goal finishes: a required checkpoint of an accepted phase is not passed or waived |
 
 `review_phase` can add four findings about the goal itself, not its evidence:
 `no_kind`, `no_decision`, `no_budget` and `precondition_failed` (see
 [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These four,
-`stale_proof` and `not_rechecked` are saved under `added_findings`, not `findings`: an older
+`stale_proof`, `not_rechecked` and `open_checkpoint` are saved under `added_findings`, not `findings`: an older
 Goals refuses a type it does not know there, but drops a field it does not know.
 
 ## When does a check count as proof?
