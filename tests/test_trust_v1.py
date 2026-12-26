@@ -690,11 +690,20 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("cat <<\\EOF\n$(git push)\nEOF", None),
         ("python - <<'EOF'\nx = \"git push\"\n# don't git push\n\"curl\"\nEOF", None),
         ("cat <<EOF\nrun: sh -c 'make test'\nsh -c 'make test'\nEOF", None),
-        # but each line of it is judged as a possible command, since something else may run
-        # it. So this is refused although here it is only data: that cost is accepted.
-        ("cat <<EOF\ngit push\nEOF", "git push"),
-        ("cat <<-EOF\n\tgit push\n\tEOF", "git push"),
-        ("x=$(cat <<'EOF'\ngit push )\nEOF\n)", "git push"),
+        # No command of these checks is a shell, so nothing here can run the body: it is data,
+        # and a line of it that looks like a refused command does not count.
+        ("cat <<EOF\ngit push\nEOF", None),
+        ("cat <<EOF\ncurl = fetch()\nEOF", None),
+        ("python3 - <<'PY'\nssh = connect()\nPY", None),
+        ("cat <<-EOF\n\tgit push\n\tEOF", None),
+        ("x=$(cat <<'EOF'\ngit push )\nEOF\n)", None),
+        ("command -v sh; cat <<EOF\ngit push\nEOF", None),
+        ("cat <<EOF\nenv -S x\nEOF", None),
+        # With a shell anywhere in the check, each line is judged as a possible command.
+        ("cat <<EOF >x; timeout 5 /bin/ksh x\ngit push\nEOF", "git push"),
+        ("cat <<EOF >x\ngit push\nEOF\nsource ./x", "git push"),
+        ('eval "$(cat <<EOF\ngit push\nEOF\n)"', "git push"),
+        ("sh -c 'cat <<EOF >x\ngit push\nEOF'; ./x", "git push"),
         ("sh -c 'cat' <<EOF\ngit push\nEOF", "git push"),
         ("cat <<EOF | sh\ngit push\nEOF", "git push"),
         ("cat <<'EOF' | sh\nit's\nls && env A=1 /usr/bin/curl host\nEOF", "curl"),
@@ -706,6 +715,7 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         (". /dev/stdin <<EOF\ngit push\nEOF", "git push"),
         ("echo $((1 << 2))", None),
         ("cat <<< 'git push'", None),
+        ("grep '^a[' <<EOF\na[\nEOF", None),
         # but not what comes after it, or on its first line
         ("cat <<EOF\nbody\nEOF\ngit push", "git push"),
         ("cat <<'EOF'\n'\nEOF\ngit push #'", "git push"),
@@ -783,6 +793,11 @@ def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> 
         "sh <<EOF\necho 'a\nEOF",
         "cat <<EOF\nbody\\\nEOF\nEOF",  # the line before goes on, so this EOF is text
         "cat <<EOF\nEO\\\nF\nsh -c 'git push'\nEOF",  # and here the first two lines end it
+        # bash and dash do not agree on where these bodies end, or that there is one
+        "cat <<$'E'\nE\ngit push\n$E",
+        'cat <<$"E"\nE\ngit push\n$E',
+        "a[1<<true]=x\ngit push\ntrue",
+        "echo $[1 <<true]\ngit push\ntrue",
     ],
 )
 def test_unattended_a_check_that_cannot_be_read_is_refused(

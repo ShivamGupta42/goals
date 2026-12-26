@@ -514,7 +514,7 @@ _WRAPPERS = {
     "nice": {"-n", "--adjustment"},
     "env": {"-u", "--unset", "-C", "--chdir", "-P"},
 }
-_SHELLS = {"sh", "bash", "zsh", "dash"}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
 #: The same options of ``timeout``, a shell, ``git`` and ``uv run`` (from its help).
 _TIMEOUT_VALUES = {"-s", "--signal", "-k", "--kill-after"}
 _SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
@@ -532,6 +532,10 @@ _UV_VALUES = set(
 )
 
 
+class _BodyLine(str):
+    """A line of a here-document: a command only if a shell reads the body."""
+
+
 def _commands_in(
     text: str, at: int = 0, end: str = "", in_quotes: bool = False
 ) -> tuple[list[str], int]:
@@ -541,7 +545,7 @@ def _commands_in(
     body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
     listed too. A ``${...}`` is part of its word: only quotes and substitutions count in
     it, and with ``in_quotes`` (it stands in double quotes) a single quote does not.
-    The body of a here-document is judged line by line (see ``_in_here_document``).
+    The lines of a here-document are listed as ``_BodyLine`` (see ``_in_here_document``).
     ValueError for a quote, a substitution, a ``${`` or a here-document never closed.
     """
     import re
@@ -610,8 +614,11 @@ def _commands_in(
                 continue
             word = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()'"\\])+"""
             here = re.compile(rf"<<(-?)[ \t]*({word})", re.DOTALL).match(text, at)
-            if here is None or "((" in command:  # perhaps a shift
+            # Perhaps a shift, in `((` or in `a[1<<x]`.
+            if here is None or "((" in command or re.search(r"""[\w$]\[[^]'"]*$""", command):
                 raise ValueError("a here-document has no clear delimiter")
+            if re.search(r"""\$['"]""", here[2]):
+                raise ValueError("shells read this delimiter in different ways")
             literal = bool(re.search(r"""['"\\]""", here[2]))
             waiting.append(["", here[1], "".join(shlex.split(here[2])), literal])
             command += "<<_"
@@ -665,10 +672,10 @@ def _in_here_document(
 ) -> tuple[list[str], int]:
     """The commands in the here-document whose body starts at ``at``, and where it ends.
 
-    The body is not read as shell text, so an odd quote in it is fine. But something else
-    may run it (``cat <<EOF | sh``), so each line counts as a possible command, cut at
-    ``;``, ``&`` and ``|`` whatever the quotes. A shell without ``-c`` reads the whole
-    body as commands. Unless the delimiter is quoted, the substitutions in it run too.
+    The body is not read as shell text, so an odd quote in it is fine. But a shell in the
+    check may run it (``cat <<EOF | sh``), so its lines are listed as possible commands,
+    cut at ``;``, ``&`` and ``|`` whatever the quotes. A shell without ``-c`` reads the
+    whole body as commands. Unless the delimiter is quoted, the substitutions in it run too.
     """
     import re
 
@@ -692,7 +699,7 @@ def _in_here_document(
     commands: list[str] = []
     for version in {body, joined}:
         plain = re.sub(r"""['"\\]""", "_", version)  # no quotes: `"git` is not `git`
-        commands += re.split(r"[;\n]|(?<![<>])[&|]", plain)
+        commands += map(_BodyLine, re.split(r"[;\n]|(?<![<>])[&|]", plain))
     words = _plain_command(_words(command))
     if words and words[0] in _SHELLS and _inline_script(words) is None:
         script = body if literal else re.sub(r"\\([\\$`])", r"\1", body)
@@ -771,12 +778,13 @@ def _plain_command(words: list[str]) -> list[str]:
     return []
 
 
-def _refused_prefix(command: str) -> str | None:
+def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
     """The refused command (``DENIED_TOOLS``) the check holds, or None.
 
     It looks through what plainly stands around a command (see ``_plain_command`` and
-    ``sh -c``), not into a script, ``python -c`` or ``eval``. ValueError (or
-    RecursionError) when the command cannot be read.
+    ``sh -c``), not into a script, ``python -c`` or ``eval``. The lines of a here-document
+    count when a command of the check is a shell, or ``shell_around`` says one runs it.
+    ValueError (or RecursionError) when the command cannot be read.
     """
     import re
 
@@ -784,10 +792,13 @@ def _refused_prefix(command: str) -> str | None:
 
     rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
     prefixes = [rule[1] for rule in rules if rule]
-    for piece in _commands_in(command)[0]:
-        words = _plain_command(_words(piece))
+    pieces = _commands_in(command)[0]
+    judged = [_plain_command(_words(p)) for p in pieces if not isinstance(p, _BodyLine)]
+    if shell_around or any(w and w[0] in _SHELLS | {"eval", "source", "."} for w in judged):
+        judged += [_plain_command(_words(p)) for p in pieces if isinstance(p, _BodyLine)]
+    for words in judged:
         script = _inline_script(words) if words and words[0] in _SHELLS else None
-        refused = _refused_prefix(script) if script else None
+        refused = _refused_prefix(script, shell_around=True) if script else None
         if refused:
             return refused
         for prefix in prefixes:
