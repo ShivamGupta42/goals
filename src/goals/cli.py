@@ -2692,6 +2692,8 @@ def phase_accept(phase_id: str) -> None:
         _echo_empty_checks(phase_id, report.snapshot)
         if report.warning:
             typer.echo(report.warning, err=True)
+        if report.skipped_note:
+            typer.echo(report.skipped_note)
         if report.completion_note:
             typer.echo(report.completion_note)
         if report.memory_digest:

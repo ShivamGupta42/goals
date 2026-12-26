@@ -7,7 +7,15 @@ from pathlib import Path
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
 from goals.proof_inputs import goals_record_refusal, resolve_input
-from goals.runtime import append_event, load_active_snapshot, run_gate, transition_phase, verify_phase
+from goals.runtime import (
+    append_event,
+    last_state_checks,
+    load_active_snapshot,
+    run_gate,
+    state_checks_note,
+    transition_phase,
+    verify_phase,
+)
 from goals.storage import GoalsError
 from goals.user_memory import (
     build_goal_memory_digest,
@@ -36,6 +44,7 @@ class PhaseAcceptReport:
     warning: str = ""
     completion_note: str = ""
     memory_digest: str = ""
+    skipped_note: str = ""  # on finishing: checks that were not run again
 
 
 COMPLETION_CRITIQUE_NUDGE = (
@@ -94,6 +103,7 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
     if snapshot.status != GoalStatus.COMPLETE:
         return PhaseAcceptReport(snapshot=snapshot)
     offer = render_wants_offer(snapshot)
+    skipped = state_checks_note(last_state_checks(cwd))
     try:
         digest = build_goal_memory_digest(snapshot.goal_id)
         interview = render_post_goal_interview(snapshot.goal_id) if mark_interview_prompted(snapshot.goal_id) else ""
@@ -102,6 +112,7 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
             interview=interview,
             completion_note=COMPLETION_CRITIQUE_NUDGE,
             memory_digest=digest + offer,
+            skipped_note=skipped,
         )
     except GoalsError as exc:
         return PhaseAcceptReport(
@@ -109,4 +120,5 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
             warning=f"User memory warning: {exc}",
             completion_note=COMPLETION_CRITIQUE_NUDGE,
             memory_digest=offer,
+            skipped_note=skipped,
         )

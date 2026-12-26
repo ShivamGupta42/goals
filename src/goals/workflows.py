@@ -188,7 +188,7 @@ def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> 
 
 def _rerun_open(cwd: Path, snapshot: GoalSnapshot, ran: RerunReport) -> tuple[GateFinding, ...]:
     agreed = accepted_unrechecked(cwd, snapshot)
-    return tuple(rerun_findings(snapshot, ran.not_rechecked, ran.state_checks, agreed))
+    return tuple(rerun_findings(snapshot, ran.not_rechecked, agreed))
 
 
 def _rerun_section(report: WorkflowCheck) -> list[str]:
@@ -202,7 +202,8 @@ def _rerun_section(report: WorkflowCheck) -> list[str]:
         lines.append(f"Time cap reached, not rechecked: {check_names(ran.not_rechecked)}.")
     if ran.state_checks:
         lines.append(
-            f"Not rerun, they only read the goal's own state: {check_names(ran.state_checks)}."
+            "Not run again, each only asks Goals about the goal's own state: "
+            f"{check_names(ran.state_checks)}."
         )
     lines += [finding.message for finding in report.rerun_open]
     return ["", "## Rerun Of Recorded Checks", _bullets(lines, empty="")]

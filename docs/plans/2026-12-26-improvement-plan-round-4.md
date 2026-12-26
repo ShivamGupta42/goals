@@ -82,6 +82,10 @@ Known gaps of the budget (gate 2):
 - **Repeated usage lines count once.** A Claude Code transcript repeats one reply's
   usage on several lines (one per content block). Counting each line gave 2 to 3
   times the true total; lines with one message id now count once.
+- **A hand-written lock file passes for a run.** "Inside a run" is `GOALS_IN_RUN`
+  plus a live owner of the goal's `runs/runner.lock`. Whoever can write that file
+  with the pid of a running process, and set the variable, is taken for the run.
+  It takes a deliberate act, not a slip.
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.

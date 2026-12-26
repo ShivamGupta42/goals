@@ -137,10 +137,10 @@ goals decision record "How we'll approach <goal>" --choice "<the path they confi
   --by user --phase P1 --private --why "<their reason, in their words>"
 ```
 
-Prove P1's criteria with a `manual` check that says why. An `auto` check that only
-asks Goals about the goal (`goals brief`, a grep of goal.json) cannot be run again
-at the end, so finishing would then need their yes. Unattended, where `manual`
-does not count, check a project file instead.
+Prove P1's criteria with a `manual` check that says why, or a check of a project
+file. An `auto` check that only asks Goals about the goal (one `goals brief`, piped
+into `grep` at most) is not run again at the end: it is listed there, and proves
+nothing about the work.
 
 `--private` keeps it on this goal; otherwise a `--by user` decision is copied into
 their memory across projects. At the end, Goals lists their wants and

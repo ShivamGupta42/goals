@@ -269,7 +269,6 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
 def rerun_findings(
     snapshot: GoalSnapshot,
     not_rechecked: Sequence[SkippedCheck],
-    state_checks: Sequence[SkippedCheck],
     accepted: Collection[SkippedCheck],
     *,
     reviewing: str = "",
@@ -278,7 +277,9 @@ def rerun_findings(
     """What stands against finishing the goal once its recorded checks have been run again.
 
     ``reviewing`` names the phase the review judges itself, and ``finishing`` the one about
-    to be accepted. ``accepted`` holds the skipped checks the user agreed to finish without.
+    to be accepted. ``accepted`` holds the checks the time cap cut that the user agreed to
+    finish without. Checks that only ask Goals about the goal are listed elsewhere and
+    stand against nothing (see ``goals.proof_inputs.reads_goal_state``).
     """
     others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
     findings = [finding for phase in others for finding in stale_proof(phase, None)]
@@ -289,30 +290,19 @@ def rerun_findings(
         for finding in unproven_acceptance(phase)
     ]
     cut = [check for check in not_rechecked if check not in accepted]
-    state = [check for check in state_checks if check not in accepted]
-    if not (cut or state):
+    if not cut:
         return findings
-    reasons, ways = [], []
-    if cut:
-        reasons.append(
-            f"{check_names(cut)} not rechecked, because the time cap of one rerun was reached"
-        )
-        ways.append("give the rerun more time with GOALS_RERUN_CAP_SECONDS")
-    if state:
-        reasons.append(
-            f"{check_names(state)} not rerun, because they only read the goal's own state"
-        )
-        ways.append("record that phase's evidence again with checks about the work")
     record = f"goals checkpoint record {snapshot.phases[-1].phase_id} {NOT_RECHECKED_CHECKPOINT}"
     findings.append(
         GateFinding(
             fact_type=GateFactType.NOT_RECHECKED,
             message=(
-                f"{len(cut) + len(state)} recorded check(s) were not run again: "
-                f"{'; '.join(reasons)}. The goal can't finish on them unless the user accepts "
-                f"that. Ask them: run `{record} --kind approval --status needs_user`, name "
-                f"these checks to them and end your turn; on their yes run `{record} --status "
-                f"passed`. Or {' or '.join(ways)}."
+                f"{len(cut)} recorded check(s) were not rechecked, because the time cap of one "
+                f"rerun was reached: {check_names(cut)}. The goal can't finish on them unless "
+                f"the user accepts that. Ask them: run `{record} --kind approval --status "
+                f"needs_user`, name these checks to them and end your turn; on their yes run "
+                f"`{record} --status passed`. Or give the rerun more time with "
+                "GOALS_RERUN_CAP_SECONDS."
             ),
             ref=NOT_RECHECKED_CHECKPOINT,
         )

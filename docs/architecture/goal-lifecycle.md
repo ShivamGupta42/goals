@@ -129,7 +129,7 @@ refuses unless all of these hold:
    since that review, such as a new precondition.
 6. No passing check is stale: every input it read is unchanged.
 7. If this accept would finish the goal: the recorded checks of every phase pass
-   when run again, none is left unrun without your yes, and every accepted phase
+   when run again, none is left unrun by the time cap without your yes, and every accepted phase
    still has a passing review of its proof (see
    [proof](proof.md#run-again-before-the-goal-finishes)). The review of the last
    phase does the same.

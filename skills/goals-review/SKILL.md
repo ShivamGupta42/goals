@@ -33,8 +33,8 @@ description: "Goals phase P4 (Review): a fresh-context helper tries to break the
    - pose 3 questions whose answers would sink its biggest findings, answer
      them, and withdraw what falls.
 
-   The final report's first screen states the next action in the user's terms; its
-   absence is a finding.
+   The final report's first screen states the next action in the user's terms; a
+   first screen without it is a finding.
 3. **Check each finding yourself**: reproduce it or read the line.
    Rejecting or downgrading one needs a written reason.
 4. **Log the round** in `REVIEW.md`, beside the evidence draft, under
@@ -69,7 +69,7 @@ self-review independent.
     {"covers": "P4.C1", "kind": "auto", "command": "pytest -q"},
     {"covers": "P4.C2", "kind": "auto", "command": "grep -q '^## Round' <review-path>"},
     {"covers": "P4.C2", "kind": "manual", "rationale": "Round 1: off-by-one, fixed. Round 2: nothing serious."},
-    {"covers": "P4.C3", "kind": "auto", "command": "goals dashboard && test -s <review-path>"}
+    {"covers": "P4.C3", "kind": "auto", "command": "goals dashboard >/dev/null"}
   ]
 }
 ```

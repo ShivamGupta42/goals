@@ -99,23 +99,23 @@ verify).
 - **Limits.** 120 seconds a check, and 600 seconds for one pass
   (`GOALS_RERUN_CAP_SECONDS`). A check the pass did not reach is **not
   rechecked**.
-- **Not rerun.** A check that is nothing but one `goals` call, or one read
-  (`grep`, `test`, `cat`, ...) of a record Goals rewrites (`goal.json`, the log,
-  the dashboard, `.goals/`), says something about one moment of the goal ("P2 is
-  the current phase") that is false later for no fault of the work. Anything more
-  (a pipe, `&&`, a second command, a substitution, another file) is run again
+- **Not rerun.** A check that is exactly one read-only `goals` command
+  (`READ_ONLY_COMMANDS`), optionally piped into one `grep` that is given only the
+  pattern, says something about one moment of the goal ("P2 is the current
+  phase") that is false later for no fault of the work. It is listed in the final
+  review, the finishing accept, `goals finish` and the `checks_rerun` event, and
+  needs no yes. Anything more (a file argument, a second command, `&&`, a
+  redirection, a substitution, `uv run goals`, a read of `goal.json`) is run again
   (`reads_goal_state` in `src/goals/proof_inputs.py`).
-- **Your yes.** A check that was not run again, for either reason, is listed and
-  the goal can't finish until you accept that. The agent asks with a
-  `not-rechecked` checkpoint on the last phase. Your recorded yes covers the
-  checks listed when you were asked, as they were then: record the phase's
-  evidence again and you are asked again.
+- **Your yes.** A check the time cap cut is listed and the goal can't finish until
+  you accept that. The agent asks with a `not-rechecked` checkpoint on the last
+  phase. Your recorded yes covers the checks listed when you were asked, as they
+  were then: record the phase's evidence again and you are asked again.
 - **Whole proof.** An accepted phase holding a check that failed or never ran, or
   with no passing review of its current proof (its checks were run again since),
   blocks the finish too (`unproven_acceptance` in `src/goals/gates.py`).
 - **Keep checks true.** A check that only holds in the middle of the goal ("the
-  file does not exist yet", `goals next | grep 'Current phase: P1'`) fails here.
-  Record one that holds at the end.
+  file does not exist yet") fails here. Record one that holds at the end.
 - **Kept.** The `checks_rerun` event holds, per check, its id and phase, the
   evidence revision, passed, the exit code and a hash of the output. No output
   and no command.
@@ -138,7 +138,7 @@ The phase passes only when the list is empty.
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
 | `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
 | `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
-| `not_rechecked` | the last phase's review or accept: checks were not run again (the time cap, or they only read the goal's state) and you have not accepted that |
+| `not_rechecked` | the last phase's review or accept: the rerun's time cap left checks unrun and you have not accepted that |
 
 `review_phase` can add four findings about the goal itself, not its evidence:
 `no_kind`, `no_decision`, `no_budget` and `precondition_failed` (see
