@@ -11,6 +11,7 @@ from goals.empty_checks import empty_checks, shown_command
 from goals.gates import (
     auto_check_proves,
     goal_findings,
+    not_rechecked_phase_id,
     proof_targets,
     review_phase,
     revision_blocks,
@@ -294,7 +295,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         if phase.reviews:
             latest = phase.reviews[-1]
             category = representative_category(latest.all_findings)
-            unasked = _unasked_not_rechecked(phase, latest)
+            unasked = _unasked_not_rechecked(snapshot, latest)
             if unasked:
                 issues.append(
                     GoalIssue(
@@ -364,25 +365,34 @@ def _still_waits(snapshot: GoalSnapshot, phase: Phase, review: GateResult) -> bo
     """Whether a question that a needs_human review waited on is still open: one of the
     phase's own, or one of another phase that the review names."""
     named = {f.ref for f in review.all_findings if f.fact_type == GateFactType.OPEN_CHECKPOINT}
+    named |= {
+        f"{not_rechecked_phase_id(snapshot)}/{f.ref}"
+        for f in review.all_findings
+        if f.fact_type == GateFactType.NOT_RECHECKED
+    }
     return any(
         checkpoint_waits_on_user(checkpoint)
         for other in snapshot.phases
         for checkpoint in other.checkpoints
-        if other.phase_id == phase.phase_id or checkpoint.checkpoint_id in named
+        if other.phase_id == phase.phase_id
+        or f"{other.phase_id}/{checkpoint.checkpoint_id}" in named
     )
 
 
-def _unasked_not_rechecked(phase: Phase, review: GateResult) -> str:
+def _unasked_not_rechecked(snapshot: GoalSnapshot, review: GateResult) -> str:
     """What a needs_human review said of checks the rerun left out, while the user has not
     been asked about them since: the agent's turn."""
     if review.verdict != GateVerdict.NEEDS_HUMAN:
         return ""
+    asked_on = not_rechecked_phase_id(snapshot)
     return " ".join(
         f.message
         for f in review.all_findings
         if f.fact_type == GateFactType.NOT_RECHECKED
         and not any(
             c.checkpoint_id == f.ref and c.updated_at >= review.created_at
+            for phase in snapshot.phases
+            if phase.phase_id == asked_on
             for c in phase.checkpoints
         )
     )

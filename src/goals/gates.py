@@ -403,12 +403,17 @@ def _open_checkpoints(phase: Phase) -> list[GateFinding]:
                     f"{when} run `{record} --status passed`, or drop it with `goals checkpoint "
                     f'waive {target} --reason "<why>"`, then run this command again.'
                 ),
-                ref=checkpoint.checkpoint_id,
+                ref=f"{phase.phase_id}/{checkpoint.checkpoint_id}",
                 waits_on_user=checkpoint_waits_on_user(checkpoint),
             )
             for issue in phase_checkpoint_blockers(alone)
         ]
     return findings
+
+
+def not_rechecked_phase_id(snapshot: GoalSnapshot) -> str:
+    """The phase the ``not-rechecked`` question is recorded on: the last one."""
+    return snapshot.phases[-1].phase_id
 
 
 def rerun_findings(
@@ -449,7 +454,8 @@ def rerun_findings(
     cut = [check for check in not_rechecked if check not in accepted]
     if not cut:
         return findings
-    record = f"goals checkpoint record {snapshot.phases[-1].phase_id} {NOT_RECHECKED_CHECKPOINT}"
+    asked_on = not_rechecked_phase_id(snapshot)
+    record = f"goals checkpoint record {asked_on} {NOT_RECHECKED_CHECKPOINT}"
     capped = [check for check in cut if check not in refused]
     refusals = [check for check in cut if check in refused]
     reasons = []

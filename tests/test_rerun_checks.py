@@ -21,7 +21,8 @@ from typer.testing import CliRunner
 from goals import cli, runtime
 from goals.audit import build_audit_report
 from goals.cli import app
-from goals.models import Event, EventType, UserMessage
+from goals.gates import SkippedCheck, rerun_findings
+from goals.models import Event, EventType, GateResult, GateVerdict, UserMessage
 from goals.proof_inputs import READ_ONLY_COMMANDS, reads_goal_state
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
@@ -1751,6 +1752,48 @@ def test_reviews_that_wait_on_checks_the_cap_cut_never_end_blocked(
     _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")
     assert "no longer needs the user" in _the_last_reviews_issue()
     _ok("phase", "review", "P4")
+
+
+def test_a_namesake_checkpoint_of_another_phase_is_not_the_one_a_review_waits_on(
+    repo: Path,
+) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+    assert _fails("phase", "review", "P4").startswith("needs_human:")
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+
+    _ok("checkpoint", "record", "P3", "ask-first", "--kind", "approval", "--status", "needs_user")
+
+    assert "no longer needs the user" in _the_last_reviews_issue()
+
+
+def test_the_skip_question_of_an_earlier_phases_review_is_looked_for_on_the_last_phase(
+    repo: Path,
+) -> None:
+    # No command reruns at the review of an earlier phase today, so the review is put on
+    # record here with the finding a rerun gives.
+    _ready_for_final_review(repo)
+    _record(repo, "P2", PLAIN)  # reopens P2, whose accept would now be the last one left
+    _ok("phase", "verify", "P2")
+    snapshot = load_active_snapshot(repo)
+    cut = [SkippedCheck("P3", "V-1", "revision", "digest")]
+    review = GateResult(
+        gate_id="P2", verdict=GateVerdict.NEEDS_HUMAN, summary="checks not rechecked",
+        findings=rerun_findings(snapshot, cut, (), reviewing="P2"))  # fmt: skip
+    append_event(repo, Event(
+        goal_id=snapshot.goal_id, event_type=EventType.PHASE_REVIEWED,
+        payload={"phase_id": "P2", "gate_result": review.model_dump()}))  # fmt: skip
+
+    def issue() -> str:
+        return next(line for line in _ok("check").splitlines() if "P2 latest review" in line)
+
+    assert "needs a yes nobody asked for" in issue()
+    _ask_to_skip()
+    assert "is needs_human" in issue()
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")
+    assert "no longer needs the user" in issue()
 
 
 MIXED = {
