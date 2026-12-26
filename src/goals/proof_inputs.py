@@ -14,9 +14,9 @@ from __future__ import annotations
 import hashlib
 import re
 import shlex
+import unicodedata
 from pathlib import Path
 
-from goals.empty_checks import split_command
 from goals.models import Verification
 
 
@@ -50,19 +50,23 @@ def goals_record_refusal(worktree: Path, raw: str) -> str:
     )
 
 
-#: `goals` commands that record nothing: a check made of one only asks about the goal.
-READ_ONLY_COMMANDS: tuple[tuple[str, ...], ...] = (
-    ("status",), ("check",), ("next",), ("brief",), ("issues",), ("metrics",),
-    ("merge-check",), ("validate",), ("lineage",), ("doctor",), ("dashboard",),
-    ("context", "show"), ("capability", "check"), ("checkpoint", "current"),
-    ("checkpoint", "list"), ("decision", "brief"), ("decision", "explain"),
-    ("assess", "journey"), ("architecture", "show"), ("architecture", "brief"),
-    ("architecture", "check"), ("source", "list"), ("source", "freshness"), ("user", "show"),
-    ("user", "digest"), ("skills", "list"), ("skills", "preflight"), ("memory", "suggest"),
-    ("permission", "check"),
-)  # fmt: skip
-#: Options that make one of them write or run something.
-_WRITING_OPTIONS = frozenset({"--rerun", "--refresh"})
+_JSON = frozenset({"--json"})
+_NONE: frozenset[str] = frozenset()
+#: `goals` commands whose output comes from the goal's records, each with the options it may
+#: carry: ``(flags, options that take a value)``. Commands that read the worktree or the
+#: environment (check, validate, doctor, ...) are not here. Any other option, or any
+#: operand, means the check is run again.
+READ_ONLY_COMMANDS: dict[tuple[str, ...], tuple[frozenset[str], frozenset[str]]] = {
+    ("status",): (_JSON, _NONE),
+    ("next",): (_JSON | {"--full"}, frozenset({"--agent", "--adapter"})),
+    ("brief",): (_JSON, _NONE),
+    ("checkpoint", "current"): (_JSON, _NONE),
+    ("checkpoint", "list"): (_NONE, _NONE),
+    ("context", "show"): (_JSON, _NONE),
+    ("lineage",): (_JSON, frozenset({"--event", "--phase"})),
+    ("source", "list"): (_JSON, _NONE),
+    ("assess", "journey"): (_JSON, frozenset({"--audience"})),
+}
 #: The `grep` options that only change how the piped text is matched. Any other may name a
 #: file (`-f`, `-r`) or take a value that would be read as the pattern.
 _GREP_LETTERS = frozenset("qivxwcEFGPnosa")
@@ -79,18 +83,33 @@ def reads_goal_state(command: str) -> bool:
     optionally piped into one ``grep`` that is given nothing but the pattern.
 
     Such a check holds at one moment of the goal ("P2 is the current phase") and Goals
-    changes what it reads by working, so running it again says nothing about the work.
-    Anything that could also check the work (a file argument, a second command, `&&`, a
-    redirection, a substitution) is not one, and is run again.
+    changes what it reads by working, so running it again says nothing about the work; nor
+    does it prove any. Anything that could also check the work (an unknown option, a file
+    argument, a second command, a redirection, a substitution) is not one.
     """
     programs = _pipeline(command)
     if len(programs) not in (1, 2) or programs[0][0] != "goals":
         return False
-    words = programs[0][1:]
-    known = tuple(words[:1]) in READ_ONLY_COMMANDS or tuple(words[:2]) in READ_ONLY_COMMANDS
-    if not known or any(word.split("=")[0] in _WRITING_OPTIONS for word in words):
+    if not _is_read_only_call(programs[0][1:]):
         return False
     return len(programs) == 1 or _greps_only_its_input(programs[1])
+
+
+def _is_read_only_call(words: list[str]) -> bool:
+    size = next((n for n in (2, 1) if tuple(words[:n]) in READ_ONLY_COMMANDS), 0)
+    if not size:
+        return False
+    flags, valued = READ_ONLY_COMMANDS[tuple(words[:size])]
+    rest = iter(words[size:])
+    for word in rest:
+        if word in flags:
+            continue
+        name, has_value, _ = word.partition("=")
+        if name not in valued:
+            return False
+        if not has_value and next(rest, "-").startswith("-"):
+            return False  # no value where one is needed
+    return True
 
 
 def _greps_only_its_input(words: list[str]) -> bool:
@@ -113,15 +132,16 @@ def _greps_only_its_input(words: list[str]) -> bool:
 def _pipeline(command: str) -> list[list[str]]:
     """The words of each program of a command that is one plain pipeline, or [] for any other.
 
-    Comments, a leading `!` and `GOALS_...=value` settings are left out. A second command,
-    a redirection, a subshell, a substitution or a word the shell would expand gives [].
+    A leading `!` and `GOALS_...=value` settings are left out. It fails closed: text that a
+    shell could read differently (a new line, any space but a space or tab, a control
+    character, a `#` or a wildcard outside quotes, a substitution) gives [], and so does a
+    second command, a redirection or a subshell.
     """
-    if "`" in command or "$(" in command:
+    if "`" in command or "$(" in command or any(_is_odd_character(c) for c in command):
         return []
-    parts = split_command(command)  # cuts at ; && || and new lines, and drops comments
-    if len(parts) != 1 or _expands(parts[0][1]):
+    if _has_bare_special(command):
         return []
-    lexer = shlex.shlex(parts[0][1], posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
@@ -133,7 +153,7 @@ def _pipeline(command: str) -> list[list[str]]:
         if token == "|":
             programs.append([])
         elif token and set(token) <= _OPERATOR_CHARS:
-            return []  # a redirection, a background job or a subshell
+            return []  # `;`, `&&`, a redirection, a background job or a subshell
         else:
             programs[-1].append(token)
     first = programs[0]
@@ -142,10 +162,17 @@ def _pipeline(command: str) -> list[list[str]]:
     return programs if all(programs) else []
 
 
-def _expands(text: str) -> bool:
-    """Whether the shell could turn a bare word of ``text`` into other words, such as files."""
+def _is_odd_character(char: str) -> bool:
+    """A new line, another kind of space, or a control or invisible character."""
+    return char not in " \t" and (char.isspace() or unicodedata.category(char)[0] in "CZ")
+
+
+def _has_bare_special(command: str) -> bool:
+    """A `#`, or a character the shell expands into other words, outside quotes."""
     quote, escaped = "", False
-    for char in text:
+    for char in command:
+        if char == "#" and not quote:
+            return True
         if escaped:
             escaped = False
         elif char == "\\" and quote != "'":

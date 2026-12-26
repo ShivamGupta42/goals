@@ -39,6 +39,7 @@ from goals.gates import (
     review_phase,
     revision_blocks,
     stale_proof,
+    state_check_note,
     unattended_confirmation_blocks,
     unattended_run,
 )
@@ -441,6 +442,7 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
                 "here. Add an automated check covering each, run "
                 f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
                 + (empty_check_note(verifications) if unattended_run() else "")
+                + state_check_note(verifications)
             )
         # The same holds for what the goal itself needs, and for a check's inputs.
         lacking = goal_findings(

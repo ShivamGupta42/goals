@@ -99,13 +99,18 @@ verify).
 - **Limits.** 120 seconds a check, and 600 seconds for one pass
   (`GOALS_RERUN_CAP_SECONDS`). A check the pass did not reach is **not
   rechecked**.
-- **Not rerun.** A check that is exactly one read-only `goals` command
-  (`READ_ONLY_COMMANDS`), optionally piped into one `grep` that is given only the
-  pattern, says something about one moment of the goal ("P2 is the current
-  phase") that is false later for no fault of the work. It is listed in the final
-  review, the finishing accept, `goals finish` and the `checks_rerun` event, and
-  needs no yes. Anything more (a file argument, a second command, `&&`, a
-  redirection, a substitution, `uv run goals`, a read of `goal.json`) is run again
+- **Not rerun.** A check that is exactly one `goals` command whose output comes
+  from the goal's records (`READ_ONLY_COMMANDS`: `status`, `next`, `brief`,
+  `checkpoint current`/`list`, `context show`, `lineage`, `source list`, `assess
+  journey`), with only its known options, optionally piped into one `grep` that is
+  given only the pattern, says something about one moment of the goal ("P2 is the
+  current phase") that is false later for no fault of the work. It is listed in
+  the final review, the finishing accept, `goals finish` and the `checks_rerun`
+  event, and needs no yes. Anything more is run again: `goals check`, `validate`
+  or `doctor` (they read the worktree), an unknown option or operand, a second
+  command, `&&`, a redirection, a substitution, `uv run goals`, a read of
+  `goal.json`. So is any text a shell could read differently: a new line, a `#` or
+  wildcard outside quotes, a control character or any space but space and tab
   (`reads_goal_state` in `src/goals/proof_inputs.py`).
 - **Your yes.** A check the time cap cut is listed and the goal can't finish until
   you accept that. The agent asks with a `not-rechecked` checkpoint on the last
@@ -153,6 +158,7 @@ flowchart TB
     v["One verification<br/>covers P3.C1"]
     kind{"kind?"}
     ran{"ran and passed<br/>in phase_verified?"}
+    state{"only asks Goals<br/>about the goal?"}
     empty{"GOALS_UNATTENDED set and<br/>the command always succeeds?"}
     unatt{"GOALS_UNATTENDED set?"}
     why{"has a rationale?"}
@@ -160,8 +166,10 @@ flowchart TB
     no["Does not count"]
     v --> kind
     kind -->|"auto"| ran
-    ran -->|"yes"| empty
+    ran -->|"yes"| state
     ran -->|"no"| no
+    state -->|"yes"| no
+    state -->|"no"| empty
     empty -->|"yes"| no
     empty -->|"no"| yes
     kind -->|"manual, production, waived"| unatt
@@ -176,6 +184,11 @@ For a load-bearing assumption or a `--proof auto` desired property only the
 test applies to it (`auto_check_proves` in `src/goals/gates.py`). `covers` must equal the criterion id, or the exact
 criterion text (an older form still accepted by `criterion_cover_aliases` in
 `src/goals/criteria.py`).
+
+A check that only asks Goals about the goal (`reads_goal_state`, described under
+[run again](#run-again-before-the-goal-finishes)) never counts, in any mode: it
+says nothing about the work and is not run again at the end. So it can stand beside
+a proof, never be the only one, and the finding says which check was left out.
 
 What the engine does not judge: whether a check is a good test. It does read the
 command text for a check that can never fail: `true`, `:`, `exit 0`, `echo` or

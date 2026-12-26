@@ -26,7 +26,7 @@ from goals.models import (
     PreconditionResult,
     Verification,
 )
-from goals.proof_inputs import stale_reason, text_sha256
+from goals.proof_inputs import reads_goal_state, stale_reason, text_sha256
 
 #: Set in every step of `goals run`, and so in everything a step starts. Such a session is
 #: bounded by the run's own caps (`--max-usd`, `--max-hours`).
@@ -548,6 +548,7 @@ def _evidence_findings(
                         "No automated check has been executed and passed. Add a runnable check "
                         "and run `goals phase verify` (recorded notes are not proof)."
                         + (empty_check_note(verifications) if unattended else "")
+                        + state_check_note(verifications)
                     ),
                 )
             )
@@ -567,6 +568,7 @@ def _evidence_findings(
                         f"isn't load-bearing, drop --depends; if it can only be tested in a later "
                         f"phase, move it there with --phase."
                         + (empty_check_note(verifications, {assumption_id}) if unattended else "")
+                        + state_check_note(verifications, {assumption_id})
                     ),
                     ref=assumption_id,
                 )
@@ -583,6 +585,7 @@ def _evidence_findings(
                         f"this id with kind=auto and let `goals phase verify` run it — the user "
                         f"asked for this outcome, so a manual or waived check does not count."
                         + (empty_check_note(verifications, {property_id}) if unattended else "")
+                        + state_check_note(verifications, {property_id})
                     ),
                     ref=property_id,
                 )
@@ -618,6 +621,7 @@ def _criterion_coverage_findings(
                 f"Acceptance criterion {ref.criterion_id} has no valid verification: "
                 f"{ref.text}"
             )
+        message += state_check_note(verifications, aliases)
         findings.append(
             GateFinding(
                 fact_type=GateFactType.CRITERION_UNVERIFIED,
@@ -649,6 +653,30 @@ def empty_check_note(
     )
 
 
+def state_check_note(
+    verifications: Sequence[Verification], covers: Collection[str] | None = None
+) -> str:
+    """A sentence naming each passing check that only asks Goals about the goal.
+
+    With ``covers`` it names only the checks covering one of those ids. Empty when there is
+    none, so the message is unchanged.
+    """
+    named = [
+        f"check {v.verification_id} (`{shown_command(v.command)}`)"
+        for v in verifications
+        if v.kind == "auto"
+        and v.passed
+        and reads_goal_state(v.command)
+        and (covers is None or v.covers.strip() in covers)
+    ]
+    if not named:
+        return ""
+    return (
+        f" Passing {', '.join(named)} does not count: it only asks Goals about the goal, "
+        "which proves nothing about the work. Add a check of the work."
+    )
+
+
 def auto_check_proves(v: Verification, target_id: str, unattended: bool = False) -> bool:
     """Whether ``v`` is an engine-run, passing ``auto`` check for ``target_id``.
 
@@ -664,6 +692,8 @@ def auto_check_proves(v: Verification, target_id: str, unattended: bool = False)
 
 def _verification_counts_as_coverage(v: Verification, unattended: bool = False) -> bool:
     if v.kind == "auto":
+        if reads_goal_state(v.command):
+            return False  # it is not rerun at the end, and says nothing about the work
         if unattended and is_empty_check(v.command):
             return False
         return v.ran and v.passed

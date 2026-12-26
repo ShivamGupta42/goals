@@ -289,10 +289,30 @@ def goals_on_path(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
 
 
+STATE_CHECK = """goals status --json | grep -q '"current_phase": "P2"'"""
+
+
+def _record_checks(repo: Path, phase_id: str, *checks: tuple[str, str]) -> None:
+    """Evidence of ``(covers, command)`` checks."""
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": [
+        {"covers": covers, "kind": "auto", "command": command} for covers, command in checks
+    ]}))
+    _ok("phase", "evidence", phase_id, "--file", str(path))
+    _ok("phase", "verify", phase_id)
+
+
 def test_a_healthy_goal_with_a_state_check_finishes(repo: Path, goals_on_path) -> None:
-    # True while P2 is being worked on and never again: running it again could only fail.
-    _ready_for_final_review(repo, P2="goals check | grep -q 'Current phase: P2'")
-    skipped = f"P2/{_ids('P2')[0]}"
+    # The state check is true while P2 is worked on and never again: a rerun could only
+    # fail. It proves nothing, so the criteria have a check of their own beside it.
+    _accept(repo, "P1")
+    _record_checks(repo, "P2", ("P2.C1", PLAIN), ("P2.C2", PLAIN), ("P2.C1", STATE_CHECK))
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+    _accept(repo, "P3")
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+    skipped = f"P2/{_ids('P2')[2]}"
 
     reviewed = _ok("phase", "review", "P4")
     accepted = _ok("phase", "accept", "P4")
@@ -301,9 +321,73 @@ def test_a_healthy_goal_with_a_state_check_finishes(repo: Path, goals_on_path) -
     assert "not run again" in accepted and skipped in accepted
     assert load_active_snapshot(repo).status == "complete"
     event = _events(EventType.CHECKS_RERUN)[-1]
-    assert _ids("P2")[0] in {c["verification_id"] for c in event.payload["state_checks"]}
+    assert [c["verification_id"] for c in event.payload["state_checks"]] == [_ids("P2")[2]]
     report = check_workflow(repo, rerun=True)
     assert report.passed and report.rerun.state_checks
+
+
+@pytest.mark.parametrize("unattended", ["", "1"], ids=["watched", "unattended"])
+def test_a_state_check_is_never_the_proof_of_a_criterion(
+    repo: Path, goals_on_path, monkeypatch, unattended: str
+) -> None:
+    _record_checks(repo, "P2", ("P2.C1", STATE_CHECK), ("P2.C2", PLAIN))
+    monkeypatch.setenv("GOALS_UNATTENDED", unattended)
+
+    out = _fails("phase", "review", "P2")
+
+    assert "P2.C1" in out and _ids("P2")[0] in out
+    assert "only asks Goals about the goal" in out
+
+
+def test_state_checks_alone_prove_nothing(repo: Path, goals_on_path) -> None:
+    _record_checks(repo, "P2", ("P2.C1", STATE_CHECK), ("P2.C2", "goals status"))
+
+    out = _fails("phase", "review", "P2")
+
+    assert "No automated check" in out and "only asks Goals about the goal" in out
+
+
+@pytest.mark.parametrize("target", ["assumption", "property"])
+def test_a_state_check_proves_no_assumption_or_wanted_property(
+    repo: Path, goals_on_path, target: str
+) -> None:
+    if target == "assumption":
+        _ok("assess", "assume", "the data is whole", "--building", "a report", "--toward",
+            "a decision", "--depends", "--phase", "P2")
+        ((wanted,),) = [load_active_snapshot(repo).assumptions]
+        target_id = wanted.assumption_id
+    else:
+        _ok("assess", "want", "the report is right", "--proof", "auto", "--phase", "P2")
+        ((wanted,),) = [load_active_snapshot(repo).desired_properties]
+        target_id = wanted.property_id
+    _record_checks(repo, "P2", ("P2.C1", PLAIN), ("P2.C2", PLAIN), (target_id, STATE_CHECK))
+
+    out = _fails("phase", "review", "P2")
+
+    assert target_id in out and "only asks Goals about the goal" in out
+    _record_checks(repo, "P2", ("P2.C1", PLAIN), ("P2.C2", PLAIN), (target_id, STATE_CHECK),
+                   (target_id, PLAIN))
+    _ok("phase", "review", "P2")
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["goals status\\\n#; python3 check.py", "goals status\u00a0#; python3 check.py"],
+    ids=["continued-line", "no-break-space"],
+)
+def test_a_script_hidden_behind_a_false_comment_is_rerun(
+    repo: Path, goals_on_path, command: str
+) -> None:
+    # The shell runs the script: `status#` is one word to it, not a comment.
+    (repo / "check.py").write_text(
+        "import sys\nsys.exit(0 if open('data.csv').read() == '1\\n' else 1)\n"
+    )
+    _ready_for_final_review(repo, P2=command)
+    (repo / "data.csv").write_text("2\n")
+
+    out = _fails("phase", "review", "P4")
+
+    assert "goals phase verify P2" in out and _phase("P2").status != "accepted"
 
 
 def test_a_grep_that_names_a_file_is_a_work_check(repo: Path, goals_on_path) -> None:
@@ -339,19 +423,26 @@ def test_a_work_check_mixed_with_a_record_read_is_rerun(repo: Path) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        "goals check",
         "goals status",
+        "goals status --json",
         "goals brief",
         "goals next --agent claude",
+        "goals next --agent=claude --full",
         "goals checkpoint current",
+        "goals checkpoint list",
+        "goals context show",
+        "goals lineage --phase P3 --json",
+        "goals assess journey --audience college",
+        "goals source list",
         "goals status | grep pattern",
-        "goals check | grep -q 'Status: active'",
+        "goals status\t|\tgrep pattern",
+        "goals status | grep -q 'Status: active'",
         "goals next --agent claude | grep -q 'Current phase: P1'",
-        "goals check | grep -qxE 'Status: (active|complete)'",
-        "goals check | grep -v -- '-x'",
-        "! goals check | grep -q 'needs attention'",
+        "goals status | grep -qxE 'Status: (active|complete)'",
+        "goals status | grep -q '# Goal Status'",
+        "goals status | grep -v -- '-x'",
+        "! goals status | grep -q 'needs attention'",
         "GOALS_HOME=/tmp/h goals brief",
-        "goals check  # && python3 check.py",
     ],
 )
 def test_a_lone_read_only_goals_call_is_recognised(command: str) -> None:
@@ -361,51 +452,82 @@ def test_a_lone_read_only_goals_call_is_recognised(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        # these read the worktree or the environment
+        "goals check",
+        "goals check | grep -q 'Status: active'",
+        "goals validate",
+        "goals architecture check",
+        "goals merge-check",
+        "goals doctor",
+        "goals capability check",
+        "goals decision explain '{}'",
+        "goals dashboard",
+        "goals issues",
+        # an option or operand the command is not known to take
+        "goals status --bogus",
+        "goals status data.csv",
+        "goals status --json=1",
+        "goals brief totals.csv",
+        "goals next --agent",
+        "goals next --agent --full",
+        "goals lineage --phase P3 extra",
+        "goals checkpoint list --json",
+        # text a shell and this reader could take differently
+        "goals check\\\n#; python3 check.py",
+        "goals status\\\n#; python3 check.py",
+        "goals status\u00a0#; python3 check.py",
+        "goals status \u00a0#; python3 check.py",
+        "goals status\n",
+        "goals status\r",
+        "goals status\f",
+        "goals status\v",
+        "goals status\u2028python3 check.py",
+        "goals status\u200b",
+        "goals status\x00",
+        "goals status # python3 check.py",
+        "goals status x#y && python3 check.py",
+        "goals status | grep x#y",
         "python3 totals.py && python3 check_report.py",
         "goals status | grep pattern somefile",
         "goals status; python check.py",
-        "goals check | python3 check.py",
-        "goals check | grep -q x | python3 check.py",
-        "goals check | grep -f patterns.txt",
-        "goals check | grep -r x",
-        "goals check | grep -e x",
-        "goals check | grep -m 1 x",
-        "goals check | grep",
-        "goals check | grep -q *",
-        "goals check | grep -q {a,b}",
-        "goals check | grep -q $PATTERN",
-        "goals check | wc -l",
-        "goals check >/dev/null",
-        "goals check 2>&1 | grep x",
-        "goals check | grep x > out.txt",
-        "goals check < in.txt",
-        "cd /tmp/x && goals dashboard",
-        "test -f a; goals check",
-        "goals check || python3 check.py",
-        "goals check | grep x && true",
-        "goals check\npython3 check.py",
-        "goals check & python3 check.py",
-        "goals check x#y && python3 check.py",
+        "goals status | python3 check.py",
+        "goals status | grep -q x | python3 check.py",
+        "goals status | grep -f patterns.txt",
+        "goals status | grep -r x",
+        "goals status | grep -e x",
+        "goals status | grep -m 1 x",
+        "goals status | grep",
+        "goals status | grep -q *",
+        "goals status | grep -q {a,b}",
+        "goals status | grep -q $PATTERN",
+        "goals status | wc -l",
+        "goals status >/dev/null",
+        "goals status 2>&1 | grep x",
+        "goals status | grep x > out.txt",
+        "goals status < in.txt",
+        "cd /tmp/x && goals status",
+        "test -f a; goals status",
+        "goals status || python3 check.py",
+        "goals status | grep x && true",
+        "goals status & python3 check.py",
         'goals status --x "$(python3 check.py)"',
-        "goals check `python3 check.py`",
-        "(goals check)",
-        "goals check 'unbalanced",
+        "goals status `python3 check.py`",
+        "(goals status)",
+        "goals status 'unbalanced",
         "goals decision record q --choice c",
         "goals phase review P2",
         "goals finish",
-        "goals check --rerun",
-        "goals check --refresh",
         "goals",
         "goals --help",
-        "./goals check",
-        "/usr/local/bin/goals check",
-        "uv run goals check",
-        "python -m goals check",
-        "PATH=. goals check",
+        "./goals status",
+        "/usr/local/bin/goals status",
+        "uv run goals status",
+        "python -m goals status",
+        "PATH=. goals status",
         "grep -q x .agent-workflow/goals/abc/goal.json",
         "test -s .goals/GOAL.md",
         "python3 check.py | grep x",
-        "python3 check.py # goals check",
+        "python3 check.py # goals status",
         "cd goals && pytest",
         "echo goals",
     ],
@@ -414,12 +536,14 @@ def test_a_command_that_could_check_the_work_is_rerun(command: str) -> None:
     assert not reads_goal_state(command)
 
 
-def test_every_read_only_goals_command_exists() -> None:
+def test_every_read_only_goals_command_and_option_exists() -> None:
     root = get_command(app)
-    for path in READ_ONLY_COMMANDS:
+    for path, (flags, valued) in READ_ONLY_COMMANDS.items():
         command = root
         for name in path:
             command = command.commands[name]
+        options = {opt for param in command.params for opt in param.opts}
+        assert flags | valued <= options, path
 
 
 def test_check_reruns_only_when_asked(repo: Path) -> None:

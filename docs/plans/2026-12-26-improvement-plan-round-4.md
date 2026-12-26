@@ -86,6 +86,9 @@ Known gaps of the budget (gate 2):
   plus a live owner of the goal's `runs/runner.lock`. Whoever can write that file
   with the pid of a running process, and set the variable, is taken for the run.
   It takes a deliberate act, not a slip.
+- **`goals brief` and `goals next` print some lines from the worktree** (a stale
+  proof, suggested checks, commits). A check that greps them is not run again.
+  It proves nothing either: such a check never counts as coverage.
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.

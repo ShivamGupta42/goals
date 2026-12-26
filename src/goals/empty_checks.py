@@ -60,7 +60,7 @@ _Part = tuple[str, str, bool]
 
 def is_empty_check(command: str) -> bool:
     """True when this check command always succeeds, so a pass proves nothing."""
-    parts = split_command(command)
+    parts = _split(command)
     if not parts:
         return False
     last_separator, last_text, last_opaque = parts[-1]
@@ -184,7 +184,7 @@ def _tokens(text: str) -> list[str]:
         return []
 
 
-def split_command(command: str) -> list[_Part]:
+def _split(command: str) -> list[_Part]:
     """Cut a command at ``;``, newlines, ``&&`` and ``||`` outside quotes.
 
     Returns an empty list for anything that does not parse the plain way (an open

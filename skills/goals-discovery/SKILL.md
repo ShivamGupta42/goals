@@ -139,8 +139,8 @@ goals decision record "How we'll approach <goal>" --choice "<the path they confi
 
 Prove P1's criteria with a `manual` check that says why, or a check of a project
 file. An `auto` check that only asks Goals about the goal (one `goals brief`, piped
-into `grep` at most) is not run again at the end: it is listed there, and proves
-nothing about the work.
+into `grep` at most) never counts as proof of anything, and is not run again at
+the end.
 
 `--private` keeps it on this goal; otherwise a `--by user` decision is copied into
 their memory across projects. At the end, Goals lists their wants and
