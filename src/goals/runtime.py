@@ -736,7 +736,7 @@ class _BodyLine(str):
 #: What bash reads otherwise than sh, found anywhere in a here-document body a shell runs.
 #: Quotes are not followed there, so this errs toward refusing.
 _BASH_FORM = re.compile(
-    r"""\$['"]|[<>]\(|\|&|&>|;;?&|[$<>&|;]\\\n|\{[^\s{}]*(?:,|\.\.)[^\s{}]*\}"""
+    r"""\$['"]|[<>]\(|\|&|&>|;;?&|[$<>&|;]\\\n|\{[^\n]*?(?:,|\.\.)"""
     r"""|(?:^|[;&|(]\s*)(?:coproc|\[\[|function|builtin|select)(?=\s)|\w\s*\(\s*\)""",
     re.MULTILINE,
 )
@@ -815,6 +815,10 @@ def _commands_in(
             two in ("<(", ">(", "|&", "&>") or text.startswith((";&", ";;&"), at)
         ):
             raise ValueError(f"bash reads {two} otherwise than sh")
+        elif char == "(" and at >= shifts_until and command.strip() and re.match(
+            r"\(\s*\)", text[at:]
+        ):
+            raise ValueError("a function definition hides the commands it runs")
         elif char == "{" and _brace_expansion_at(text, at):
             raise ValueError("bash reads a word like {a,b} or {1..3} as several words")
         elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
