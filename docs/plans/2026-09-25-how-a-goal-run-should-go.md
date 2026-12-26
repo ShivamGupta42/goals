@@ -18,8 +18,8 @@ the sections below are unchanged from September.
 
 | Part | In Goals today | Not built |
 |---|---|---|
-| 1. Opening talk | The first phase records what hurts and what you want (`goals assess pain`, `goals assess want`). Nothing is built until its alignment checkpoint closes, and only your recorded reply closes it (`skills/goals-discovery/SKILL.md`). | The written in/out list. The picture choice. One yes that covers both. |
-| 2. Short and long jobs | `goals run` gives up on a phase after 3 failed reviews, and ends as stuck after 3 steps with no progress. | The split into short and long jobs. The two counts. The stop at the second time (see section 2). |
+| 1. Opening talk | The discovery skill records what hurts and what you want (`goals assess pain`, `goals assess want`), and tells the agent to build nothing until the alignment checkpoint closes (`skills/goals-discovery/SKILL.md`). The engine blocks a phase while a recorded checkpoint is open. It does not force the talk: the skill lets the agent skip it for a clear goal, and `--unverified` closes the checkpoint without your reply, labelled "not verified". Only `goals run --unattended` refuses the first phase without your recorded reply. | A talk that the engine requires for every goal. The written in/out list. The picture choice. One yes that covers both. |
+| 2. Short and long jobs | `goals run --unattended` gives up on a phase after 3 failed reviews. It ends as stuck when its stall count reaches 3: a step with no accepted phase counts 1, and a step that records nothing counts 2. | The split into short and long jobs. The two counts. The stop at the second time (see section 2). |
 | 3. Memory | A note becomes a standing rule only when you state it, confirm it after the goal, or promote a choice seen in two goals (`docs/GOAL_EXECUTION_MEMORY.md`). A new chat reads `HANDOFF.md`, which holds other items than the four below. | The four-item pack. A yes or no on each note at the end of a job. |
 | 4. The side panel | The web page (`goals view`). | The side panel. |
 
@@ -64,10 +64,11 @@ does not try a third time until you answer.
 The same mistake means the same check failed twice, or the same piece came
 back twice for the same reason.
 
-Open: the code has another number today. `goals run` gives up on a phase after
-3 failed reviews, and it does not ask you first. A goal that you run by hand
-has no such stop in code. This plan wants a stop at the second time, with a
-question to you, in both cases.
+Open: the code has another number today. `goals run --unattended` gives up on a
+phase after 3 failed reviews, and it does not ask you first. A goal that you run
+by hand gets a BLOCKED review verdict after 3 failed reviews, with the advice to
+ask for help; no code asks you a question at that point. This plan wants a stop
+at the second time, with a question to you, in both cases.
 
 ## 3. Memory
 
