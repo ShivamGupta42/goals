@@ -103,7 +103,45 @@ Known gaps of the budget (gate 2):
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.
 
-- **A verify during the finishing accept (closure review, 26 Dec 06:51).** `goals phase verify` does not take the accept
-  lock. A verify of an accepted phase written in the milliseconds between the finishing rerun's last read and the accept
-  can leave the goal complete with failed checks. `goals finish` still catches it (exit 1). Fix later: pass `guard=` to
-  the accept's write and refuse it if any phase's evidence revision moved after the rerun.
+- **A verify during the finishing accept (closure review, 26 Dec 06:51). Fixed in the merge with `main`:** after its
+  rerun the finishing accept judges the goal again, and its write is refused when anything but a user's message was
+  recorded after that look.
+
+Known gaps after the merge with `main` (PR #93) and the second review of #92:
+
+- **Older Goals binaries skip the new event types.** A binary from before round 4 replays a log without
+  `checks_rerun`, `preconditions_checked` and the rest, so it can show a goal complete after a failed rerun, and
+  it can accept a phase that a failed rerun reopened (review P2 3).
+- **Events without `proof_revision` replay as current.** Results, reviews and accepts written by an older Goals
+  do not say which evidence they used, so replay takes them as they are.
+- **The empty-check detector knows only some commands.** It never flags a command it does not know, such as
+  `python3 -c 'pass'`, `test -d .`, `ls` or `(true)`, so such a check, or a precondition swapped for one, passes.
+  A replaced precondition is listed in the review and `goals finish`, never hidden.
+- **A pipe can still hide a failing part.** Preconditions run under `bash -o pipefail`, but a nested shell,
+  `eval` or a script can hide a failing stage, like any command written to always succeed. Refusing a
+  precondition that names `pipefail` is an accident guard, not a lock: quoting or a variable (`pipe"fail"`,
+  `$opt`) passes it. The gate targets the accidental case.
+- **The unattended deny screen is a text denylist.** It reads shell text against a list of refused commands, so
+  it cannot be complete against an agent that means to get round it (bash reads more forms than any list
+  holds). It is frozen as of this PR. The real fix is an allowlist: argv-only commands from a short list, run
+  with no shell. `((` and `$((` stay read as arithmetic, as `main` reads them; bash also evaluates a variable's
+  contents there, which no text screen can see.
+- **The reply hook takes any caller (review G5, older than #92).** A shell with `CLAUDECODE` set can pipe a
+  `UserPromptSubmit` JSON into `goals hooks user-prompt`, and the next `--status passed` closes on that
+  "reply". The approvals that lift a rule (gate 5) rest on that hook, so they are only as strong as it is.
+- **A Codex shell is known by two names.** `CODEX_THREAD_ID` and `CODEX_SANDBOX` mark an agent's shell; they
+  were found in the Codex CLI binary, not checked in a live Codex session.
+- **The rerun cuts the same checks each time.** A pass that meets its cap stops at the same place in the same
+  order, and nothing is reused between passes, so with many slow checks the same ones are never rechecked
+  until the cap is raised (`GOALS_RERUN_CAP_SECONDS` can only raise it).
+- **Preconditions need bash.** Without `bash` on PATH none runs, and the review, the finishing accept and
+  `goals finish` stop with an error.
+- **Review P2 findings not fixed here:** any reply closes a rule-lifting approval, "no" included (P2 1);
+  `goals finish` on a complete goal reruns the checks and can reopen phases, which the help does not say
+  (P2 2); the budget warning goes to a session that never touched the goal and misses one that did (P2 4);
+  `goals next` never names `assess kind` or `assess budget` (P2 5); a review can pass P4 that the accept
+  refuses, for an extra auto check that never ran (P2 6); checks trust the caller's PATH, so a fake `pytest`
+  in the worktree passes (P2 7); hashing an input has no time limit (P2 8); U+2800 and U+3164 print as
+  blanks in the approval prompt (P2 9); an unreadable `changed_files` entry crashes verify after all checks
+  ran, older than #92 (P2 10); usage lines with one message id now count once, so an existing
+  `GOALS_MAX_TOKENS` trips later and needs a release note (P2 12). P2 11 (the event table) is fixed.

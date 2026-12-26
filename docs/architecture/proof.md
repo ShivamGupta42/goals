@@ -133,6 +133,13 @@ verify).
   not proof of a person)**: a process can fake a terminal. The write checks, under
   the event log's lock, that the question and the sessions on record are still as
   they were when you were asked.
+- **Which yes counts.** One replay decides both approvals (`approval_on_record` in
+  `src/goals/runtime.py`). Only the latest question counts, on whatever phase: a
+  new question supersedes every earlier one, and so does the goal becoming
+  research again (for `change-kind`). The yes must cite a reply recorded after
+  that question and not used by an earlier yes. A waived or blocked record of the
+  question turns a yes into a no; a no never turns back into a yes. A change of
+  kind uses its yes up.
 - **Whole proof.** An accepted phase holding a check that failed or never ran, or
   with no passing review of its current proof (its checks were run again since),
   blocks the finish too (`unproven_acceptance` in `src/goals/gates.py`).
