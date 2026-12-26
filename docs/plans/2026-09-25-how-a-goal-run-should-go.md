@@ -1,14 +1,27 @@
 # How a goal run should go
 
-Status: decisions locked. Nothing here is implemented. An earlier draft of this
-file described a local model filter (Laya or SemIf) that scored every proposal.
-That draft is replaced by the decisions below.
+Status: decisions locked in September 2026. On 2026-12-26 part of this plan
+exists in Goals in another form, and the rest is not built: see "What exists
+today". An earlier draft of this file described a local model filter (Laya or
+SemIf) that scored every proposal. That draft is replaced by the decisions below.
 
 Goals already has a web page (`dashboard.html`), a phase loop that runs real
 checks, and two memory files under `~/.goals/user/`: notes from one goal, and
 standing rules that apply later only after you confirm them. This plan says
-when those pieces are used, and adds two things Goals does not have: a required
-opening talk, and a side panel in the terminal.
+when those pieces are used, and adds two things that Goals did not have in
+September 2026: a required opening talk, and a side panel in the terminal.
+
+## What exists today
+
+Checked against the code on 2026-12-26 (`main` at `9b32ce4`). The decisions in
+the sections below are unchanged from September.
+
+| Part | In Goals today | Not built |
+|---|---|---|
+| 1. Opening talk | The first phase records what hurts and what you want (`goals assess pain`, `goals assess want`). Nothing is built until its alignment checkpoint closes, and only your recorded reply closes it (`skills/goals-discovery/SKILL.md`). | The written in/out list. The picture choice. One yes that covers both. |
+| 2. Short and long jobs | `goals run` gives up on a phase after 3 failed reviews, and ends as stuck after 3 steps with no progress. | The split into short and long jobs. The two counts. The stop at the second time (see section 2). |
+| 3. Memory | A note becomes a standing rule only when you state it, confirm it after the goal, or promote a choice seen in two goals (`docs/GOAL_EXECUTION_MEMORY.md`). A new chat reads `HANDOFF.md`, which holds other items than the four below. | The four-item pack. A yes or no on each note at the end of a job. |
+| 4. The side panel | The web page (`goals view`). | The side panel. |
 
 ## 1. Opening talk
 
@@ -51,6 +64,11 @@ does not try a third time until you answer.
 The same mistake means the same check failed twice, or the same piece came
 back twice for the same reason.
 
+Open: the code has another number today. `goals run` gives up on a phase after
+3 failed reviews, and it does not ask you first. A goal that you run by hand
+has no such stop in code. This plan wants a stop at the second time, with a
+question to you, in both cases.
+
 ## 3. Memory
 
 A new chat that picks up a long job reads four things first:
@@ -83,7 +101,10 @@ The web page stays. It keeps the full story. The panel does not replace it.
 - A second chat with Goals inside the panel.
 - A separate plugin for Claude and another for Codex.
 - A keyword list that guesses whether a change is dangerous.
-- A file stamp that proves which bytes a passing check covered.
+- A file stamp that proves which bytes a passing check covered. Open: the
+  round-4 change (pull request #92, not merged on 2026-12-26) records a SHA-256
+  of each input that a check declares. If it merges, this line no longer holds
+  as written.
 - Designing the server or third-party connections during the opening talk.
 
 ## Done when

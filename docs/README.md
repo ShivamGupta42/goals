@@ -10,8 +10,9 @@ This directory holds deeper design notes and long-lived project context.
 - `GOAL_EXECUTION_MEMORY.md` - the private, hand-editable goal-execution memory
   (`~/.goals/user/`): situated observations vs. durable preferences, and how
   preferences steer the ask-vs-act gate.
-- `DECISION_FILTER_PLAN.md` - locked decisions for a goal run: opening talk,
-  short vs long jobs, memory, and a terminal side panel. Not implemented.
+- `plans/2026-09-25-how-a-goal-run-should-go.md` - locked decisions for a goal
+  run: opening talk, short vs long jobs, memory, and a terminal side panel.
+  Partly built; the file says which part.
 - `skill-evolution/README.md` - when repeated workflow friction should become a
   skill update.
 - `DOGFOOD_FINDINGS.md` - observations from using Goals on itself.
