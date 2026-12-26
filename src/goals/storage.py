@@ -4,6 +4,7 @@ import json
 import os
 import time
 import types
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -27,14 +28,18 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalArchitectureMap,
+    GoalBudget,
     GoalSnapshot,
     GoalStatus,
     JudgementRecord,
     PainPoint,
     PhaseCheckpoint,
     PhaseStatus,
+    Precondition,
+    PreconditionResult,
     ToolHealthCheck,
     ProblemBreakdown,
+    RerunResult,
     SourceClaim,
     SourceRecord,
     UserMessage,
@@ -43,6 +48,22 @@ from goals.models import (
 
 class GoalsError(RuntimeError):
     """Base error for user-facing Goals failures."""
+
+
+#: Env vars through which a host tells the agent's shell its session id.
+HOST_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID",)
+#: What marks an agent's shell: Claude Code's session id and `CLAUDECODE`, and the two
+#: names a Codex shell sets (found in the Codex CLI 0.180 binary).
+AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX")
+
+
+def host_stamp() -> str:
+    """The agent session this process runs in: its id, "agent" when only marked, or ""."""
+    for name in HOST_SESSION_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return "agent" if any(os.environ.get(name) for name in AGENT_SHELL_ENV) else ""
 
 
 _KNOWN_EVENT_TYPES = {member.value for member in EventType}
@@ -257,11 +278,19 @@ class EventStore:
                 ) from exc
         return events
 
-    def append(self, event: Event) -> None:
+    def append(
+        self, event: Event, *, guard: Callable[[list[Event]], None] | None = None
+    ) -> None:
+        """Add one event. ``guard`` is called with the log as it is, under the same lock as
+        the write, and raises to refuse: what it checked still holds when the event lands."""
         with lock_file(self.events_path):
             events = self.read_events()
             if any(existing.event_id == event.event_id for existing in events):
                 return
+            if guard is not None:
+                guard(events)
+            if not event.host_session:
+                event = event.model_copy(update={"host_session": host_stamp()})
             event = _with_causality(events, event)
             snapshot = derive_snapshot(events + [event])
             # Keep every existing line byte-for-byte. Re-serializing parsed events
@@ -337,8 +366,11 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 verification.ran_at = ""
                 verification.exit_code = None
                 verification.output_sha256 = ""
+                verification.input_sha256 = {}
+                verification.rerun_failed = False
             evidence.artifacts = []
             phase.evidence = evidence
+            phase.proof_revision = event.event_id
             phase.status = PhaseStatus.NEEDS_REVIEW
             snapshot.current_phase = phase.phase_id
             _mark_active_if_reopened(snapshot)
@@ -348,7 +380,10 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             phase.reviews.clear()
         elif event.event_type == EventType.PHASE_VERIFIED:
             phase = _phase(snapshot, payload["phase_id"])
+            if _proof_moved_on(phase, payload):
+                continue  # evidence recorded while the checks ran: these results are not its
             if phase.evidence is not None:
+                phase.proof_revision = event.event_id
                 executed = _results_by_id(payload.get("verifications", []))
                 for verification in phase.evidence.verifications:
                     result = executed.get(verification.verification_id)
@@ -359,6 +394,9 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                         verification.ran_at = result.get("ran_at", "")
                         verification.exit_code = result.get("exit_code")
                         verification.output_sha256 = result.get("output_sha256", "")
+                        verification.inputs = result.get("inputs", verification.inputs)
+                        verification.input_sha256 = result.get("input_sha256", {})
+                        verification.rerun_failed = False
                 phase.evidence.artifacts = [
                     EvidenceArtifact.model_validate(
                         _drop_unknown_fields(item, EvidenceArtifact)
@@ -375,9 +413,14 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             # inside nested models — so an older binary can replay an event a newer one
             # wrote with an added field (e.g. `findings`, or a new field inside a finding).
             # Matches the snapshot-level forward-compat stance above.
-            phase.reviews.append(
-                GateResult.model_validate(_drop_unknown_fields(payload["gate_result"], GateResult))
+            result = GateResult.model_validate(
+                _drop_unknown_fields(payload["gate_result"], GateResult)
             )
+            if result.verdict == GateVerdict.PASS and _proof_moved_on(
+                phase, payload["gate_result"]
+            ):
+                continue  # it judged evidence that has since been replaced: not a pass
+            phase.reviews.append(result)
             if phase.reviews[-1].verdict == GateVerdict.PASS and (
                 phase is snapshot.phases[0] or not _revision_open(snapshot)
             ):
@@ -415,7 +458,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
         elif event.event_type == EventType.PHASE_ACCEPTED:
             phase = _phase(snapshot, payload["phase_id"])
             first = snapshot.phases[0]
-            if phase.phase_id in unreviewed_since_revision:
+            if phase.phase_id in unreviewed_since_revision or _proof_moved_on(phase, payload):
                 continue
             if _revision_open(snapshot):
                 if phase is not first or phase_checkpoint_blockers(first):
@@ -487,6 +530,29 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 )
                 if not any(existing.claim == claim.claim for existing in snapshot.source_claims):
                     snapshot.source_claims.append(claim)
+        elif event.event_type == EventType.GOAL_KIND_RECORDED:
+            snapshot.kind = payload["kind"]
+            snapshot.kind_recorded = True
+        elif event.event_type == EventType.DECISION_AT_STAKE_RECORDED:
+            snapshot.decision_at_stake = payload["decision"]
+        elif event.event_type == EventType.BUDGET_RECORDED:
+            snapshot.budget = GoalBudget.model_validate(
+                _drop_unknown_fields(payload["budget"], GoalBudget)
+            )
+        elif event.event_type == EventType.PRECONDITION_RECORDED:
+            precondition = Precondition.model_validate(
+                _drop_unknown_fields(payload["precondition"], Precondition)
+            )
+            _upsert_by(snapshot.preconditions, precondition, "precondition_id")
+        elif event.event_type == EventType.PRECONDITIONS_CHECKED:
+            _phase(snapshot, payload["phase_id"]).precondition_results = [
+                PreconditionResult.model_validate(
+                    _drop_unknown_fields(item, PreconditionResult)
+                )
+                for item in payload["results"]
+            ]
+        elif event.event_type == EventType.CHECKS_RERUN:
+            _apply_rerun(snapshot, event)
         elif event.event_type == EventType.LEARNING_CAPTURED:
             snapshot.learnings.append(payload["learning"])
         elif event.event_type == EventType.TOOL_HEALTH_RECORDED:
@@ -501,6 +567,47 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 (phase.phase_id, checkpoint.checkpoint_id), 0
             )
     return result
+
+
+def _apply_rerun(snapshot: GoalSnapshot, event: Event) -> None:
+    """A check that fails when run again takes its phase's proof with it.
+
+    A pass changes nothing. A failure marks the check, so the phase is no longer accepted
+    and no earlier review of it counts; only verifying it again clears the mark.
+    """
+    ran_against = {phase.phase_id: phase.proof_revision for phase in snapshot.phases}
+    for item in event.payload.get("results", []):
+        result = RerunResult.model_validate(_drop_unknown_fields(item, RerunResult))
+        if result.passed:
+            continue
+        phase = _phase(snapshot, result.phase_id)
+        if phase.evidence is None or (
+            result.proof_revision and result.proof_revision != ran_against[phase.phase_id]
+        ):
+            continue  # evidence recorded while the checks ran: this result is not its
+        for verification in phase.evidence.verifications:
+            if verification.verification_id != result.verification_id:
+                continue
+            verification.passed = False
+            verification.rerun_failed = True
+            verification.exit_code = result.exit_code
+            verification.output_sha256 = result.output_sha256
+            verification.output_excerpt = ""
+            phase.proof_revision = event.event_id
+            phase.reviews.clear()
+            if phase.status == PhaseStatus.ACCEPTED:
+                phase.status = PhaseStatus.NEEDS_REVIEW
+                _mark_active_if_reopened(snapshot)
+                snapshot.current_phase = _next_pending_phase_id(snapshot)
+
+
+def _proof_moved_on(phase, written: dict) -> bool:
+    """True when ``written`` was worked out from evidence the phase no longer has.
+
+    A record from a Goals that did not say which evidence it used is taken as it is.
+    """
+    used = written.get("proof_revision")
+    return bool(used) and used != phase.proof_revision
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

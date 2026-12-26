@@ -1,13 +1,17 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-import hashlib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import math
 import os
+import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Literal
 
-from goals.checkpoints import phase_checkpoint_blockers
+from goals.checkpoints import asks_the_user, phase_checkpoint_blockers
 from goals.git_ops import (
     DEFAULT_BRANCHES,
     NO_CARRY_OVER,
@@ -23,11 +27,25 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    APPROVAL_ROUTE,
+    CHANGE_KIND_CHECKPOINT,
+    IN_RUN_ENV,
+    NOT_RECHECKED_CHECKPOINT,
+    TERMINAL_CONFIRMATION,
+    SkippedCheck,
     auto_check_proves,
+    check_names,
     empty_check_note,
+    goal_findings,
+    goal_notes,
+    goal_rules_apply,
+    precondition_findings,
     proof_targets,
+    rerun_findings,
     review_phase,
     revision_blocks,
+    stale_proof,
+    state_check_note,
     unattended_confirmation_blocks,
     unattended_run,
 )
@@ -40,9 +58,21 @@ from goals.models import (
     GateVerdict,
     GoalSnapshot,
     Phase,
+    PhaseStatus,
+    PreconditionResult,
+    RerunResult,
     WorktreeLease,
     utc_now,
 )
+from goals.proof_inputs import (
+    file_sha256,
+    goals_record_refusal,
+    input_hashes,
+    reads_goal_state,
+    resolve_input,
+    text_sha256,
+)
+from goals.runner.lock import RUNS_FOLDER, LockError, held_by_a_live_run, hold_lock
 from goals.storage import (
     EventStore,
     GoalsError,
@@ -57,6 +87,50 @@ from goals.storage import (
 #: falls back to the default so a typo can never disable the cap.
 MAX_PHASE_ATTEMPTS_ENV = "GOALS_MAX_PHASE_ATTEMPTS"
 DEFAULT_MAX_PHASE_ATTEMPTS = 3
+
+
+#: How long one check or precondition command may run.
+CHECK_TIMEOUT_SECONDS = 120
+
+#: Why a precondition can't run where there is no bash.
+NO_BASH = (
+    "Goals runs a goal's preconditions under bash with pipefail set, so that a pipe fails "
+    "when any part of it fails, and no `bash` was found on PATH."
+)
+
+#: Set in the environment of every command the engine runs (a check, a precondition, a
+#: rerun). The Goals commands that run checks refuse while it is set: run inside a check,
+#: they would start the same checks again inside themselves.
+IN_CHECK_ENV = "GOALS_IN_CHECK"
+
+#: How long one rerun of a goal's recorded checks may take in all. A check it does not
+#: reach is "not rechecked", which blocks finishing. The variable may only raise the cap:
+#: a lower value would choose which checks are skipped (0 skips them all), so it is ignored.
+RERUN_CAP_ENV = "GOALS_RERUN_CAP_SECONDS"
+DEFAULT_RERUN_CAP_SECONDS = 600.0
+
+
+def refuse_inside_a_check(command: str) -> None:
+    """Raise when this process is a command the engine started as a check or precondition."""
+    if os.environ.get(IN_CHECK_ENV):
+        raise GoalsError(
+            f"`{command}` can't run inside a check or precondition that Goals runs "
+            f"({IN_CHECK_ENV} is set): it would run the checks again inside themselves. "
+            "Run it from your own shell, not from a check."
+        )
+
+
+def in_a_run(snapshot: GoalSnapshot) -> bool:
+    """Whether this command is a step of a live `goals run` on this goal.
+
+    The mark in the environment proves nothing by itself (any shell can set it), so the
+    run's own lock must also be held by a live process on this machine. The mark only
+    narrows that: without it, another shell is held to the goal's rules while a run works.
+    """
+    if not os.environ.get(IN_RUN_ENV):
+        return False
+    goal_dir = Path(snapshot.topology.worktree_path) / ".agent-workflow" / "goals"
+    return held_by_a_live_run(goal_dir / snapshot.goal_id / RUNS_FOLDER)
 
 
 def resolve_max_phase_attempts() -> int:
@@ -174,6 +248,7 @@ def create_goal(
     phases: list[Phase] | None = None,
     definition_of_done: list[str] | None = None,
     allow_untracked: bool = False,
+    budget_required: bool = False,
 ) -> GoalSnapshot:
     base = _ensure_repo(cwd, new_project) if new_project is not None else cwd
     plan = resolve_workspace(base, requested=workspace, new_project_created=new_project is not None)
@@ -221,6 +296,7 @@ def create_goal(
             "Evidence exists for completed work.",
         ],
         autonomy=autonomy,  # type: ignore[arg-type]
+        budget_required=budget_required,
         topology=lease,
         phases=[phase.model_copy(deep=True) for phase in phases]
         if phases is not None
@@ -316,10 +392,12 @@ def load_active_snapshot(cwd: Path) -> GoalSnapshot:
     return EventStore(active_goal_dir(cwd)).snapshot()
 
 
-def append_event(cwd: Path, event: Event) -> GoalSnapshot:
+def append_event(
+    cwd: Path, event: Event, *, guard: Callable[[list[Event]], None] | None = None
+) -> GoalSnapshot:
     goal_dir = active_goal_dir(cwd)
     store = EventStore(goal_dir)
-    store.append(event)
+    store.append(event, guard=guard)
     snapshot = store.snapshot()
     _refresh_portable_export(snapshot)
     _refresh_discovery_notes(snapshot, goal_dir)
@@ -359,53 +437,127 @@ def _refresh_portable_export(snapshot: GoalSnapshot) -> None:
 
 
 def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"]) -> GoalSnapshot:
+    """Start or accept a phase. One accept runs at a time, so that "does this one finish the
+    goal?" and the rerun it then owes still hold when the accept is written: the goal is
+    never on record as complete without that rerun, whatever stops the command."""
+    if action != "accept":
+        return _transition_phase(cwd, phase_id, action)
+    refuse_inside_a_check(f"goals phase accept {phase_id}")
+    try:
+        with hold_lock(active_goal_dir(cwd) / "accept", started_at=utc_now()):
+            return _transition_phase(cwd, phase_id, action)
+    except LockError as exc:
+        raise GoalsError(
+            f"Another accept of this goal is running. Try again when it is done. ({exc})"
+        ) from exc
+
+
+def _transition_phase(
+    cwd: Path, phase_id: str, action: Literal["start", "accept"]
+) -> GoalSnapshot:
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
+    guard = None
     if action == "start":
         event_type = EventType.PHASE_STARTED
     elif action == "accept":
-        blocked = revision_blocks(snapshot, phase_id)
-        if blocked:
-            raise GoalsError(blocked)
-        checkpoint_issues = phase_checkpoint_blockers(phase)
-        if checkpoint_issues:
-            raise GoalsError(
-                "Required checkpoint must pass or be waived before acceptance: "
-                + "; ".join(checkpoint_issues)
-            )
-        if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
-            raise GoalsError(
-                f"Latest phase review must pass before accepting {phase_id}. "
-                f"Record evidence, then run `goals phase review {phase_id}` and fix "
-                "any findings first."
-            )
-        # Something to prove may have been bound to this phase after that review
-        # passed (a desired property or load-bearing assumption): it needs its own
-        # executed check before the phase counts as done.
-        load_bearing, desired = proof_targets(snapshot, phase_id)
-        verifications = phase.evidence.verifications if phase.evidence is not None else []
-        unproven = [
-            target_id
-            for target_id, _ in [*load_bearing, *desired]
-            if not any(auto_check_proves(v, target_id, unattended_run()) for v in verifications)
-        ]
-        if unproven:
-            raise GoalsError(
-                f"{phase_id}'s last review passed before {', '.join(unproven)} had to be proven "
-                "here. Add an automated check covering each, run "
-                f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
-                + (empty_check_note(verifications) if unattended_run() else "")
-            )
-        if unattended_run():
-            unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
-            if unconfirmed:
-                raise GoalsError(unconfirmed)
+        _refuse_accept(snapshot, phase)
+        if all(p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase):
+            # This accept would finish the goal: its rerun runs the recorded checks and the
+            # goal's preconditions again. It can take minutes, so what is on record after it
+            # is judged again, and the write is refused if anything is recorded after that.
+            last = snapshot.phases[-1].phase_id
+            rerun = rerun_checks(cwd, also=phase_id, preconditions_for=last)
+            snapshot = load_active_snapshot(cwd)
+            phase = _find_phase(snapshot, phase_id)
+            _refuse_finishing(cwd, snapshot, phase_id, rerun)
+            _refuse_accept(snapshot, phase)
+            guard = _nothing_recorded_since(snapshot.event_count, phase_id)
         event_type = EventType.PHASE_ACCEPTED
     else:
         raise GoalsError(f"Unsupported phase transition: {action}")
-    return append_event(
-        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload={"phase_id": phase_id})
+    payload = {"phase_id": phase_id}
+    if action == "accept":
+        payload["proof_revision"] = phase.proof_revision
+    updated = append_event(
+        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload), guard=guard
     )
+    if action == "accept" and _find_phase(updated, phase_id).proof_revision != phase.proof_revision:
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while it was being accepted, so it is not accepted. "
+            f"Run `goals phase verify {phase_id}` and `goals phase review {phase_id}` again."
+        )
+    return updated
+
+
+def _refuse_accept(snapshot: GoalSnapshot, phase: Phase) -> None:
+    """Raise when ``phase`` can't be accepted on what ``snapshot`` holds."""
+    phase_id = phase.phase_id
+    blocked = revision_blocks(snapshot, phase_id)
+    if blocked:
+        raise GoalsError(blocked)
+    checkpoint_issues = phase_checkpoint_blockers(phase)
+    if checkpoint_issues:
+        raise GoalsError(
+            "Required checkpoint must pass or be waived before acceptance: "
+            + "; ".join(checkpoint_issues)
+        )
+    if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
+        raise GoalsError(
+            f"Latest phase review must pass before accepting {phase_id}. "
+            f"Record evidence, then run `goals phase review {phase_id}` and fix "
+            "any findings first."
+        )
+    # Something to prove may have been bound to this phase after that review
+    # passed (a desired property or load-bearing assumption): it needs its own
+    # executed check before the phase counts as done.
+    load_bearing, desired = proof_targets(snapshot, phase_id)
+    verifications = phase.evidence.verifications if phase.evidence is not None else []
+    unproven = [
+        target_id
+        for target_id, _ in [*load_bearing, *desired]
+        if not any(auto_check_proves(v, target_id, unattended_run()) for v in verifications)
+    ]
+    if unproven:
+        raise GoalsError(
+            f"{phase_id}'s last review passed before {', '.join(unproven)} had to be proven "
+            "here. Add an automated check covering each, run "
+            f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
+            + (empty_check_note(verifications) if unattended_run() else "")
+            + state_check_note(verifications)
+        )
+    # The same holds for what the goal itself needs, and for a check's inputs.
+    lacking = goal_findings(
+        snapshot,
+        phase_id,
+        phase.precondition_results,
+        in_run=in_a_run(snapshot),
+    )
+    lacking += stale_proof(phase, Path(snapshot.topology.worktree_path))
+    if lacking:
+        raise GoalsError(
+            f"{phase_id} can't be accepted on its last review. "
+            + " ".join(finding.message for finding in lacking)
+            + f" Then run `goals phase review {phase_id}` again."
+        )
+    if unattended_run():
+        unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
+        if unconfirmed:
+            raise GoalsError(unconfirmed)
+
+
+def _nothing_recorded_since(seen: int, phase_id: str) -> Callable[[list[Event]], None]:
+    """A guard for the finishing accept's write: refuse it when anything but a user's
+    message was recorded after the accept last judged the goal (``seen`` events)."""
+
+    def guard(events: list[Event]) -> None:
+        if any(e.event_type != EventType.USER_MESSAGE_RECORDED for e in events[seen:]):
+            raise GoalsError(
+                f"The goal changed while {phase_id} was being accepted, so it is not accepted. "
+                f"Run `goals phase accept {phase_id}` again."
+            )
+
+    return guard
 
 
 def claim_worktree(cwd: Path) -> WorktreeLease:
@@ -431,14 +583,34 @@ def claim_worktree(cwd: Path) -> WorktreeLease:
 
 
 def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> GateResult:
+    refuse_inside_a_check(f"goals phase review {phase_id}")
     if max_attempts is None:
         max_attempts = resolve_max_phase_attempts()
-    snapshot = load_active_snapshot(cwd)
-    phase = _find_phase(snapshot, phase_id)
-    blocked = revision_blocks(snapshot, phase_id)
-    if blocked:
-        raise GoalsError(blocked)
+    snapshot, phase = _reviewable(cwd, phase_id)
+    checked: list[PreconditionResult] = []
+    if goal_rules_apply(snapshot, phase_id):
+        checked = _check_preconditions(cwd, snapshot, phase_id)
+    rerun = None
+    if phase_id == snapshot.phases[-1].phase_id:
+        rerun = rerun_checks(cwd, also=phase_id)
+    # A command can run for minutes: judge what is on record now, not before it ran.
+    snapshot, phase = _reviewable(cwd, phase_id)
     attempt = _failed_review_count(cwd, phase_id) + 1
+    goal = goal_findings(snapshot, phase_id, checked, in_run=in_a_run(snapshot))
+    notes = []
+    if goal_rules_apply(snapshot, phase_id):
+        notes = goal_notes(snapshot) + replaced_precondition_notes(cwd)
+    if rerun is not None:
+        agreed = accepted_unrechecked(cwd, snapshot)
+        goal += rerun_findings(
+            snapshot,
+            rerun.not_rechecked,
+            agreed,
+            reviewing=phase_id,
+            refused=rerun.refused,
+            worktree=Path(snapshot.topology.worktree_path),
+        )
+        notes += rerun_notes(rerun, agreed)
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
         phase,
@@ -447,8 +619,12 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
         attempt=attempt,
         max_attempts=max_attempts,
         unattended=unattended_run(),
+        worktree=Path(snapshot.topology.worktree_path),
+        goal=goal,
+        notes=notes,
     )
-    append_event(
+    result.proof_revision = phase.proof_revision
+    updated = append_event(
         cwd,
         Event(
             goal_id=snapshot.goal_id,
@@ -456,7 +632,25 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
             payload={"phase_id": phase_id, "gate_result": result.model_dump()},
         ),
     )
+    if (
+        result.verdict == GateVerdict.PASS
+        and _find_phase(updated, phase_id).proof_revision != result.proof_revision
+    ):
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while it was being reviewed, so this pass does not "
+            f"count. Run `goals phase review {phase_id}` again."
+        )
     return result
+
+
+def _reviewable(cwd: Path, phase_id: str) -> tuple[GoalSnapshot, Phase]:
+    """The goal as it is on record now, refusing a phase that can't be reviewed."""
+    snapshot = load_active_snapshot(cwd)
+    phase = _find_phase(snapshot, phase_id)
+    blocked = revision_blocks(snapshot, phase_id)
+    if blocked:
+        raise GoalsError(blocked)
+    return snapshot, phase
 
 
 def _failed_review_count(cwd: Path, phase_id: str) -> int:
@@ -533,7 +727,21 @@ _UV_VALUES = set(
 
 
 class _BodyLine(str):
-    """A line of a here-document: a command only if a shell reads the body."""
+    """A line of a here-document: a command only if a shell reads the body. ``source`` is
+    the body as written, quotes and all, for ``_BASH_FORM``."""
+
+    source = ""
+
+
+#: What bash reads otherwise than sh, found anywhere in a here-document body a shell runs.
+#: Quotes are not followed there, so this errs toward refusing.
+_BASH_FORM = re.compile(
+    r"""\$['"]|[<>]\(|\|&|&>|;;?&|[$<>&|;]\\\n|\{[^\n]*?(?:,|\.\.)"""
+    r"""|(?:^|[;&|(]\s*)(?:coproc|\[\[|function|builtin|select)(?=\s)|\w\s*\(\s*\)""",
+    re.MULTILINE,
+)
+#: Command words bash reads otherwise than sh, or that hide the command they run.
+_BASH_WORDS = {"coproc", "[[", "function", "builtin", "select"}
 
 
 def _commands_in(
@@ -569,6 +777,8 @@ def _commands_in(
             close = text.index("'", at + 1) + 1
             command += text[at:close]
             at = close
+        elif two in ("$'", '$"') and not quoted and not in_quotes and end != "<<":
+            raise ValueError(f"bash reads {two}...' otherwise than sh")
         elif two == "$(":
             inner, at = _commands_in(text, at + 2, ")")
             commands += inner
@@ -597,6 +807,16 @@ def _commands_in(
         elif end in ("}", "<<") and char != end:
             command += char
             at += 1
+        elif at >= shifts_until and (
+            two in ("<(", ">(", "|&", "&>") or text.startswith((";&", ";;&"), at)
+        ):
+            raise ValueError(f"bash reads {two} otherwise than sh")
+        elif char == "(" and at >= shifts_until and command.strip() and re.match(
+            r"\(\s*\)", text[at:]
+        ):
+            raise ValueError("a function definition hides the commands it runs")
+        elif char == "{" and _brace_expansion_at(text, at):
+            raise ValueError("bash reads a word like {a,b} or {1..3} as several words")
         elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
             # `2>&1` and `>|log` are redirects: no cut
             command += char
@@ -646,6 +866,38 @@ def _commands_in(
     if quoted or waiting or end not in ("", "<<"):
         raise ValueError("a quote, a substitution or a here-document is not closed")
     return [*commands, command], at
+
+
+def _brace_expansion_at(text: str, at: int) -> bool:
+    """Whether the ``{`` at ``at``, outside quotes, starts what bash expands into several
+    words: a ``,`` or ``..`` outside quotes before its ``}``, in the same word. A
+    substitution inside counts too, since it can hold either."""
+    depth, quote, i = 0, "", at
+    while i < len(text):
+        char = text[i]
+        if quote:
+            if char == quote:
+                quote = ""
+            elif char == "\\" and quote == '"':
+                i += 1
+        elif char == "\\":
+            i += 1
+        elif char in "'\"":
+            quote = char
+        elif depth and (char == "`" or text.startswith(("$(", "${"), i)):
+            return True
+        elif char.isspace() or char in ";&|<>()":
+            return False
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if not depth:
+                return False
+        elif char == "," or text.startswith("..", i):
+            return True
+        i += 1
+    return False
 
 
 def _arithmetic_end(text: str, at: int) -> int:
@@ -699,7 +951,10 @@ def _in_here_document(
     commands: list[str] = []
     for version in {body, joined}:
         plain = re.sub(r"""['"\\]""", "_", version)  # no quotes: `"git` is not `git`
-        commands += map(_BodyLine, re.split(r"[;\n]|(?<![<>])[&|]", plain))
+        for piece in re.split(r"[;\n]|(?<![<>])[&|]", plain):
+            line = _BodyLine(piece)
+            line.source = version
+            commands.append(line)
     words = _plain_command(_words(command))
     if words and words[0] in _SHELLS and _inline_script(words) is None:
         script = body if literal else re.sub(r"\\([\\$`])", r"\1", body)
@@ -790,13 +1045,22 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
 
     from goals import run_command  # it imports this module
 
+    if "\\\n" in command:  # also in a script a shell is given, once it is dequoted
+        raise ValueError("a backslash-newline joins lines")
     rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
     prefixes = [rule[1] for rule in rules if rule]
     pieces = _commands_in(command)[0]
     judged = [_plain_command(_words(p)) for p in pieces if not isinstance(p, _BodyLine)]
     if shell_around or any(w and w[0] in _SHELLS | {"eval", "source", "."} for w in judged):
+        bodies = {p.source for p in pieces if isinstance(p, _BodyLine)}
+        if any(_BASH_FORM.search(body) for body in bodies):
+            raise ValueError("a here-document a shell runs holds what bash reads otherwise")
         judged += [_plain_command(_words(p)) for p in pieces if isinstance(p, _BodyLine)]
     for words in judged:
+        if words[:1] and words[0] in _BASH_WORDS:
+            raise ValueError(f"{words[0]} is read otherwise by bash than by this screen")
+        if words[1:2] == ["()"] or words[1:3] == ["(", ")"]:
+            raise ValueError("a function definition hides the commands it runs")
         script = _inline_script(words) if words and words[0] in _SHELLS else None
         refused = _refused_prefix(script, shell_around=True) if script else None
         if refused:
@@ -807,29 +1071,54 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
     return None
 
 
-def _run_check(command: str, cwd: Path, timeout: int):
+def check_refusal(command: str) -> str:
+    """Why an unattended run refuses to run this command, or "" when it may run it.
+
+    A backslash-newline anywhere is refused before anything is read: a shell joins the
+    lines, so it can make one form out of two halves the screen judges apart, and a
+    recorded check never needs one (one line works).
+    """
+    if not unattended_run():
+        return ""
+    unreadable = (
+        "refused: the command cannot be read, so it cannot be held to the refused list "
+        "in an unattended run"
+    )
+    if "\\\n" in command:
+        return f"{unreadable} (it has a backslash-newline: write the check on one line)"
+    try:
+        refused = _refused_prefix(command)
+    except (ValueError, RecursionError):
+        return unreadable
+    return f"refused: {refused} is not allowed in an unattended run" if refused else ""
+
+
+def _run_check(command: str, cwd: Path, timeout: int, *, pipefail: bool = False):
     """``subprocess.run`` for one check, but a timeout or an interrupt stops its whole tree.
 
     Killing the shell alone would leave what it started running. The check stays in
     the caller's process group, because an unattended run stops a session by its group.
-    POSIX only; elsewhere just the one process is killed.
+    POSIX only; elsewhere just the one process is killed. With ``pipefail`` the command
+    runs under ``bash -o pipefail``, so a pipe fails when any part of it fails; without
+    bash it is not run (``_CheckRefused``).
     """
     import subprocess
 
-    try:
-        refused = _refused_prefix(command) if unattended_run() else None
-    except (ValueError, RecursionError):
-        raise _CheckRefused(
-            "refused: the command cannot be read, so it cannot be held to the refused list "
-            "in an unattended run"
-        ) from None
-    if refused:
-        raise _CheckRefused(f"refused: {refused} is not allowed in an unattended run")
-    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace"}
+    refusal = check_refusal(command)
+    if refusal:
+        raise _CheckRefused(refusal)
+    args: str | list[str] = command
+    if pipefail:
+        bash = shutil.which("bash")
+        if bash is None:
+            raise _CheckRefused(f"could not run: {NO_BASH}")
+        args = [bash, "-o", "pipefail", "-c", command]
+    env = {**os.environ, IN_CHECK_ENV: "1"}  # see refuse_inside_a_check
+    options = {"shell": not pipefail, "cwd": cwd, "text": True, "errors": "replace", "env": env}
     if os.name != "posix":
-        return subprocess.run(command, capture_output=True, timeout=timeout, **options)
+        return subprocess.run(args, capture_output=True, timeout=timeout, **options)
     pipe = subprocess.PIPE
-    with subprocess.Popen(command, stdout=pipe, stderr=pipe, **options) as proc:
+    with subprocess.Popen(args, stdout=pipe, stderr=pipe, **options) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except BaseException:
@@ -913,7 +1202,53 @@ def _process_tree(root: int) -> list[int]:
     return tree
 
 
-def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
+def run_check(
+    command: str, cwd: Path, timeout: int | None = None, *, pipefail: bool = False
+) -> dict:
+    """Run one command in ``cwd`` and report what really happened.
+
+    The one way the engine proves anything: ``ran``/``passed`` come from the exit code,
+    with the tail of the output and a hash of all of it. Used for phase verifications,
+    for a goal's preconditions and for the rerun of recorded checks. It runs through
+    ``_run_check``, so an unattended run refuses what it must not run (that command did
+    not run and did not pass, and the refusal is its output), a timeout stops the whole
+    process tree, and output that is not valid text can't crash it. ``pipefail`` (for
+    preconditions) runs it under ``bash -o pipefail``.
+    """
+    timeout = CHECK_TIMEOUT_SECONDS if timeout is None else timeout
+    try:
+        proc = _run_check(command, cwd, timeout, pipefail=pipefail)
+        ran, passed = True, proc.returncode == 0
+        full_output = proc.stdout + proc.stderr
+        output = full_output.strip()[-600:]
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        ran, passed, output = True, False, f"timed out after {timeout}s"
+        full_output = output
+        exit_code = None
+    except _CheckRefused as exc:
+        ran, passed, output = False, False, str(exc)
+        full_output = output
+        exit_code = None
+    except OSError as exc:
+        # The command never started (e.g. missing/moved worktree): it did not
+        # run, so it cannot count as an executed check.
+        ran, passed, output = False, False, f"could not run: {exc}"
+        full_output = output
+        exit_code = None
+    return {
+        "ran": ran,
+        "passed": passed,
+        "output_excerpt": output,
+        "ran_at": utc_now(),
+        "exit_code": exit_code,
+        "output_sha256": text_sha256(full_output),
+    }
+
+
+def verify_phase(
+    cwd: Path, phase_id: str, *, timeout: int | None = None, inputs: Sequence[str] = ()
+) -> list[dict]:
     """Run the phase's automated verifications and record the real results.
 
     This is what makes trust un-fakeable: the *engine* runs each ``auto``
@@ -921,9 +1256,12 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     actual exit code. The agent cannot assert a pass — it can only declare a
     command, which this executes. Commands run in the worktree; route anything
     networked or destructive through the permission policy before relying on it.
-    """
-    import subprocess
 
+    ``inputs`` are files every check of this run reads, on top of those each check
+    declares. Their hashes are taken before the check runs, and they stay with the
+    check, so a later run hashes them again.
+    """
+    refuse_inside_a_check(f"goals phase verify {phase_id}")
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
     if phase.evidence is None:
@@ -942,53 +1280,498 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
             f"{phase_id} has no automated verifications to run. Add at least one "
             "`auto` verification with a runnable command, then verify."
         )
+    # Those the checks declare too: evidence can have been recorded before this was refused.
+    for raw in [*inputs, *(path for v in auto for path in v.inputs)]:
+        refusal = goals_record_refusal(worktree, raw)
+        if refusal:
+            raise GoalsError(refusal)
+    for raw in inputs:
+        _, why = resolve_input(worktree, raw)
+        if why:
+            raise GoalsError(
+                f"--input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
+            )
     results: list[dict] = []
     for v in auto:
-        try:
-            proc = _run_check(v.command, worktree, timeout)
-            ran, passed = True, proc.returncode == 0
-            full_output = proc.stdout + proc.stderr
-            output = full_output.strip()[-600:]
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            ran, passed, output = True, False, f"timed out after {timeout}s"
-            full_output = output
-            exit_code = None
-        except _CheckRefused as exc:
-            ran, passed, output = False, False, str(exc)
-            full_output = output
-            exit_code = None
-        except OSError as exc:
-            # The command never started (e.g. missing/moved worktree): it did not
-            # run, so it cannot count as an executed check.
-            ran, passed, output = False, False, f"could not run: {exc}"
-            full_output = output
-            exit_code = None
+        paths = list(dict.fromkeys([*v.inputs, *inputs]))
+        hashes = input_hashes(worktree, paths)
         results.append(
             {
                 "verification_id": v.verification_id,
-                "ran": ran,
-                "passed": passed,
-                "output_excerpt": output,
-                "ran_at": utc_now(),
-                "exit_code": exit_code,
-                "output_sha256": _text_sha256(full_output),
+                **run_check(v.command, worktree, timeout),
+                "inputs": paths,
+                "input_sha256": hashes,
             }
         )
     artifacts = _hash_evidence_artifacts(worktree, phase.evidence)
+    event = Event(
+        goal_id=snapshot.goal_id,
+        event_type=EventType.PHASE_VERIFIED,
+        payload={
+            "phase_id": phase_id,
+            "proof_revision": phase.proof_revision,
+            "verifications": results,
+            "artifacts": [artifact.model_dump() for artifact in artifacts],
+        },
+    )
+    updated = append_event(cwd, event)
+    if _find_phase(updated, phase_id).proof_revision != event.event_id:
+        raise GoalsError(
+            f"{phase_id}'s evidence changed while the checks ran, so their results were not "
+            f"recorded. Run `goals phase verify {phase_id}` again."
+        )
+    return results
+
+
+def _check_preconditions(
+    cwd: Path, snapshot: GoalSnapshot, phase_id: str
+) -> list[PreconditionResult]:
+    """Run the goal's preconditions and record what each one's exit code said.
+
+    Each runs under ``bash -o pipefail``, so a pipe fails when any part of it fails; write
+    one that cuts no part short (`head -1 data.csv`, `test -s data.csv`), see
+    ``goals.gates.SIGPIPE_EXIT``. Without bash nothing is run or recorded: the command that
+    asked stops here.
+    """
+    if not snapshot.preconditions:
+        return []
+    if shutil.which("bash") is None:
+        raise GoalsError(f"{NO_BASH} Install bash or put it on PATH, then run this again.")
+    worktree = Path(snapshot.topology.worktree_path)
+    results = []
+    for precondition in snapshot.preconditions:
+        run = run_check(precondition.command, worktree, pipefail=True)
+        results.append(
+            PreconditionResult(
+                precondition_id=precondition.precondition_id,
+                command_sha256=text_sha256(precondition.command),
+                passed=run["passed"],
+                exit_code=run["exit_code"],
+                output_sha256=run["output_sha256"],
+            )
+        )
     append_event(
         cwd,
         Event(
             goal_id=snapshot.goal_id,
-            event_type=EventType.PHASE_VERIFIED,
-            payload={
-                "phase_id": phase_id,
-                "verifications": results,
-                "artifacts": [artifact.model_dump() for artifact in artifacts],
-            },
+            event_type=EventType.PRECONDITIONS_CHECKED,
+            payload={"phase_id": phase_id, "results": [r.model_dump() for r in results]},
         ),
     )
     return results
+
+
+@dataclass(frozen=True)
+class RerunReport:
+    """One pass over a goal's recorded checks."""
+
+    results: list[RerunResult]
+    not_rechecked: list[SkippedCheck]  # the pass's time cap was reached first, or `refused`
+    state_checks: list[SkippedCheck]  # they only ask Goals about the goal: never run again
+    # Not run because an unattended run refuses their commands (also in `not_rechecked`):
+    # a refusal says nothing about the check, so it is neither a pass nor a failure.
+    refused: list[SkippedCheck] = field(default_factory=list)
+    cap_seconds: float = 0.0  # the time cap this pass ran under
+    cap_warning: str = ""  # why GOALS_RERUN_CAP_SECONDS was ignored, if it was
+
+    @property
+    def failed(self) -> list[tuple[str, str]]:
+        return [(r.phase_id, r.verification_id) for r in self.results if not r.passed]
+
+
+def resolve_rerun_cap() -> tuple[float, str]:
+    """The time cap of one rerun, and a warning when ``GOALS_RERUN_CAP_SECONDS`` was ignored.
+
+    The variable may only raise the cap; a lower value, or one that is not a number, is
+    ignored (see ``RERUN_CAP_ENV``).
+    """
+    default = DEFAULT_RERUN_CAP_SECONDS
+    raw = os.environ.get(RERUN_CAP_ENV, "").strip()
+    if not raw:
+        return default, ""
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if math.isfinite(value) and value >= default:
+        return value, ""
+    return default, (
+        f"Warning: {RERUN_CAP_ENV}={' '.join(raw.split())[:40]} was ignored: it can only "
+        f"raise the rerun's time cap above {default:g} s, so the rerun used {default:g} s."
+    )
+
+
+def rerun_checks(cwd: Path, *, also: str = "", preconditions_for: str = "") -> RerunReport:
+    """Run again every passing check of every accepted phase, and record what happened.
+
+    This needs nothing from the agent: a check that passed once and fails now takes the
+    phase's proof with it, whether or not anyone declared the file that changed. ``also``
+    names a phase that is not accepted yet (the one being reviewed or accepted).
+    ``preconditions_for`` names a phase to run the goal's preconditions for in the same
+    pass, and record them on (the finishing accept and `goals finish` use the last phase).
+
+    One pass at a time per goal, so a check that itself asks for a rerun can't recurse.
+    """
+    goal_dir = active_goal_dir(cwd)
+    try:
+        with hold_lock(goal_dir / "rerun", started_at=utc_now()):
+            report = _rerun_checks(cwd, also)
+            if preconditions_for:
+                _check_preconditions(cwd, load_active_snapshot(cwd), preconditions_for)
+            return report
+    except LockError as exc:
+        raise GoalsError(f"A rerun of this goal's checks is already running: {exc}") from exc
+
+
+def _rerun_checks(cwd: Path, also: str) -> RerunReport:
+    snapshot = load_active_snapshot(cwd)
+    worktree = Path(snapshot.topology.worktree_path)
+    (cap, cap_warning), started = resolve_rerun_cap(), time.monotonic()
+    outcomes: dict[str, dict | None] = {}  # each command runs once; None: the cap cut it
+    report = RerunReport([], [], [], cap_seconds=cap, cap_warning=cap_warning)
+    for phase in snapshot.phases:
+        if phase.evidence is None or (
+            phase.status != PhaseStatus.ACCEPTED and phase.phase_id != also
+        ):
+            continue
+        for v in phase.evidence.verifications:
+            if v.kind != "auto" or not v.command.strip() or not (v.ran and v.passed):
+                continue
+            check = SkippedCheck(
+                phase.phase_id, v.verification_id, phase.proof_revision, text_sha256(v.command)
+            )
+            if reads_goal_state(v.command):
+                report.state_checks.append(check)
+                continue
+            if check_refusal(v.command):
+                report.not_rechecked.append(check)
+                report.refused.append(check)
+                continue
+            if v.command not in outcomes:
+                left = cap - (time.monotonic() - started)
+                outcomes[v.command] = _run_within(v.command, worktree, left)
+            run = outcomes[v.command]
+            if run is None:
+                report.not_rechecked.append(check)
+                continue
+            report.results.append(
+                RerunResult(
+                    phase_id=phase.phase_id,
+                    proof_revision=phase.proof_revision,
+                    verification_id=v.verification_id,
+                    passed=run["passed"],
+                    exit_code=run["exit_code"],
+                    output_sha256=run["output_sha256"],
+                )
+            )
+    if report.results or report.not_rechecked or report.state_checks:
+        append_event(
+            cwd,
+            Event(
+                goal_id=snapshot.goal_id,
+                event_type=EventType.CHECKS_RERUN,
+                payload={
+                    "results": [r.model_dump() for r in report.results],
+                    "not_rechecked": [check._asdict() for check in report.not_rechecked],
+                    "state_checks": [check._asdict() for check in report.state_checks],
+                    "refused": [check._asdict() for check in report.refused],
+                    "cap_seconds": cap,
+                },
+            ),
+        )
+    return report
+
+
+def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | None:
+    """``run_check`` inside what is left of the pass, or None when that was not enough."""
+    if seconds_left <= 0:
+        return None
+    timeout = min(CHECK_TIMEOUT_SECONDS, seconds_left)
+    run = run_check(command, worktree, timeout)
+    if run["ran"] and run["exit_code"] is None and timeout < CHECK_TIMEOUT_SECONDS:
+        return None  # stopped by the pass's cap, not by its own timeout: not a failure
+    return run
+
+
+@dataclass(frozen=True)
+class Approval:
+    """Where the latest question of a rule-lifting checkpoint stands (``approval_on_record``)."""
+
+    asked_at: str = ""  # the current question, or "" when there is none to answer
+    answer: str = ""  # "yes", "no", or "" while it waits
+    verified: bool = False  # a yes on the user's recorded reply, not a terminal yes
+    consumed: bool = False  # a change of kind already used this yes
+
+
+_DENIALS = {"waived", "blocked"}
+
+
+def approval_on_record(
+    events: Sequence[Event], checkpoint_id: str, *, phase_id: str = ""
+) -> Approval:
+    """The one replay of a rule-lifting approval (``change-kind``, ``not-rechecked``).
+
+    In log order. A question is a record that asks the user (``asks_the_user``: not
+    closed, and needs_user or an asked_at) whose (phase, asked_at) was never seen: it
+    becomes the current question with no answer, and every earlier one is superseded for
+    good; for change-kind, so is the current one when the goal becomes research again. A
+    record about a superseded question is ignored. For the current question (same phase,
+    and its asked_at or none) the answer only moves toward no: the first passed record
+    decides while there is no answer, yes only on a user reply recorded after the question
+    first appeared and not used by an earlier yes, or (never in an unattended run) with
+    ``--unverified``, a yes that is not verified; a waived or blocked record makes it no
+    for good. Later passed records and edits change nothing. For change-kind, a relabel to
+    build uses the yes up. ``phase_id`` keeps only that phase's records.
+    """
+    relabels = checkpoint_id == CHANGE_KIND_CHECKPOINT
+    seen: set[tuple[str, str]] = set()
+    current: tuple[str, str, int] | None = None  # (phase, asked_at, log position)
+    answer, verified, consumed = "", False, False
+    used: set[str] = set()  # replies an earlier yes rested on
+    replies: dict[str, int] = {}  # reply id -> its log position
+    for position, event in enumerate(events):
+        payload = event.payload
+        if event.event_type == EventType.USER_MESSAGE_RECORDED:
+            replies.setdefault((payload.get("message") or {}).get("message_id", ""), position)
+            continue
+        if relabels and (
+            event.event_type == EventType.DECISION_AT_STAKE_RECORDED
+            or (event.event_type == EventType.GOAL_KIND_RECORDED and payload.get("kind") == "research")
+        ):
+            current, answer = None, ""  # a yes was about an earlier state of the goal
+            continue
+        if relabels and event.event_type == EventType.GOAL_KIND_RECORDED:
+            consumed = consumed or answer == "yes"
+            continue
+        if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
+            continue
+        checkpoint = payload.get("checkpoint") or {}
+        where = payload.get("phase_id", "")
+        if checkpoint.get("checkpoint_id") != checkpoint_id or (phase_id and where != phase_id):
+            continue
+        status, asked_at = str(checkpoint.get("status", "")), checkpoint.get("asked_at") or ""
+        asking = asks_the_user(status, bool(checkpoint.get("needs_user")) or bool(asked_at))
+        if asking and (where, asked_at) not in seen:
+            seen.add((where, asked_at))
+            current, answer, verified, consumed = (where, asked_at, position), "", False, False
+            continue
+        if current is None or where != current[0] or asked_at not in ("", current[1]):
+            continue  # about a superseded question
+        if status in _DENIALS:
+            answer, verified = "no", False  # a yes can still become a no, never back
+        elif status == "passed" and not answer:
+            reply = checkpoint.get("user_message_id") or ""
+            replied = bool(reply) and reply not in used and replies.get(reply, -1) > current[2]
+            terminal = not reply and bool(checkpoint.get("unverified")) and not unattended_run()
+            answer, verified = ("yes" if replied or terminal else "no"), replied
+            if replied:
+                used.add(reply)
+    if current is None:
+        return Approval()
+    return Approval(current[1], answer, verified, consumed)
+
+
+def held_to_research(snapshot: GoalSnapshot) -> bool:
+    """Whether the goal is held to the research rules: recorded as research, or naming a
+    decision with no kind recorded. Calling it build then needs the user's yes."""
+    return snapshot.kind == "research" or (
+        bool(snapshot.decision_at_stake.strip()) and not snapshot.kind_recorded
+    )
+
+
+def build_relabel_check(cwd: Path) -> tuple[str, str]:
+    """``(refusal, note)`` for calling this goal a build goal: why it can't be done without
+    the user, or "", and what to say about the yes that allows it, or "".
+
+    A research goal must name the decision its answer supports; switching it to build
+    would drop that rule, so only the user's yes to the latest change-kind question, put
+    since the goal last became research and not used up, allows it (``approval_on_record``).
+    """
+    snapshot = load_active_snapshot(cwd)
+    if not held_to_research(snapshot):
+        return "", ""
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    approval = approval_on_record(events, CHANGE_KIND_CHECKPOINT)
+    if approval.answer == "yes" and not approval.consumed:
+        note = "" if approval.verified else f"This change of kind was accepted, {TERMINAL_CONFIRMATION}."
+        return "", note
+    phase_id = snapshot.current_phase or snapshot.phases[0].phase_id
+    record = f"goals checkpoint record {phase_id} {CHANGE_KIND_CHECKPOINT}"
+    return (
+        "This goal asks for an answer (it was recorded as research, or names a decision), so "
+        "calling it a build goal would drop the rule that the answer names its decision. Only "
+        f"the user can change that: run `{record} --kind approval --status needs_user --title "
+        '"Treat this as a build goal?"`, ask them and end your turn; on their yes run '
+        f"`{record} --status passed`, then `goals assess kind build` again. {APPROVAL_ROUTE}",
+        "",
+    )
+
+
+def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
+    """One note per precondition that ``--id`` gave another command or question: each
+    earlier version's command hash, question and last result. A replacement is allowed (a
+    precondition is optional), but it is never silent, since a failing one could be swapped
+    for one that cannot fail. Every earlier version that did not pass is listed, never cut;
+    passes fill up to ``limit``."""
+    versions: dict[str, list[dict]] = {}  # id -> its versions, oldest first
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.event_type == EventType.PRECONDITION_RECORDED:
+            item = event.payload.get("precondition") or {}
+            version = {
+                "command_sha256": text_sha256(item.get("command", "")),
+                "question": " ".join(str(item.get("question", "")).split()),
+                "result": None,
+                "phase_id": "",
+            }
+            known = versions.setdefault(item.get("precondition_id", ""), [])
+            same = ("command_sha256", "question")
+            if not known or any(known[-1][key] != version[key] for key in same):
+                known.append(version)
+        elif event.event_type == EventType.PRECONDITIONS_CHECKED:
+            for item in event.payload.get("results", []):
+                known = versions.get(item.get("precondition_id", ""))
+                # A result belongs to the version on record when it ran, if it ran that command.
+                if known and known[-1]["command_sha256"] == item.get("command_sha256"):
+                    known[-1]["result"] = item
+                    known[-1]["phase_id"] = event.payload.get("phase_id", "")
+    notes = []
+    for pid, known in versions.items():
+        earlier = known[:-1]
+        if not earlier:
+            continue
+        ran = [version for version in earlier if version["result"] is not None]
+        failed = [version for version in ran if not version["result"].get("passed")]
+        passed = [version for version in ran if version["result"].get("passed")]
+        listed = failed + passed[: max(0, limit - len(failed))]
+        shown = [
+            f'sha256 {v["command_sha256"][:12]} (for "{v["question"]}"; {_last_result(v)})'
+            for v in listed
+        ]
+        if len(ran) > len(listed):
+            hidden = sum(version not in listed for version in failed)  # 0: all are listed
+            shown.append(f"{len(ran) - len(listed)} more that ran, {hidden} of which failed")
+        if len(earlier) > len(ran):
+            shown.append(f"{len(earlier) - len(ran)} that never ran")
+        notes.append(
+            f'Note: precondition {pid} (now for "{known[-1]["question"]}") was replaced; its '
+            f"earlier version(s): {', '.join(shown)}."
+        )
+    return notes
+
+
+def _last_result(version: dict) -> str:
+    result, phase_id = version["result"], version["phase_id"]
+    if result.get("passed"):
+        return f"last passed in {phase_id}"
+    if result.get("exit_code") is not None:
+        return f"last failed with exit code {result['exit_code']} in {phase_id}"
+    return f"last gave no exit code in {phase_id}"
+
+
+def _skipped_check(item: dict) -> SkippedCheck:
+    return SkippedCheck(*(item.get(field, "") for field in SkippedCheck._fields))
+
+
+def last_state_checks(cwd: Path) -> list[SkippedCheck]:
+    """The checks the latest rerun left out because they only ask Goals about the goal."""
+    for event in reversed(EventStore(active_goal_dir(cwd)).read_events()):
+        if event.event_type == EventType.CHECKS_RERUN:
+            return [_skipped_check(item) for item in event.payload.get("state_checks", [])]
+    return []
+
+
+def unrechecked_by_question(
+    events: Sequence[Event], phase_id: str
+) -> dict[str, set[SkippedCheck]]:
+    """For each time the user was asked about skipped checks on ``phase_id`` (the question's
+    ``asked_at``), the checks the latest rerun had skipped by then."""
+    listed: set[SkippedCheck] = set()
+    asked: dict[str, set[SkippedCheck]] = {}
+    for event in events:
+        if event.event_type == EventType.CHECKS_RERUN:
+            listed = {_skipped_check(item) for item in event.payload.get("not_rechecked", [])}
+        elif (
+            event.event_type == EventType.PHASE_CHECKPOINT_RECORDED
+            and event.payload.get("phase_id") == phase_id
+        ):
+            checkpoint = event.payload.get("checkpoint") or {}
+            if (
+                checkpoint.get("checkpoint_id") == NOT_RECHECKED_CHECKPOINT
+                and checkpoint.get("asked_at")
+            ):
+                asked.setdefault(checkpoint["asked_at"], listed)
+    return asked
+
+
+def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck, bool]:
+    """The checks the rerun left out that may be finished without, each with True when the
+    user's recorded reply says so and False when that is not verified.
+
+    The user's yes to the latest not-rechecked question of the last phase
+    (``approval_on_record``) covers the checks the last rerun had left out when that
+    question was put to them, as they were then (their command and evidence), and no
+    others. A new question (the run's undo asks again) waits for its own answer.
+    """
+    last = snapshot.phases[-1].phase_id
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    approval = approval_on_record(events, NOT_RECHECKED_CHECKPOINT, phase_id=last)
+    if approval.answer != "yes":
+        return {}
+    listed = unrechecked_by_question(events, last).get(approval.asked_at, ())
+    return {check: approval.verified for check in listed}
+
+
+def state_checks_note(checks: Sequence[SkippedCheck]) -> str:
+    """Listed wherever a goal finishes: these were not run again, and need no yes."""
+    if not checks:
+        return ""
+    return (
+        f"Note: {len(checks)} check(s) were not run again, because each only asks Goals about "
+        f"the goal's own state: {check_names(checks)}."
+    )
+
+
+def rerun_notes(rerun: RerunReport, agreed: Mapping[SkippedCheck, bool]) -> list[str]:
+    """What a rerun left out and a review does not block on: said, never silent."""
+    notes = []
+    skipped = [check for check in rerun.not_rechecked if check in agreed]
+    if skipped:
+        how = (
+            "the user agreed to finish without them"
+            if all(agreed[check] for check in skipped)
+            else f"finishing without them was accepted, {TERMINAL_CONFIRMATION}"
+        )
+        notes.append(
+            f"Note: {len(skipped)} check(s) were not rechecked, and {how}: "
+            f"{check_names(skipped)}."
+        )
+    if rerun.state_checks:
+        notes.append(state_checks_note(rerun.state_checks))
+    if rerun.cap_warning:
+        notes.append(rerun.cap_warning)
+    return notes
+
+
+def _refuse_finishing(
+    cwd: Path, snapshot: GoalSnapshot, phase_id: str, rerun: RerunReport
+) -> None:
+    """Refuse the accept that would finish the goal while its rerun leaves something open:
+    a check that failed, was not rechecked or has a changed input, in any phase, or a
+    precondition that does not pass now."""
+    open_findings = rerun_findings(
+        snapshot,
+        rerun.not_rechecked,
+        accepted_unrechecked(cwd, snapshot),
+        finishing=phase_id,
+        refused=rerun.refused,
+        worktree=Path(snapshot.topology.worktree_path),
+    )
+    open_findings += precondition_findings(snapshot)
+    if open_findings:
+        raise GoalsError(
+            f"{phase_id} can't be accepted: this accept would finish the goal. "
+            + " ".join(finding.message for finding in open_findings)
+        )
 
 
 def emit_dashboard(cwd: Path, *, health=None) -> Path:
@@ -1026,36 +1809,15 @@ def _hash_evidence_artifact(worktree: Path, raw: str) -> EvidenceArtifact | None
     raw = raw.strip()
     if not raw:
         return None
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        return EvidenceArtifact(path=raw, error="absolute paths are not hashable")
-    resolved = (worktree / candidate).resolve()
-    try:
-        resolved.relative_to(worktree.resolve())
-    except ValueError:
-        return EvidenceArtifact(path=raw, error="path escapes worktree")
-    if not resolved.exists():
-        return EvidenceArtifact(path=raw, missing=True, error="missing")
-    if not resolved.is_file():
-        return EvidenceArtifact(path=raw, error="not a file")
+    resolved, why = resolve_input(worktree, raw)
+    if resolved is None:
+        return EvidenceArtifact(path=raw, missing=why == "missing", error=why)
     return EvidenceArtifact(
         path=raw,
-        sha256=_file_sha256(resolved),
+        sha256=file_sha256(resolved),
         size_bytes=resolved.stat().st_size,
         hashed_at=utc_now(),
     )
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _text_sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:
@@ -1063,7 +1825,6 @@ def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:
         return git_root(cwd)
     new_project.mkdir(parents=True, exist_ok=True)
     subprocess_args = [["git", "init"]]
-    import subprocess
 
     for args in subprocess_args:
         subprocess.run(

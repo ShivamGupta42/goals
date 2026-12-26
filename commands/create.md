@@ -29,11 +29,21 @@ Start a durable, reviewable goal for: **$ARGUMENTS**
    in plain English, lay out the approach with **honest pros/cons a non-technical
    person can weigh** (`goals decision record --by agent --phase P1`), and record the alignment
    question as an `understanding` checkpoint that needs the user
-   (`goals checkpoint record P1 alignment --kind understanding --status needs_user --needs-user`).
+   (`goals checkpoint record P1 alignment --kind understanding --status needs_user --needs-user --summary "<the question the user is to answer>"`).
    **Don't build until the user confirms "yes, this is what I want."** Keep
    private details out of the breakdown (committed with `.goals/`); pain points
    and desired properties stay local, and Goals writes `DISCOVERY.md` next to the
    goal's dashboard.
+   **Answer or thing, and the limit.** For a goal that asks for an answer, review
+   or evaluation, record `goals assess kind research` and `goals assess decision
+   "<the decision that changes with the answer>"`; for a built thing, record
+   `goals assess kind build`. For every goal, agree a limit with the user and
+   record it: `goals assess budget --tokens <n> --hours <h> --finish
+   "<condition>"`. From P2 on, the review refuses a new goal without its kind and
+   limit, even when phase one was skipped.
+   **Something missing?** If something the goal needs is missing (a file, data,
+   access), record it before you answer, with a summary that names it:
+   `goals checkpoint record <PHASE> <id> --status needs_user --needs-user --summary "<what is missing>"`.
 3. **Pause + Assess the goal** (PACERS). Load the `goals:goals-plan` skill with
    the Skill tool and follow it; the old name `goals-problem-solving` now means
    `goals-plan`.

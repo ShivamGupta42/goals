@@ -16,6 +16,7 @@ from goals.models import (
     ArchitectureCheckReport,
     CapabilityCheckReport,
     CurrentCheckpointBrief,
+    GateFinding,
     GoalBrief,
     GoalIssueReport,
     GoalSnapshot,
@@ -25,12 +26,18 @@ from goals.models import (
     PhaseStatus,
     PortableExport,
 )
+from goals.gates import check_names, precondition_findings, rerun_findings
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     GOALS_METADATA_PREFIXES,
+    RerunReport,
+    accepted_unrechecked,
     claim_worktree,
     create_goal,
     load_active_snapshot,
+    refuse_inside_a_check,
+    replaced_precondition_notes,
+    rerun_checks,
 )
 from goals.user_memory import build_goal_memory_digest
 
@@ -63,10 +70,12 @@ class WorkflowCheck:
     capability: CapabilityCheckReport
     registry_count: int
     portable_path: Path | None = None
+    rerun: RerunReport | None = None  # only when the recorded checks were run again
+    rerun_open: tuple[GateFinding, ...] = ()  # what the rerun leaves against finishing
 
     @property
     def passed(self) -> bool:
-        return self.health.passed
+        return self.health.passed and not self.rerun_open
 
 
 @dataclass(frozen=True)
@@ -83,6 +92,7 @@ class WorkflowFinish:
     check: WorkflowCheck
     export: PortableExport
     memory_digest: str = ""
+    replaced_preconditions: tuple[str, ...] = ()  # said, never silent
 
     @property
     def passed(self) -> bool:
@@ -101,6 +111,7 @@ def start_workflow(
     workspace: str = "auto",
     loop: Path | None = None,
     profile_root: Path | None = None,
+    budget_required: bool = True,
 ) -> WorkflowStart:
     phases = None
     definition_of_done = None
@@ -126,6 +137,7 @@ def start_workflow(
         phases=phases,
         definition_of_done=definition_of_done,
         allow_untracked=True,  # the start message names what stays behind
+        budget_required=budget_required,
     )
     worktree = Path(snapshot.topology.worktree_path)
     repo = Path(snapshot.topology.base_repo)
@@ -152,8 +164,18 @@ def next_workflow(cwd: Path, *, agent: ModeAAdapter = "auto", full: bool = False
     return WorkflowNext(snapshot=snapshot, plan=plan, dashboard_path=dashboard_path)
 
 
-def check_workflow(cwd: Path, *, refresh: bool = False) -> WorkflowCheck:
+def check_workflow(
+    cwd: Path, *, refresh: bool = False, rerun: bool = False, finishing: bool = False
+) -> WorkflowCheck:
+    """``finishing`` (with ``rerun``): the goal's preconditions run again too, as where
+    the goal finishes, and one that fails stands against it."""
+    if rerun:
+        refuse_inside_a_check("goals check --rerun")
     claim_worktree(cwd)
+    ran = None
+    if rerun:
+        last = load_active_snapshot(cwd).phases[-1].phase_id
+        ran = rerun_checks(cwd, preconditions_for=last if finishing else "")
     snapshot = load_active_snapshot(cwd)
     worktree = Path(snapshot.topology.worktree_path)
     export = export_goal(cwd) if refresh else None
@@ -171,7 +193,49 @@ def check_workflow(cwd: Path, *, refresh: bool = False) -> WorkflowCheck:
         capability=health.capability,
         registry_count=health.registry_count,
         portable_path=Path(export.markdown_path) if export is not None else None,
+        rerun=ran,
+        rerun_open=_rerun_open(cwd, snapshot, ran, finishing) if ran is not None else (),
     )
+
+
+def _rerun_open(
+    cwd: Path, snapshot: GoalSnapshot, ran: RerunReport, finishing: bool
+) -> tuple[GateFinding, ...]:
+    agreed = accepted_unrechecked(cwd, snapshot)
+    worktree = Path(snapshot.topology.worktree_path)
+    open_findings = rerun_findings(
+        snapshot, ran.not_rechecked, agreed, refused=ran.refused, worktree=worktree
+    )
+    if finishing:
+        open_findings += precondition_findings(snapshot)
+    return tuple(open_findings)
+
+
+def _rerun_section(report: WorkflowCheck) -> list[str]:
+    ran = report.rerun
+    if ran is None:
+        return []
+    lines = [f"{len(ran.results) - len(ran.failed)} check(s) passed again."]
+    if ran.failed:
+        lines.append(f"Failed now, so the proof is stale: {check_names(ran.failed)}.")
+    capped = [check for check in ran.not_rechecked if check not in ran.refused]
+    if capped:
+        lines.append(
+            f"Time cap ({ran.cap_seconds:g} s) reached, not rechecked: {check_names(capped)}."
+        )
+    if ran.refused:
+        lines.append(
+            f"Refused in an unattended run, not rechecked: {check_names(ran.refused)}."
+        )
+    if ran.state_checks:
+        lines.append(
+            "Not run again, each only asks Goals about the goal's own state: "
+            f"{check_names(ran.state_checks)}."
+        )
+    if ran.cap_warning:
+        lines.append(ran.cap_warning)
+    lines += [finding.message for finding in report.rerun_open]
+    return ["", "## Rerun Of Recorded Checks", _bullets(lines, empty="")]
 
 
 def view_workflow(cwd: Path) -> WorkflowView:
@@ -188,7 +252,8 @@ def view_workflow(cwd: Path) -> WorkflowView:
 
 
 def finish_workflow(cwd: Path) -> WorkflowFinish:
-    check = check_workflow(cwd, refresh=True)
+    refuse_inside_a_check("goals finish")
+    check = check_workflow(cwd, refresh=True, rerun=True, finishing=True)
     export = export_goal(cwd)
     snapshot = load_active_snapshot(cwd)
     try:
@@ -196,7 +261,13 @@ def finish_workflow(cwd: Path) -> WorkflowFinish:
     except GoalsError:
         digest = ""
     digest += render_wants_offer(snapshot)
-    return WorkflowFinish(snapshot=snapshot, check=check, export=export, memory_digest=digest)
+    return WorkflowFinish(
+        snapshot=snapshot,
+        check=check,
+        export=export,
+        memory_digest=digest,
+        replaced_preconditions=tuple(replaced_precondition_notes(cwd)),
+    )
 
 
 def _printable(name: str) -> str:
@@ -315,6 +386,7 @@ def render_check_workflow(report: WorkflowCheck) -> str:
             empty="Nothing important is waiting on the user.",
         ),
         *_confirmation_section(report.snapshot),
+        *_rerun_section(report),
         "",
         "## Agent Can Do",
         _bullets(
@@ -460,8 +532,10 @@ def render_finish_workflow(report: WorkflowFinish) -> str:
             f"- Merge: {report.check.merge.summary}",
             f"- Architecture: {report.check.architecture.summary}",
             f"- {render_proof_line(report.snapshot)}",
+            *(f"- {note}" for note in report.replaced_preconditions),
             # A finished goal still says which of the user's answers weren't on record.
             *_confirmation_section(report.snapshot),
+            *_rerun_section(report.check),
         ]
     )
     if report.memory_digest:

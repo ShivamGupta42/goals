@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
     USER_CHECKPOINT_KINDS,
+    asks_the_user,
     build_current_checkpoint_brief,
     checkpoint_is_asked,
     is_automatic_notice,
@@ -26,9 +28,27 @@ from goals.models import (
     PhaseCheckpoint,
     utc_now,
 )
-from goals.gates import auto_check_proves, unattended_run
-from goals.runtime import append_event, load_active_snapshot
-from goals.storage import GoalsError
+from goals.gates import (
+    GATE_APPROVALS,
+    NOT_RECHECKED_CHECKPOINT,
+    TERMINAL_CONFIRMATION,
+    auto_check_proves,
+    unattended_run,
+)
+from goals.proof_inputs import text_sha256
+from goals.runtime import (
+    active_goal_dir,
+    append_event,
+    load_active_snapshot,
+    unrechecked_by_question,
+)
+from goals.storage import (
+    AGENT_SHELL_ENV,
+    HOST_SESSION_ENV_VARS,
+    EventStore,
+    GoalsError,
+    derive_snapshot,
+)
 
 
 def current_checkpoint(cwd: Path) -> CurrentCheckpointBrief:
@@ -62,14 +82,21 @@ def render_checkpoint_list(snapshot: GoalSnapshot) -> str:
     return "\n".join(lines) + "\n"
 
 
-def unverified_closes(phase: Phase) -> list[str]:
-    """Lines for this phase's user checkpoints closed without a recorded reply."""
-    return [
-        f"Not verified: {c.title or c.checkpoint_id} was closed without a recorded reply "
-        "from the user."
-        for c in phase.checkpoints
-        if c.unverified and c.status in COMPLETE_CHECKPOINT_STATUSES
-    ]
+def unverified_closes(phase: Phase, *, approvals_only: bool = False) -> list[str]:
+    """Lines for this phase's user checkpoints closed without a recorded reply.
+
+    With ``approvals_only``, just those that lifted a rule: they are said everywhere.
+    """
+    lines = []
+    for c in phase.checkpoints:
+        if not (c.unverified and c.status in COMPLETE_CHECKPOINT_STATUSES):
+            continue
+        name = c.title or c.checkpoint_id
+        if c.checkpoint_id in GATE_APPROVALS:
+            lines.append(f"{name}: {TERMINAL_CONFIRMATION}.")
+        elif not approvals_only:
+            lines.append(f"Not verified: {name} was closed without a recorded reply from the user.")
+    return lines
 
 
 def checkpoint_provenance(snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint) -> str:
@@ -82,6 +109,8 @@ def checkpoint_provenance(snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint) -
             return "Not verified: closed on an automatic notice, not a reply from the user."
         return f'Closed on the user\'s reply: "{_clip(message.text)}"'
     if checkpoint.unverified:
+        if checkpoint.checkpoint_id in GATE_APPROVALS:
+            return f"Closed, {TERMINAL_CONFIRMATION}."
         return "Not verified: closed without a recorded reply from the user."
     return ""
 
@@ -175,6 +204,7 @@ def record_checkpoint(
     notes: str = "",
     user_message_id: str | None = None,
     unverified: bool = False,
+    confirm_person: Callable[[str], bool] | None = None,
 ) -> PhaseCheckpoint:
     """Record or update a checkpoint.
 
@@ -220,7 +250,8 @@ def record_checkpoint(
         or kind in USER_CHECKPOINT_KINDS
         or needs_user
     )
-    cited, unverified = _closing_provenance(
+    cited, unverified, guard = _closing_provenance(
+        cwd,
         snapshot,
         phase_id,
         checkpoint_id,
@@ -229,11 +260,12 @@ def record_checkpoint(
         closing=closing,
         user_message_id=user_message_id,
         unverified=unverified,
+        confirm_person=confirm_person,
     )
     # Asking starts the reply window. An edit to an already-asked checkpoint keeps
     # it (so the user's answer still counts); an explicit --status needs_user
     # re-asks. The asking host session, when known, is the one whose replies count.
-    now_asked = not closing and needs_user
+    now_asked = asks_the_user(status, needs_user)
     was_asked = existing is not None and checkpoint_is_asked(existing)
     resolved_summary = summary or (existing.summary if existing else "")
     if now_asked and (explicitly_asked or not was_asked):
@@ -242,7 +274,9 @@ def record_checkpoint(
         asked_summary = existing.asked_summary if existing is not None else ""
     if now_asked and (explicitly_asked or not was_asked):
         # Keep a known asking session when this shell can't tell us its own, so
-        # re-asking from an unknown session never widens who can answer.
+        # re-asking from an unknown session never widens who can answer. A question put
+        # to the user is recorded as needs_user, whatever status was asked for.
+        status = CheckpointStatus.NEEDS_USER
         asked_at = utc_now()
         asked_session = current_host_session() or (
             existing.asked_session if existing is not None and was_asked else ""
@@ -275,14 +309,14 @@ def record_checkpoint(
         asked_session=asked_session,
         asked_summary=asked_summary,
     )
-    _append_checkpoint(cwd, snapshot.goal_id, phase_id, checkpoint)
+    _append_checkpoint(cwd, snapshot.goal_id, phase_id, checkpoint, guard)
     return checkpoint
 
 
-#: Env vars through which a host tells the agent's shell its session id. The
-#: user-prompt hook receives the same id, so a reply can be tied to the session
-#: that asked. Unknown host → no stamp → any reply after asking counts.
-HOST_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID",)
+
+
+#: A check of the log made under its lock just before an event is written; raises to refuse.
+_Guard = Callable[[list[Event]], None]
 
 
 def current_host_session() -> str:
@@ -324,7 +358,8 @@ def waive_checkpoint(
         raise GoalsError(f"Unknown checkpoint id for {phase_id}: {checkpoint_id}")
     user_owned = is_user_checkpoint(existing)
     _refuse_early_property_check(snapshot, phase_id, checkpoint_id, asking=False, closing=True)
-    cited, unverified = _closing_provenance(
+    cited, unverified, guard = _closing_provenance(
+        cwd,
         snapshot,
         phase_id,
         checkpoint_id,
@@ -344,9 +379,12 @@ def waive_checkpoint(
             "user_message_id": cited,
             "unverified": unverified,
             "user_owned": user_owned,
+            # A closed question is no longer asked, as record_checkpoint has it on a close.
+            "asked_at": "",
+            "asked_session": "",
         }
     )
-    _append_checkpoint(cwd, snapshot.goal_id, phase_id, checkpoint)
+    _append_checkpoint(cwd, snapshot.goal_id, phase_id, checkpoint, guard)
     return checkpoint
 
 
@@ -372,6 +410,7 @@ def _refuse_early_property_check(
 
 
 def _closing_provenance(
+    cwd: Path,
     snapshot: GoalSnapshot,
     phase_id: str,
     checkpoint_id: str,
@@ -381,8 +420,10 @@ def _closing_provenance(
     closing: bool,
     user_message_id: str | None,
     unverified: bool,
-) -> tuple[str, bool]:
-    """Decide how a checkpoint may be closed; return (cited message id, unverified).
+    confirm_person: Callable[[str], bool] | None = None,
+) -> tuple[str, bool, _Guard | None]:
+    """Decide how a checkpoint may be closed; return (cited message id, unverified, what
+    must still hold when the close is written).
 
     A user-owned checkpoint can only be passed or waived with a reply the host
     recorded after it was asked (and not already used to close another
@@ -391,13 +432,13 @@ def _closing_provenance(
     relabelling a closed agent checkpoint as a user one counts as a new closing.
     """
     if not closing or not user_owned:
-        return "", False
+        return "", False, None
     if (
         existing is not None
         and existing.status in COMPLETE_CHECKPOINT_STATUSES
         and is_user_checkpoint(existing)
     ):
-        return existing.user_message_id, existing.unverified
+        return existing.user_message_id, existing.unverified, None
     replies = replies_since_asked(snapshot, existing)
     if user_message_id:
         if not any(m.message_id == user_message_id for m in replies):
@@ -405,12 +446,15 @@ def _closing_provenance(
                 f"{user_message_id} isn't an unused reply recorded after {phase_id} checkpoint "
                 f"{checkpoint_id} was put to the user."
             )
-        return user_message_id, False
+        return user_message_id, False, None
     if replies:
-        return replies[-1].message_id, False
+        return replies[-1].message_id, False, None
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
-        return "", True  # asked, but this host can't record the answer: labelled
+        guard = None
+        if checkpoint_id in GATE_APPROVALS:
+            guard = _confirm_at_terminal(cwd, phase_id, existing, confirm_person)
+        return "", True, guard  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
         otherwise = (
             "."
@@ -443,12 +487,115 @@ def _closing_provenance(
     )
 
 
+def _confirm_at_terminal(
+    cwd: Path,
+    phase_id: str,
+    asked: PhaseCheckpoint,
+    confirm_person: Callable[[str], bool] | None,
+) -> _Guard:
+    """A yes typed at a terminal, for an approval that lifts a rule; returns what must still
+    hold when it is written.
+
+    It is an accident guard, not proof of a person: a process can fake a terminal. So it is
+    refused on any goal an agent session has touched, and recorded as not verified.
+    """
+    name = f"{_shown(phase_id)} checkpoint {_shown(asked.checkpoint_id)}"
+    label = f"{name} lifts a rule of this goal, so --unverified"
+
+    def refuse_under_an_agent(events: list[Event]) -> None:
+        marks = [name for name in AGENT_SHELL_ENV if os.environ.get(name)]
+        if marks or _host_session_on_record(events):
+            why = f"{marks[0]} is set" if marks else "an agent session is on this goal's record"
+            raise GoalsError(
+                f"{label} can't close it: {why}. It needs the user's reply as the Goals hook "
+                "records it: ask them, end your turn, and close it on that reply."
+            )
+
+    def still_as_asked(events: list[Event]) -> None:
+        refuse_under_an_agent(events)
+        phase = _phase_or_error(derive_snapshot(events), phase_id)
+        now = _checkpoint_or_none(phase, asked.checkpoint_id)
+        if now is None or not checkpoint_is_asked(now) or now != asked:
+            raise GoalsError(
+                f"{name} changed while you were being asked, so your yes was not recorded. "
+                "Read it again and answer."
+            )
+
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    refuse_under_an_agent(events)
+    if confirm_person is None or not confirm_person(_question(events, phase_id, asked)):
+        raise GoalsError(f"{label} needs a yes typed at an interactive terminal.")
+    return still_as_asked
+
+
+def _shown(value: str) -> str:
+    """A recorded value as one line of the prompt a person answers. What can't be printed is
+    shown as its escape (``\\x1b``, ``\\r``), not sent to the terminal, where it could repaint
+    what they are approving."""
+    visible = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in value
+    )
+    return " ".join(visible.split())
+
+
+def _question(events: list[Event], phase_id: str, asked: PhaseCheckpoint) -> str:
+    """What the person is shown: the question as it was put, and exactly what it lifts."""
+    lines = [
+        f"{_shown(phase_id)} checkpoint {_shown(asked.checkpoint_id)}: {_shown(asked.title)}",
+        *([f"Asked: {_shown(asked.asked_summary)}"] if asked.asked_summary else []),
+    ]
+    if asked.checkpoint_id == NOT_RECHECKED_CHECKPOINT:
+        commands = {
+            (phase.phase_id, v.verification_id): v.command
+            for phase in derive_snapshot(events).phases
+            if phase.evidence is not None
+            for v in phase.evidence.verifications
+        }
+        lines.append("The goal would finish without running these checks again:")
+        skipped = unrechecked_by_question(events, phase_id).get(asked.asked_at, set())
+        for check in sorted(skipped):
+            command = commands.get((check.phase_id, check.verification_id), "")
+            if text_sha256(command) != check.command_sha256:
+                command = "(its command has changed since)"
+            where = f"{_shown(check.phase_id)}/{_shown(check.verification_id)}"
+            lines.append(f"  {where}: {_shown(command)}")
+        if not skipped:
+            lines.append("  none on record")
+    else:
+        lines.append(
+            "It turns this research goal into a build goal: the answer would no longer have "
+            "to name the decision it supports."
+        )
+    lines.append("Do you approve this yourself?")
+    return "\n".join(lines)
+
+
+def _host_session_on_record(events: list[Event]) -> bool:
+    """Whether any agent session ever wrote to this goal, asked from it or sent a reply."""
+    for event in events:
+        if event.host_session:
+            return True
+        if event.event_type == EventType.USER_MESSAGE_RECORDED:
+            if (event.payload.get("message") or {}).get("session_id"):
+                return True
+        elif event.event_type == EventType.PHASE_CHECKPOINT_RECORDED:
+            if (event.payload.get("checkpoint") or {}).get("asked_session"):
+                return True
+    return False
+
+
 def _clip(text: str, limit: int = 160) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def _append_checkpoint(cwd: Path, goal_id: str, phase_id: str, checkpoint: PhaseCheckpoint) -> None:
+def _append_checkpoint(
+    cwd: Path,
+    goal_id: str,
+    phase_id: str,
+    checkpoint: PhaseCheckpoint,
+    guard: _Guard | None = None,
+) -> None:
     append_event(
         cwd,
         Event(
@@ -456,6 +603,7 @@ def _append_checkpoint(cwd: Path, goal_id: str, phase_id: str, checkpoint: Phase
             event_type=EventType.PHASE_CHECKPOINT_RECORDED,
             payload={"phase_id": phase_id, "checkpoint": checkpoint.model_dump()},
         ),
+        guard=guard,
     )
 
 

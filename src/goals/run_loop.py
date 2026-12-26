@@ -174,7 +174,7 @@ from goals.checkpoints import (
     is_user_checkpoint,
     reply_as_recorded,
 )
-from goals.gates import UNATTENDED_ENV, unattended_run
+from goals.gates import IN_RUN_ENV, UNATTENDED_ENV, unattended_run
 from goals.models import CheckpointStatus, Event, EventType, GoalSnapshot, PhaseStatus
 from goals.phase_workflows import start_phase
 from goals.run_state import (
@@ -212,6 +212,7 @@ from goals.runner.ledger import (
 )
 from goals.runner.lock import (
     LOCK_NAME,
+    RUNS_FOLDER,
     TAKEOVER_NAME,
     LockError,
     LockOwner,
@@ -219,7 +220,12 @@ from goals.runner.lock import (
     read_lock,
 )
 from goals.runner.stop import STOP_NAME, clear_stop, stop_requested
-from goals.runtime import claim_worktree
+from goals.runtime import (
+    append_event,
+    claim_worktree,
+    held_to_research,
+    load_active_snapshot,
+)
 from goals.storage import EventStore, GoalsError, derive_snapshot
 
 #: The prompt of every step, unless the caller gives the first step of a start another.
@@ -232,8 +238,7 @@ RUNNER_STEP_ENV = "GOALS_RUNNER_STEP"
 #: starts: `goals run` refuses to start, resume or answer a run where it (or
 #: `RUNNER_STEP_ENV`) is set, so a session cannot start a run of its own that spends past
 #: this one's cap. Its own variable, because a reply step must drop `RUNNER_STEP_ENV`.
-IN_RUN_ENV = "GOALS_IN_RUN"
-RUNS_FOLDER = "runs"
+#: Defined in `goals.gates`; `goals.runtime.in_a_run` reads it too: a step needs no budget of its own.
 LEDGER_NAME = "ledger.json"
 #: Beside the ledger when the run ends waiting on you: what is asked and how to answer.
 WAITING_NAME = "waiting.md"
@@ -701,6 +706,10 @@ class _Run:
                              partial(record_checkpoint, self.folder, phase.phase_id,
                                      item.checkpoint_id, status=CheckpointStatus.NEEDS_USER,
                                      summary=item.asked_summary)))  # not a waiver's words
+        if self.settled.research and not now.research:
+            # The yes that allowed it is asked again above, so the change it allowed goes too.
+            todo.append(("goals assess kind research", "made the goal research again",
+                         partial(_record_kind, self.folder, "research")))
         done, left = [], []
         for command, what, call in todo:
             try:
@@ -920,6 +929,9 @@ class _Settled:
     questions: dict[tuple[str, str], tuple[bool, str]]
     #: Each accepted phase -> how often the log accepts it, so one accepted again differs.
     accepted: dict[str, int]
+    #: Whether the goal is held to the research rules (`held_to_research`): one called
+    #: build since rests on a yes the undo withdraws.
+    research: bool = False
 
 
 def _settled_in(events: list[Event], snapshot: GoalSnapshot) -> _Settled:
@@ -932,7 +944,15 @@ def _settled_in(events: list[Event], snapshot: GoalSnapshot) -> _Settled:
                if event.event_type == EventType.PHASE_ACCEPTED]
     return _Settled(questions, {phase.phase_id: accepts.count(phase.phase_id)
                                 for phase in snapshot.phases
-                                if phase.status == PhaseStatus.ACCEPTED})
+                                if phase.status == PhaseStatus.ACCEPTED},
+                    held_to_research(snapshot))
+
+
+def _record_kind(folder: Path, kind: str) -> None:
+    """What `goals assess kind <kind>` records."""
+    goal_id = load_active_snapshot(folder).goal_id
+    append_event(folder, Event(goal_id=goal_id, event_type=EventType.GOAL_KIND_RECORDED,
+                               payload={"kind": kind}))
 
 
 def _changed(before: dict, now: dict) -> set:

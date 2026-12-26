@@ -532,6 +532,9 @@ def test_the_flag_is_computed_when_read_and_never_saved(repo: Path) -> None:
         "ran_at",
         "exit_code",
         "output_sha256",
+        "inputs",
+        "input_sha256",
+        "rerun_failed",
     }
 
 

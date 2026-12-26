@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
+from goals.proof_inputs import goals_record_refusal, resolve_input
 from goals.runtime import (
     append_event,
+    last_state_checks,
     load_active_snapshot,
     refuse_repeated_verification_ids,
     run_gate,
+    state_checks_note,
     transition_phase,
     verify_phase,
 )
@@ -41,6 +45,7 @@ class PhaseAcceptReport:
     warning: str = ""
     completion_note: str = ""
     memory_digest: str = ""
+    skipped_note: str = ""  # on finishing: checks that were not run again
 
 
 COMPLETION_CRITIQUE_NUDGE = (
@@ -56,7 +61,25 @@ def start_phase(cwd: Path, phase_id: str) -> GoalSnapshot:
 
 def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalSnapshot:
     refuse_repeated_verification_ids(evidence)
+    untracked = [v.verification_id for v in evidence.verifications if v.inputs and v.kind != "auto"]
+    if untracked:
+        raise GoalsError(
+            f"Inputs are only tracked for auto checks, not for {', '.join(untracked)}: only "
+            "a check the engine runs can record what it read."
+        )
     snapshot = load_active_snapshot(cwd)
+    worktree = Path(snapshot.topology.worktree_path)
+    for raw in [path for v in evidence.verifications for path in v.inputs]:
+        # A file that is not there yet is judged when the check runs; a path that could
+        # never be hashed would also put a machine path into the portable spec.
+        refusal = goals_record_refusal(worktree, raw)
+        if refusal:
+            raise GoalsError(refusal)
+        _, why = resolve_input(worktree, raw)
+        if why not in ("", "missing"):
+            raise GoalsError(
+                f"Input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
+            )
     return append_event(
         cwd,
         Event(
@@ -67,8 +90,10 @@ def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalS
     )
 
 
-def verify_phase_workflow(cwd: Path, phase_id: str) -> PhaseVerifyReport:
-    return PhaseVerifyReport(results=verify_phase(cwd, phase_id))
+def verify_phase_workflow(
+    cwd: Path, phase_id: str, inputs: Sequence[str] = ()
+) -> PhaseVerifyReport:
+    return PhaseVerifyReport(results=verify_phase(cwd, phase_id, inputs=inputs))
 
 
 def review_phase_workflow(cwd: Path, phase_id: str) -> GateResult:
@@ -80,6 +105,7 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
     if snapshot.status != GoalStatus.COMPLETE:
         return PhaseAcceptReport(snapshot=snapshot)
     offer = render_wants_offer(snapshot)
+    skipped = state_checks_note(last_state_checks(cwd))
     try:
         digest = build_goal_memory_digest(snapshot.goal_id)
         interview = render_post_goal_interview(snapshot.goal_id) if mark_interview_prompted(snapshot.goal_id) else ""
@@ -88,6 +114,7 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
             interview=interview,
             completion_note=COMPLETION_CRITIQUE_NUDGE,
             memory_digest=digest + offer,
+            skipped_note=skipped,
         )
     except GoalsError as exc:
         return PhaseAcceptReport(
@@ -95,4 +122,5 @@ def accept_phase(cwd: Path, phase_id: str) -> PhaseAcceptReport:
             warning=f"User memory warning: {exc}",
             completion_note=COMPLETION_CRITIQUE_NUDGE,
             memory_digest=offer,
+            skipped_note=skipped,
         )

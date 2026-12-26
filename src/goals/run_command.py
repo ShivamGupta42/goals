@@ -55,7 +55,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import goals
-from goals.checkpoint_workflows import HOST_SESSION_ENV_VARS
+from goals.checkpoint_workflows import AGENT_SHELL_ENV
 from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
@@ -961,11 +961,6 @@ def _inside(environ: Mapping[str, str]) -> list[str]:
     return [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
 
 
-#: What Claude Code sets in its sessions' shells: the session's id (`HOST_SESSION_ENV_VARS`)
-#: and `CLAUDECODE`.
-AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
-
-
 def _in_agent_shell(environ: Mapping[str, str]) -> list[str]:
     """The variables of `AGENT_SHELL_ENV` set in `environ`, if any."""
     return [name for name in AGENT_SHELL_ENV if environ.get(name)]
@@ -1076,7 +1071,8 @@ def _create_goal(objective: str, cwd: Path, out: Writer) -> tuple[Path, Path]:
     plan = resolve_workspace(cwd, requested="auto")
     if plan.mode == "in_place":
         check_secrets(cwd)
-    report = start_workflow(objective, cwd, workspace="auto")
+    # No budget of its own: the run cannot start without --max-usd, and its caps bound it.
+    report = start_workflow(objective, cwd, workspace="auto", budget_required=False)
     topology = report.snapshot.topology
     goal_dir = find_goal(Path(topology.worktree_path), report.snapshot.goal_id)
     folder = goal_folder(goal_dir)

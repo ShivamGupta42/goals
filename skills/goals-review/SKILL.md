@@ -5,8 +5,6 @@ description: "Goals phase P4 (Review): a fresh-context helper tries to break the
 
 # Goals Review
 
-Authors see what they meant. A fresh reviewer sees what is there.
-
 ## Outcome rules, never traded away
 
 | Rule | Measured by |
@@ -25,7 +23,7 @@ Authors see what they meant. A fresh reviewer sees what is there.
    evidence. Finding no change or no criteria means BLOCKED (step 7).
 2. **Brief a fresh helper** through the host's helper-agent tool (`Task` or
    `Agent` in Claude Code). Give it the diff, the criteria and the evidence,
-   nothing else: no summary, no verdict, no hint of what you expect. Never
+   nothing else: no summary, verdict or hint. Never
    skip this for a small or prose change. Ask it to:
    - break the change: find an input, line or sentence that fails a criterion;
    - check every claim, number and name against its source;
@@ -34,6 +32,9 @@ Authors see what they meant. A fresh reviewer sees what is there.
      with where, how it fails, and the fix;
    - pose 3 questions whose answers would sink its biggest findings, answer
      them, and withdraw what falls.
+
+   The final report's first screen states the next action in the user's terms; a
+   first screen without it is a finding.
 3. **Check each finding yourself**: reproduce it or read the line.
    Rejecting or downgrading one needs a written reason.
 4. **Log the round** in `REVIEW.md`, beside the evidence draft, under
@@ -50,8 +51,9 @@ Authors see what they meant. A fresh reviewer sees what is there.
    `goals checkpoint record <PHASE> review-blocked --kind approval --status needs_user --needs-user --title "<what blocks>" --summary "<each change needed to pass>"`.
    Stop reviewing; do not accept.
 8. **Close a clean loop.** Record evidence, `goals phase verify P4`,
-   `goals phase review P4`, then `goals phase accept P4`. The engine prints
-   BLOCKED on a phase's third failed review, counted across all fixes. On
+   `goals phase review P4`, then `goals phase accept P4`. That review reruns
+   every check; redo a phase that fails. A third failed review prints BLOCKED.
+   On
    BLOCKED in any phase, stop and go to step 7; never retry.
 
 **No helper tool, or refused?** Don't retry. Review it yourself, add
@@ -66,7 +68,7 @@ self-review independent.
   "verifications": [
     {"covers": "P4.C1", "kind": "auto", "command": "pytest -q"},
     {"covers": "P4.C2", "kind": "auto", "command": "grep -q '^## Round' <review-path>"},
-    {"covers": "P4.C2", "kind": "manual", "rationale": "Helper review, round 1: off-by-one in date range, fixed. Round 2: nothing serious."},
+    {"covers": "P4.C2", "kind": "manual", "rationale": "Round 1: off-by-one, fixed. Round 2: nothing serious."},
     {"covers": "P4.C3", "kind": "auto", "command": "goals dashboard >/dev/null"}
   ]
 }

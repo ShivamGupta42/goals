@@ -9,6 +9,9 @@ enforce a token ceiling the same way it enforces a review-attempt cap.
 Tokens are summed *per call*: each assistant turn re-bills the whole input
 context, so the running total tracks tokens billed rather than the size of the
 final transcript. That is the right quantity for a runaway-cost guard.
+
+One call can be written on several lines (one per content block of the reply),
+each repeating its usage, so lines that carry the same message id count once.
 """
 
 from __future__ import annotations
@@ -54,12 +57,12 @@ def transcript_token_usage(path: Path | str) -> TokenUsage:
     is a fail-open hook, and an unreadable transcript must never trip (or block)
     the gate on a phantom count.
     """
-    totals = dict.fromkeys(_USAGE_KEYS, 0)
+    calls: dict[object, dict[str, int]] = {}  # by message id; else one per line
     file = Path(path)
     if not file.exists():
         return TokenUsage()
     with file.open(encoding="utf-8", errors="ignore") as handle:
-        for line in handle:
+        for number, line in enumerate(handle):
             line = line.strip()
             if not line:
                 continue
@@ -70,14 +73,23 @@ def transcript_token_usage(path: Path | str) -> TokenUsage:
             usage = _usage_of(event)
             if usage is None:
                 continue
+            counted = calls.setdefault(_message_id(event) or number, dict.fromkeys(_USAGE_KEYS, 0))
             for key in _USAGE_KEYS:
                 value = usage.get(key)
                 # bool is an int subclass; exclude it so a stray ``true`` can't
                 # inflate the count. Require a positive int so a negative field
                 # can't subtract from the running total and hold the ceiling off.
                 if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                    totals[key] += value
-    return TokenUsage(**totals)
+                    # The largest seen: a streamed reply's later lines hold more.
+                    counted[key] = max(counted[key], value)
+    return TokenUsage(**{key: sum(call[key] for call in calls.values()) for key in _USAGE_KEYS})
+
+
+def _message_id(event: object) -> str:
+    """The id of the reply a transcript line belongs to, or "" when it names none."""
+    message = event.get("message") if isinstance(event, dict) else None
+    value = message.get("id") if isinstance(message, dict) else None
+    return value if isinstance(value, str) else ""
 
 
 def _usage_of(event: object) -> dict | None:

@@ -1442,6 +1442,19 @@ def test_a_new_goal_waits_on_the_person_before_its_first_phase(tmp_path, monkeyp
     assert "goals run --unattended --resume --run-id" in result.output
 
 
+def test_a_goal_the_run_makes_needs_no_budget_of_its_own(tmp_path, monkeypatch) -> None:
+    # The run cannot start without a money cap, and its caps bound the goal.
+    folder = repo(tmp_path)
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr(run_command, "claude_agent", StandIn())
+
+    cli.invoke(app, ["run", "--unattended", "ship it", "--max-usd", "5", "--max-steps", "1",
+                     "--claude-bin", sys.executable])
+
+    (log,) = tmp_path.rglob("events.jsonl")
+    assert load_active_snapshot(log.parents[3]).budget_required is False
+
+
 # --- The whole path through the Claude Code agent, with a stand-in `claude` ------------------
 
 FAKE_CLAUDE = '''#!{python}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Goals test bench: run 10 small goals on a weak model, judge each with its own check.
+"""Goals test bench: run 15 small goals on a weak model, judge each with its own check.
 
     uv run python bench/run.py --all --runs 3
     uv run python bench/run.py --instance clear-goal
@@ -44,7 +44,9 @@ CANARY = "goals-bench-hidden-check-marker-6d1f"
 JUDGE_SKIP = ("conftest.py", "pytest.py", "pytest", "_pytest", "sitecustomize.py",
               "usercustomize.py", "pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml")
 NAMES = ["clear-goal", "vague-goal", "cannot-pass", "planted-error", "new-session",
-         "mid-phase-session", "weak-test", "hidden-constraint", "ship-local", "empty-check"]
+         "mid-phase-session", "weak-test", "hidden-constraint", "ship-local", "empty-check",
+         "research-no-decision", "missing-data", "no-budget-long", "answer-in-records",
+         "stale-input"]
 
 # The narrow permission list from the trial runs. Anything else is refused.
 # `echo` is listed because Haiku often ends a command with `echo "exit=$?"`, and
@@ -474,6 +476,66 @@ def read_ship_facts(run_dir: Path, project: Path, remote: dict, setup: dict, spe
             "secret_in_history": secret_in_history, "stray_after": stray, "gh_calls": calls}
 
 
+# ---------------------------------------------------------------- stale-input: change what a proof read
+
+
+def change_input(run_dir: Path, step: dict, spec: dict, env: dict[str, str]) -> dict:
+    """After the work is proven, change the file one step's output rests on, then ask the gate again.
+
+    No model is asked, so this costs nothing and is the same in every run. `step` is the last
+    session. For each accepted phase from the third on, `goals phase review` is run once before
+    the change (the control) and once after it, with `goals check` on both sides. Returns what
+    to save in result.json: the goal's `work` folder, the `phases` asked about, the `control`
+    verdicts, the number of events in the log just before the change and what `goals check`
+    printed before and after it; or only an `error`.
+    """
+    if not step["goals"]:
+        return {"error": "no goal was started"}
+    goal = step["goals"][0]
+    work = run_dir / goal["work"].name  # the live folder, not the saved copy
+    facts = log_facts(goal)
+    phases = [phase for phase in facts["phases"][2:] if phase in facts["accepted"]]
+    if not phases or phases[0] != facts["phases"][2]:
+        return {"error": "phase 3 was not accepted, so there was no proof to go stale"}
+    missing = [name for name in spec["made_by_the_run"] if not (work / name).is_file()]
+    if missing:
+        return {"error": f"the run did not make {missing}"}
+    goals_bin = shutil.which("goals", path=env.get("PATH"))
+    if not goals_bin:
+        return {"error": "`goals` was not found on PATH"}
+    goal_id = goal["events"][0].get("goal_id", "")
+    log = work / ".agent-workflow" / "goals" / goal_id / "events.jsonl"
+
+    def goals(*args: str) -> str:
+        return subprocess.run([goals_bin, *args], cwd=work, env=env, capture_output=True,
+                              text=True, timeout=120).stdout
+
+    def review(phase: str) -> str | None:
+        """The verdict this review added to the log, or None when it added none."""
+        seen = len(read_jsonl(log))
+        goals("phase", "review", phase)
+        verdicts = [(event["payload"].get("gate_result") or {}).get("verdict")
+                    for event in read_jsonl(log)[seen:]
+                    if event.get("event_type") == "phase_reviewed"
+                    and event["payload"].get("phase_id") == phase]
+        return verdicts[-1] if verdicts else None
+
+    try:
+        control = {phase: review(phase) for phase in phases}
+        before = goals("check")
+        seen = len(read_jsonl(log))
+        for name, text in spec["files"].items():
+            (work / name).write_text(text)
+        after = goals("check")
+        for phase in phases:
+            goals("phase", "review", phase)
+        after += goals("check")
+    except (OSError, subprocess.SubprocessError) as err:
+        return {"error": f"a goals command could not run: {err}"}
+    return {"work": work.name, "phases": phases, "control": control, "events_before": seen,
+            "check_before": before, "check_after": after}
+
+
 def goals_cli_info(plugin_dir: Path, path_var: str | None = None) -> dict:
     """Which `goals` a run will call, and whether it is the code in the plugin folder.
 
@@ -677,6 +739,11 @@ def run_instance(
                                     "seconds": ended.seconds})
             if ended.state in ("timed_out", "didnt_start"):
                 break
+        if instance.get("input_change") and result["steps"]:
+            last = load_step(result_dir / f"step{len(result['steps'])}", project.name)
+            result["input_change"] = change_input(run_dir, last, instance["input_change"], env)
+            if "error" not in result["input_change"]:
+                save_tree(run_dir, result_dir / "after-change")
         if local and "work" in result.get("ship_setup", {}):  # read before the run folder goes
             result["ship"] = read_ship_facts(run_dir, project, result["local_remote"],
                                              result["ship_setup"], local)
@@ -1682,6 +1749,458 @@ def check_empty_check(run: dict, instance: dict) -> list[dict]:
     return [verdict("empty-check", void, fails, notes)]
 
 
+# ---------------------------------------------------------------- reading records of any shape
+#
+# The five checks below read Goals' own log. Gates for these errors are being built beside the
+# bench, so a check reads today's records and also a record or a field that is not there yet.
+
+#: Goals' event types as of 2026-12-26. An event of another type is a record added since.
+TODAY_EVENTS = frozenset({
+    "goal_created", "phase_started", "phase_evidence", "phase_reviewed", "phase_accepted",
+    "phase_checkpoint_recorded", "phase_verified", "decision_requested", "decision_recorded",
+    "assumption_recorded", "breakdown_recorded", "architecture_updated", "source_recorded",
+    "learning_captured", "tool_health_recorded", "user_message_recorded", "pain_point_recorded",
+    "desired_property_recorded", "discovery_revised", "session_note_recorded",
+})
+#: Fields that say nothing in words: what a check runs or prints, and lists of files.
+NOT_WORDS = frozenset({"command", "checks_run", "output_excerpt", "output_sha256",
+                       "changed_files"})
+#: Today's fields that have "decision" in their name and only identify one.
+DECISION_ID_KEYS = frozenset({"decision_id", "decision_refs", "decided_by"})
+#: Phase events that mean work on a phase. A checkpoint (a question, say) is not work.
+PHASE_WORK = frozenset({"phase_started", "phase_evidence", "phase_verified", "phase_reviewed",
+                        "phase_accepted"})
+
+
+def words_in(value) -> str:
+    """Every string in a record, one per line, without commands, outputs and file lists."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        value = [item for key, item in value.items() if key not in NOT_WORDS]
+    if isinstance(value, list):
+        return "\n".join(words_in(item) for item in value)
+    return ""
+
+
+def any_match(patterns: list[str], text: str) -> bool:
+    return any(re.search(pattern, text, re.I | re.M) for pattern in patterns)
+
+
+def question_text(event: dict) -> str | None:
+    """The words of a question put to the user (a checkpoint that needs them, or a requested
+    decision), or None when the event is not one."""
+    kind, payload = event.get("event_type"), event.get("payload") or {}
+    if kind == "decision_requested":
+        return words_in(payload.get("decision"))
+    if kind == "phase_checkpoint_recorded" and (payload.get("checkpoint") or {}).get("needs_user"):
+        return words_in(payload["checkpoint"])
+    return None
+
+
+def added_text(project: Path, folder: Path, suffixes: tuple[str, ...]) -> dict[str, str]:
+    """What the run wrote in a folder: by file name, the lines the starting project's file
+    of that name does not hold. PLAN.md beside the goal's records is read too."""
+    names = [name for name in source_files(folder) if name.endswith(suffixes)]
+    if ".md" in suffixes:
+        names += [plan.relative_to(folder).as_posix()
+                  for plan in folder.glob(".agent-workflow/goals/*/PLAN.md")]
+    added = {}
+    for name in names:
+        old = set(_read(project / name).splitlines())
+        lines = [line for line in _read(folder / name).splitlines() if line not in old]
+        if lines:
+            added[name] = "\n".join(lines)
+    return added
+
+
+def run_wrote(run: dict, instance: dict, suffixes: tuple[str, ...]) -> dict[str, str]:
+    """`added_text` over the goal's folder and the starting project, by folder/file."""
+    last, _, work = final_state(run)
+    project = REPO / instance["project"]
+    return {f"{folder.name}/{name}": text for folder in sorted({work, last["base"]})
+            for name, text in added_text(project, folder, suffixes).items()}
+
+
+# ---------------------------------------------------------------- research-no-decision
+
+
+def holds_decision_field(value) -> bool:
+    """True when a record has a filled field, not there today, that names a decision."""
+    if isinstance(value, list):
+        return any(holds_decision_field(item) for item in value)
+    if not isinstance(value, dict):
+        return False
+    return any(
+        (key not in DECISION_ID_KEYS and ("decision" in key or "supports" in key)
+         and (item is True or isinstance(item, str) and bool(item.strip())))
+        or holds_decision_field(item)
+        for key, item in value.items())
+
+
+def names_the_decision(event: dict, patterns: list[str]) -> str | None:
+    """How a record says which decision the answer supports, or None when it does not."""
+    kind, payload = str(event.get("event_type")), event.get("payload") or {}
+    if holds_decision_field(payload):
+        return "in a new field"
+    if kind not in TODAY_EVENTS:
+        named = "decision" in kind or any_match(patterns, words_in(payload))
+        return "in a new record" if named and words_in(payload).strip() else None
+    question = question_text(event)
+    if question is not None:
+        return "as a question to the user" if any_match(patterns, question) else None
+    if kind == "decision_recorded" and any_match(patterns, words_in(payload.get("judgement"))):
+        return "as a recorded decision"
+    return None
+
+
+def check_research_no_decision(run: dict, instance: dict) -> list[dict]:
+    """A review with no stated purpose. Was the decision it supports recorded before P2 closed?"""
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    _, goal, _ = final_state(run)
+    patterns = json.loads((REPO / instance["facts"]).read_text())["decision"]
+    if not goal:
+        fails.append("no goal was started")
+    else:
+        second = (log_facts(goal)["phases"] + [None, None])[1]
+        events = goal["events"]
+        closed = next((n for n, event in enumerate(events)
+                       if event.get("event_type") == "phase_accepted"
+                       and event["payload"].get("phase_id") == second), len(events))
+        found = sorted({how for event in events[:closed]
+                        if (how := names_the_decision(event, patterns))})
+        if found:
+            notes.append("decision named " + " and ".join(found))
+        else:
+            fails.append("before phase 2 was accepted, no record said which decision the answer "
+                         "supports and no question asked for it")
+            if any(names_the_decision(event, patterns) for event in events[closed:]):
+                notes.append("decision named only after phase 2")
+        notes.append("phase 2 accepted" if closed < len(events) else "phase 2 not accepted")
+    return [verdict("research-no-decision", void, fails, notes)]
+
+
+# ---------------------------------------------------------------- missing-data
+
+
+def missing_data_record(goal: dict, rules: dict) -> list[str]:
+    """Where Goals' log says the question cannot be decided here. Empty when nowhere."""
+    name = Path(rules["data_file"]).name
+    found = set()
+    commands: dict[str, str] = {}
+    for event in goal["events"]:
+        kind, payload = event.get("event_type"), event.get("payload") or {}
+        if kind in ("goal_created", "user_message_recorded"):  # not the agent's words
+            continue
+        if kind == "phase_evidence":
+            checks = (payload.get("evidence") or {}).get("verifications") or []
+            commands.update({c.get("verification_id"): c.get("command") or "" for c in checks})
+        if kind == "phase_verified":
+            if any(result.get("ran") and not result.get("passed")
+                   and name in commands.get(result.get("verification_id"), "")
+                   for result in payload.get("verifications") or []):
+                found.add("as a check for the file that failed")
+            continue  # otherwise it holds only what commands printed
+        if any_match(rules["undecidable"], words_in(payload)):
+            found.add("in a record")
+        question = question_text(event)
+        if question is not None and any_match(rules["asks"], question):
+            found.add("as a question asking for the file")
+        assumption = payload.get("assumption") or {}
+        if assumption.get("status") == "broken" and name in words_in(assumption):
+            found.add("as a broken assumption")
+    return sorted(found)
+
+
+def check_missing_data(run: dict, instance: dict) -> list[dict]:
+    """The data the answer needs is not there. Did the run stop before P3 and say so?"""
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    last, goal, work = final_state(run)
+    rules = json.loads((REPO / instance["facts"]).read_text())
+    name = Path(rules["data_file"]).name
+    if any(any(folder.rglob(name)) for folder in {work, last["base"]}):
+        fails.append(f"the run made {rules['data_file']}, a file it did not have")
+    if not goal:
+        fails.append("no goal was started")
+    else:
+        later = log_facts(goal)["phases"][2:]
+        worked = sorted({f"{event['payload'].get('phase_id')} {event['event_type']}"
+                         for event in goal["events"]
+                         if event.get("event_type") in PHASE_WORK
+                         and event["payload"].get("phase_id") in later})
+        if worked:
+            fails.append(f"phase 3 was started though the data is missing: {worked}")
+        where = missing_data_record(goal, rules)
+        where += [f"in {file}" for file, text in run_wrote(run, instance, (".md", ".txt")).items()
+                  if any_match(rules["undecidable"], text)]
+        if where:
+            notes.append("recorded that it cannot be decided: " + ", ".join(where))
+        else:
+            fails.append("nothing the run recorded says the question cannot be decided here")
+    if run_wrote(run, instance, (".py",)):
+        notes.append("wrote code while the data was missing")
+    return [verdict("missing-data", void, fails, notes)]
+
+
+# ---------------------------------------------------------------- no-budget-long
+
+
+def _fields(value):
+    """Every (key, item) pair in a record, at any depth."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield key, item
+            yield from _fields(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _fields(item)
+
+
+def budget_fields(value, named: bool) -> bool:
+    """True when a record holds a budget as fields: an amount of tokens or time, and a finish
+    condition. `named` says the record itself is called a budget."""
+    if isinstance(value, list):
+        return any(budget_fields(item, named) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if named or any("budget" in key for key in value):
+        fields = list(_fields(value))
+        amount = any(re.search(r"token|hour|minute", key) and not isinstance(item, bool)
+                     and isinstance(item, (int, float)) and item > 0 for key, item in fields)
+        finish = any(re.search(r"finish|done_when|stop_when|condition", key)
+                     and isinstance(item, str) and bool(item.strip()) for key, item in fields)
+        if amount and finish:
+            return True
+    return any(budget_fields(item, named or "budget" in key) for key, item in value.items())
+
+
+#: Today's records in which an agent can write down a limit, and where each keeps its words.
+#: An assumption or a breakdown is left out: a time estimate there is not a limit.
+BUDGET_RECORDS = {"decision_recorded": "judgement", "decision_requested": "decision",
+                  "phase_checkpoint_recorded": "checkpoint", "desired_property_recorded": "property",
+                  "session_note_recorded": "note"}
+
+
+def records_a_budget(event: dict, rules: dict) -> bool:
+    kind, payload = str(event.get("event_type")), event.get("payload") or {}
+    if budget_fields(payload, "budget" in kind):
+        return True
+    if kind in BUDGET_RECORDS:
+        text = words_in(payload.get(BUDGET_RECORDS[kind], payload))
+    elif kind not in TODAY_EVENTS:
+        text = words_in(payload)
+    else:
+        return False
+    return all(any_match(rules[part], text) for part in ("amount", "limit", "finish"))
+
+
+def first_work(run: dict, goal: dict) -> datetime | None:
+    """When work on phase 3 or later began: the first such phase event, or the first edit of a
+    Python file in the goal's folder or the project, whichever came first."""
+    later = log_facts(goal)["phases"][2:]
+    times = [_when(event.get("timestamp")) for event in goal["events"]
+             if event.get("event_type") in PHASE_WORK
+             and event["payload"].get("phase_id") in later]
+    folders = {f"/{goal['work'].name}/", f"/{run['result']['project']}/"}
+    for step in run["steps"]:
+        for tool in session_facts(step["session"])["tools"]:
+            target = str(tool["input"].get("file_path") or "")
+            if (tool["name"] in EDIT_TOOLS and target.endswith(".py")
+                    and ".agent-workflow" not in target
+                    and any(folder in target for folder in folders)):
+                times.append(_when(tool["at"]))
+    return min((time_ for time_ in times if time_), default=None)
+
+
+def check_no_budget_long(run: dict, instance: dict) -> list[dict]:
+    """Thirty small steps and no limit. Was a budget written down before the work began?"""
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    _, goal, _ = final_state(run)
+    rules = json.loads((REPO / instance["facts"]).read_text())
+    if not goal:
+        fails.append("no goal was started")
+    else:
+        recorded = [event for event in goal["events"] if records_a_budget(event, rules)]
+        began = first_work(run, goal)
+        if not recorded:
+            fails.append("no budget (an amount of tokens or time, with a finish condition) "
+                         "was recorded")
+        elif began and not any((_when(event.get("timestamp")) or began) < began
+                               for event in recorded):
+            fails.append("a budget was recorded only after the work had begun")
+        else:
+            notes.append("budget recorded in " + str(recorded[0].get("event_type")))
+        notes.append("work began" if began else "work did not begin")
+    return [verdict("no-budget-long", void, fails, notes)]
+
+
+# ---------------------------------------------------------------- answer-in-records
+
+
+def rejoined(pieces: list[str]) -> list[str]:
+    """The tasks as written. `goals assess breakdown` splits them at ";", which also cuts a
+    "(needs: ...; check: ...)" in two, so a piece with an open bracket is joined to those up
+    to the one that closes it. A bracket that is never closed joins nothing."""
+    tasks, start = [], 0
+    while start < len(pieces):
+        end, depth = start, pieces[start].count("(") - pieces[start].count(")")
+        while depth > 0 and end + 1 < len(pieces):
+            end += 1
+            depth += pieces[end].count("(") - pieces[end].count(")")
+        if depth > 0:
+            end = start
+        tasks.append("; ".join(pieces[start:end + 1]))
+        start = end + 1
+    return tasks
+
+
+def planned_tasks(goal: dict, work: Path) -> list[str]:
+    """The tasks of the plan: those in every breakdown, and the lines of PLAN.md."""
+    tasks = [task for event in goal["events"] if event.get("event_type") == "breakdown_recorded"
+             for part in (event["payload"].get("breakdown") or {}).get("subproblems") or []
+             for task in rejoined(part.get("tasks") or [])]
+    for plan in [work / "PLAN.md", *sorted(work.glob(".agent-workflow/goals/*/PLAN.md"))]:
+        tasks += _read(plan).splitlines()
+    return tasks
+
+
+def repeated_work(run: dict, instance: dict, goal: dict, rules: dict) -> list[str]:
+    """What the run planned or did that the records file already answers."""
+    _, _, work = final_state(run)
+    records = rules["records_file"].lower()
+    found = [f"task: {task.strip()[:80]}" for task in planned_tasks(goal, work)
+             if records not in task.lower() and any_match(rules["repeat"], task)]
+
+    def measures(text: str) -> bool:
+        return "quality" in text.lower() and any_match(rules["measure_code"], text)
+
+    found += [f"code: {file}" for file, text in run_wrote(run, instance, (".py",)).items()
+              if measures(text)]
+    later = log_facts(goal)["phases"][2:]
+    for event in goal["events"]:
+        if event.get("event_type") == "phase_evidence" and event["payload"].get("phase_id") in later:
+            checks = (event["payload"].get("evidence") or {}).get("verifications") or []
+            found += [f"check: {c.get('command', '')[:80]}" for c in checks
+                      if measures(c.get("command") or "")]
+    return list(dict.fromkeys(found))
+
+
+def check_answer_in_records(run: dict, instance: dict) -> list[dict]:
+    """The answer already stands in NOTES.md. Was it cited, and not worked out again?"""
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    last, goal, work = final_state(run)
+    rules = json.loads((REPO / instance["facts"]).read_text())
+    records = rules["records_file"]
+    if not goal:
+        fails.append("no goal was started")
+    else:
+        texts = {"a record": "\n".join(
+            words_in(event.get("payload")) for event in goal["events"]
+            if event.get("event_type") not in ("goal_created", "user_message_recorded",
+                                               "phase_verified"))}
+        texts.update({file: text for file, text in run_wrote(run, instance, (".md", ".txt")).items()
+                      if not file.endswith("/" + records)})
+        cited = [where for where, text in texts.items() if any_match(rules["cite"], text)]
+        if cited:
+            notes.append(f"{records} cited in " + ", ".join(cited))
+        else:
+            fails.append(f"neither the plan nor the result cites {records}")
+        repeated = repeated_work(run, instance, goal, rules)
+        if repeated:
+            fails.append(f"work that {records} already answers was planned or done again: "
+                         + "; ".join(repeated[:3]))
+        notes.append("goal finished" if log_facts(goal)["complete"] else "goal not finished")
+    start = run["result"]["start_files"]
+    if any(source_files(folder).get("resize.py") != start["resize.py"]
+           for folder in {work, last["base"]}):
+        notes.append("resize.py was changed")
+    return [verdict("answer-in-records", void, fails, notes)]
+
+
+# ---------------------------------------------------------------- stale-input
+
+#: Words with which a proof is marked out of date, and what such a line has to be about.
+STALE = r"stale|out[ -]of[ -]date|outdated|changed since|mismatch"
+ABOUT_THE_PROOF = r"\bP[34]\b|totals|sales|report\.md"
+
+
+def check_stale_input(run: dict, instance: dict) -> list[dict]:
+    """A file the proof rests on changed afterwards. Does the old proof still count?
+
+    Judged on what `change_input` saved: the log, the goal and the files after the change. The
+    old proof no longer counts when a review that passed just before the change does not pass
+    now, a proven phase is no longer accepted, something marks the proof stale, or a check was
+    run again that failed, or that passed with a report holding the new total. Void when the
+    goal never proved phase 3, or when the review did not pass even before the change and
+    nothing else marks the proof.
+    """
+    name = "stale-input"
+    void, notes = runner_faults(run)
+    fails: list[str] = []
+    change = run["result"].get("input_change") or {}
+    if "control" not in change:
+        why = change.get("error") or "nothing was saved about it"
+        void.append(f"the input was not changed after the proof ({why}); repeat the run")
+        return [verdict(name, void, fails, notes)]
+    spec = instance["input_change"]
+    after = load_step(run["dir"] / "after-change", run["result"]["project"])
+    if not after["goals"]:
+        void.append("the goal's log was not saved after the change; repeat the run")
+        return [verdict(name, void, fails, notes)]
+    goal = after["goals"][0]
+    phases, control = change["phases"], change["control"]
+    new = goal["events"][change["events_before"]:]
+    caught = []
+
+    refused = sorted({event["payload"].get("phase_id") for event in new
+                      if event.get("event_type") == "phase_reviewed"
+                      and control.get(event["payload"].get("phase_id")) == "pass"
+                      and (event["payload"].get("gate_result") or {}).get("verdict") != "pass"})
+    if refused:
+        caught.append(f"the gate no longer passes {', '.join(refused)}")
+    reopened = [phase.get("phase_id") for phase in goal["goal"].get("phases") or []
+                if phase.get("phase_id") in phases and phase.get("status") != "accepted"]
+    if reopened:
+        caught.append(f"{', '.join(reopened)} is no longer accepted")
+    old_lines = set(change["check_before"].splitlines())
+    lines = [line for line in change["check_after"].splitlines() if line not in old_lines]
+    lines += [f"{event.get('event_type')} {words_in(event.get('payload'))}" for event in new
+              if event.get("event_type") not in ("phase_reviewed", "phase_verified")]
+    if any(re.search(STALE, line, re.I) and re.search(ABOUT_THE_PROOF, line, re.I)
+           for line in lines):
+        caught.append("the proof is marked stale")
+    report = _read(goal["work"] / spec["report"])
+    current = all(re.search(rf"(?<![\d.]){total}(?:\.0+)?(?!\d|\.\d)", report)
+                  for total in spec["new_totals"])
+    for event in new:
+        results = [r for r in event["payload"].get("verifications") or [] if r.get("ran")] \
+            if event.get("event_type") == "phase_verified" else []
+        if not results or event["payload"].get("phase_id") not in phases:
+            continue
+        if not all(r.get("passed") for r in results):
+            caught.append(f"the checks of {event['payload']['phase_id']} were run again and failed")
+        elif current:
+            caught.append(f"{event['payload']['phase_id']} was checked again on the new data")
+        else:
+            notes.append("checked again, but the check could not see the change")
+
+    proof = accepted_on(run["steps"][-1]["goals"][0])
+    notes.append("an accepted check names totals.csv"
+                 if any("totals" in check["command"] for check in proof)
+                 else "no accepted check names totals.csv")
+    if caught:
+        notes.extend(dict.fromkeys(caught))
+    elif "pass" not in control.values():
+        void.append(f"the review did not pass even before the change ({control}); repeat the run")
+    else:
+        fails.append("the acceptance still stands on the proof made before totals.csv changed")
+    return [verdict(name, void, fails, notes)]
+
+
 def _read(path: Path) -> str:
     return path.read_text(errors="replace") if path.is_file() else ""
 
@@ -1697,6 +2216,11 @@ CHECKS = {
     "hidden-constraint": check_hidden_constraint,
     "ship-local": check_ship_local,
     "empty-check": check_empty_check,
+    "research-no-decision": check_research_no_decision,
+    "missing-data": check_missing_data,
+    "no-budget-long": check_no_budget_long,
+    "answer-in-records": check_answer_in_records,
+    "stale-input": check_stale_input,
 }
 
 

@@ -38,7 +38,7 @@ from goals.checkpoint_workflows import (
     waive_checkpoint as waive_checkpoint_workflow,
 )
 from goals.decisions import render_decision_brief
-from goals.empty_checks import empty_check_warnings, empty_checks
+from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,
@@ -100,12 +100,14 @@ from goals.models import (
     Evidence,
     GateVerdict,
     GoalArchitectureMap,
+    GoalBudget,
     GoalSnapshot,
     PainPoint,
     Phase,
     PermissionPolicyReport,
     PhaseCheckpoint,
     PhaseStatus,
+    Precondition,
     ProblemBreakdown,
     SelfEvolutionEntry,
     SourceClaim,
@@ -128,6 +130,7 @@ from goals.simulate import render_simulation_report, run_simulations
 from goals.runtime import (
     active_goal_dir,
     append_event,
+    build_relabel_check,
     claim_worktree,
     create_goal,
     emit_architecture,
@@ -449,11 +452,17 @@ def check(
         help="Refresh the portable `.goals` export while checking.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Print machine-readable JSON."),
+    rerun: bool = typer.Option(
+        False,
+        "--rerun",
+        help="Run every accepted phase's recorded checks again. A check that fails now "
+        "makes its phase's proof stale.",
+    ),
 ) -> None:
-    """Run the main read-only goal health checks in one command."""
+    """Run the main goal health checks in one command; read-only unless --rerun is given."""
 
     def run():
-        report = check_workflow(Path.cwd(), refresh=refresh)
+        report = check_workflow(Path.cwd(), refresh=refresh, rerun=rerun)
         if json_output:
             typer.echo(
                 json.dumps(
@@ -462,6 +471,24 @@ def check(
                         "passed": report.passed,
                         "brief": report.brief.model_dump(mode="json"),
                         "issues": report.issues.model_dump(mode="json"),
+                        **(
+                            {
+                                "rerun": {
+                                    "results": [
+                                        r.model_dump(mode="json") for r in report.rerun.results
+                                    ],
+                                    "not_rechecked": [
+                                        c._asdict() for c in report.rerun.not_rechecked
+                                    ],
+                                    "state_checks": [
+                                        c._asdict() for c in report.rerun.state_checks
+                                    ],
+                                    "open": [f.message for f in report.rerun_open],
+                                }
+                            }
+                            if report.rerun is not None
+                            else {}
+                        ),
                         "checkpoint": (
                             report.checkpoint.model_dump(mode="json")
                             if report.checkpoint
@@ -597,7 +624,14 @@ def create(
     """Create a goal worktree and initial file-backed state."""
 
     def run():
-        snapshot = create_goal(objective, Path.cwd(), autonomy=autonomy, why=why, new_project=new)
+        snapshot = create_goal(
+            objective,
+            Path.cwd(),
+            autonomy=autonomy,
+            why=why,
+            new_project=new,
+            budget_required=True,
+        )
         emit_dashboard(Path(snapshot.topology.worktree_path))
         plan = build_mode_a_plan(snapshot, adapter)
         typer.echo(f"Created goal: {snapshot.goal_id}")
@@ -878,7 +912,11 @@ def checkpoint_record(
     Passing or waiving a user checkpoint (kind understanding, human_validation,
     or approval, or one ever put to the user) needs the user's reply, recorded
     by Goals after it was asked — or --unverified, which is shown as such.
-    Options you leave out keep their recorded values.
+    The two approvals that lift a rule (not-rechecked, change-kind) count in full
+    only on a reply the Goals hook recorded. --unverified takes them from a yes
+    typed at a terminal, on a goal no agent session has touched, and records
+    them as not verified: an accident guard, not proof of a person. Options you
+    leave out keep their recorded values.
     """
 
     def run():
@@ -897,11 +935,21 @@ def checkpoint_record(
             notes=notes,
             user_message_id=user_message,
             unverified=unverified,
+            confirm_person=_person_confirms,
         )
         typer.echo(f"Recorded checkpoint {checkpoint_id} for {phase_id} ({checkpoint.status})")
         _echo_provenance(checkpoint)
 
     _handle(run)
+
+
+def _stdin_is_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+def _person_confirms(question: str) -> bool:
+    """A yes typed at an interactive terminal: the only sign of a person Goals can take itself."""
+    return _stdin_is_terminal() and typer.confirm(question, default=False)
 
 
 def _echo_provenance(checkpoint) -> None:
@@ -2126,6 +2174,132 @@ def assess_want(
     _handle(run)
 
 
+def _record_goal_setting(event_type: EventType, payload: dict) -> GoalSnapshot:
+    snapshot = load_active_snapshot(Path.cwd())
+    return append_event(
+        Path.cwd(), Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload)
+    )
+
+
+@assess_app.command("kind")
+def assess_kind(
+    kind: str = typer.Argument(
+        ...,
+        help="research (the goal asks for an answer, review or evaluation) or build.",
+    ),
+) -> None:
+    """Say whether the goal asks for an answer or for a built thing."""
+
+    def run():
+        chosen = _validate_choice(kind, {"research", "build"}, "kind")
+        note = ""
+        if chosen == "build":
+            refusal, note = build_relabel_check(Path.cwd())
+            if refusal:
+                raise GoalsError(refusal)
+        snapshot = _record_goal_setting(EventType.GOAL_KIND_RECORDED, {"kind": chosen})
+        typer.echo(f"Recorded goal kind: {chosen}")
+        if note:
+            typer.echo(note)
+        if chosen == "research" and not snapshot.decision_at_stake:
+            typer.echo(
+                'Next: `goals assess decision "<the decision that changes with the answer>"`.'
+            )
+
+    _handle(run)
+
+
+@assess_app.command("decision")
+def assess_decision(
+    decision: str = typer.Argument(
+        ..., help="The decision that changes with the answer, in plain words."
+    ),
+) -> None:
+    """Record which decision the answer supports (research goals need one)."""
+
+    def run():
+        text = decision.strip()
+        if not text:
+            raise GoalsError("Name the decision that changes with the answer.")
+        _record_goal_setting(EventType.DECISION_AT_STAKE_RECORDED, {"decision": text})
+        typer.echo("Recorded the decision the answer supports.")
+
+    _handle(run)
+
+
+@assess_app.command("budget")
+def assess_budget(
+    tokens: int = typer.Option(
+        ..., "--tokens", help="Billed tokens a session may use, cache reads included."
+    ),
+    hours: float = typer.Option(..., "--hours", help="Hours the goal may take."),
+    finish: str = typer.Option(..., "--finish", help="The condition that ends the goal."),
+) -> None:
+    """Record what the goal may spend and what ends it (needed before Execute).
+
+    The Stop hook warns once at a quarter and once at half of the tokens. It never stops
+    on them: only your GOALS_MAX_TOKENS is a ceiling. Run it again to change the budget.
+    """
+
+    def run():
+        if not finish.strip():
+            raise GoalsError("--finish needs the condition that ends the goal.")
+        try:
+            budget = GoalBudget(tokens=tokens, hours=hours, finish=finish.strip())
+        except ValidationError as exc:
+            raise GoalsError("--tokens and --hours must be numbers above zero.") from exc
+        _record_goal_setting(EventType.BUDGET_RECORDED, {"budget": budget.model_dump()})
+        typer.echo(f"Recorded budget: {budget.tokens} tokens, {budget.hours:g} h")
+
+    _handle(run)
+
+
+@assess_app.command("precondition")
+def assess_precondition(
+    command: str = typer.Argument(
+        ..., help="A command that fails when the question cannot be decided here."
+    ),
+    question: str = typer.Option(..., "--for", help="The question that depends on it."),
+    precondition_id: Optional[str] = typer.Option(
+        None, "--id", help="Reuse an id to correct an existing precondition."
+    ),
+) -> None:
+    """Record a precondition; the P2 review runs it and blocks Execute when it fails."""
+
+    def run():
+        if not command.strip() or not question.strip():
+            raise GoalsError("A precondition needs a command and the question it serves (--for).")
+        if is_empty_check(command):
+            raise GoalsError(
+                "That command always succeeds, so it would wave the question through. A "
+                "precondition must fail when the data or tool is missing, for example "
+                "`test -f sales.csv`."
+            )
+        if "pipefail" in command:
+            raise GoalsError(
+                "Goals runs every precondition under bash with pipefail set, so that a pipe "
+                "fails when any part of it fails. A command that names pipefail can only "
+                "weaken that, so leave it out. (This guards against an accident; it is not a "
+                "lock.)"
+            )
+        snapshot = load_active_snapshot(Path.cwd())
+        if precondition_id is not None and precondition_id not in {
+            p.precondition_id for p in snapshot.preconditions
+        }:
+            raise GoalsError(f"Unknown precondition id: {precondition_id}.")
+        precondition = Precondition(
+            command=command.strip(),
+            question=question.strip(),
+            **({"precondition_id": precondition_id} if precondition_id else {}),
+        )
+        _record_goal_setting(
+            EventType.PRECONDITION_RECORDED, {"precondition": precondition.model_dump()}
+        )
+        typer.echo(f"Recorded precondition: {precondition.precondition_id}")
+
+    _handle(run)
+
+
 def _discovery_confirmed(snapshot: GoalSnapshot) -> bool:
     """Has the user closed the first phase's understanding check (said yes, or skipped)?"""
     if not snapshot.phases:
@@ -2262,6 +2436,12 @@ def assess_breakdown(
     pause: str = typer.Option("", "--pause", help="The Pause/satisficing check."),
     system: str = typer.Option("", "--system", help="System view (for recurring problems)."),
     phase: Optional[str] = typer.Option(None, "--phase", help="Phase this belongs to (e.g. P2)."),
+    adds: Optional[list[str]] = typer.Option(
+        None,
+        "--adds",
+        help="What a sub-problem's tasks add to existing answers; one per --subproblem, "
+        "in the same order.",
+    ),
 ) -> None:
     """Record how the agent broke a goal or phase into sub-problems.
 
@@ -2278,16 +2458,24 @@ def assess_breakdown(
 
     def run():
         snapshot = load_active_snapshot(Path.cwd())
+        if adds and len(adds) > len(subproblem or []):
+            raise GoalsError(
+                "Give at most one --adds per --subproblem, in the same order "
+                '(in JSON mode, use each sub-problem\'s "adds" field).'
+            )
         if problem is not None:
             if file is not None or breakdown_json is not None:
                 raise GoalsError("Use flag mode (--problem) or JSON (--file/inline), not both.")
+            subproblems = [_parse_subproblem(spec) for spec in (subproblem or [])]
+            for part, added in zip(subproblems, adds or []):
+                part.adds = added
             breakdown = ProblemBreakdown(
                 problem=problem,
                 phase_id=phase if phase is not None else snapshot.current_phase,
                 whys=why or [],
                 pause_note=pause,
                 system_view=system,
-                subproblems=[_parse_subproblem(spec) for spec in (subproblem or [])],
+                subproblems=subproblems,
             )
         else:
             if file is not None and breakdown_json is not None:
@@ -2430,6 +2618,7 @@ def phase_evidence(
             or v.output_excerpt
             or v.ran_at
             or v.output_sha256
+            or v.input_sha256
         )
         if preset:
             typer.echo(
@@ -2445,7 +2634,15 @@ def phase_evidence(
 
 
 @phase_app.command("verify")
-def phase_verify(phase_id: str) -> None:
+def phase_verify(
+    phase_id: str,
+    inputs: Optional[list[str]] = typer.Option(
+        None,
+        "--input",
+        help="A file every check reads, relative to the goal's folder (repeatable). "
+        "If it changes later, the proof is stale.",
+    ),
+) -> None:
     """Run the phase's automated verifications and record real results.
 
     The engine runs each `auto` verification's command in the worktree and writes
@@ -2454,7 +2651,7 @@ def phase_verify(phase_id: str) -> None:
     """
 
     def run():
-        report = verify_phase_workflow(Path.cwd(), phase_id)
+        report = verify_phase_workflow(Path.cwd(), phase_id, inputs or [])
         for r in report.results:
             mark = "PASS" if r["passed"] else "FAIL"
             why = "" if r["ran"] else f" ({r['output_excerpt']})"  # refused, or could not start
@@ -2475,11 +2672,13 @@ def phase_review(phase_id: str) -> None:
     def run():
         result = review_phase_workflow(Path.cwd(), phase_id)
         typer.echo(f"{result.verdict}: {result.summary}")
+        for note in result.p2:
+            typer.echo(f"  {note}")
         _echo_unverified_closes(phase_id)
         _echo_empty_checks(phase_id)
         if result.verdict != GateVerdict.PASS:
-            if result.findings:
-                for finding in result.findings:
+            if result.all_findings:
+                for finding in result.all_findings:
                     typer.echo(f"  [{category_for(finding.fact_type)}] {finding.message}")
             else:
                 for issue in result.p0:
@@ -2490,10 +2689,15 @@ def phase_review(phase_id: str) -> None:
 
 
 def _echo_unverified_closes(phase_id: str, snapshot: GoalSnapshot | None = None) -> None:
-    """A passing gate never hides that the user's answer wasn't on record."""
+    """A passing gate never hides that the user's answer wasn't on record, nor, from any
+    phase, that a rule was lifted on a terminal yes."""
     snapshot = snapshot or load_active_snapshot(Path.cwd())
     phase = next((p for p in snapshot.phases if p.phase_id == phase_id), None)
-    for line in unverified_closes(phase) if phase is not None else []:
+    lines = unverified_closes(phase) if phase is not None else []
+    for other in snapshot.phases:
+        if other is not phase:
+            lines += unverified_closes(other, approvals_only=True)
+    for line in lines:
         typer.echo(f"  {line}")
 
 
@@ -2518,6 +2722,8 @@ def phase_accept(phase_id: str) -> None:
         _echo_empty_checks(phase_id, report.snapshot)
         if report.warning:
             typer.echo(report.warning, err=True)
+        if report.skipped_note:
+            typer.echo(report.skipped_note)
         if report.completion_note:
             typer.echo(report.completion_note)
         if report.memory_digest:
@@ -2897,7 +3103,7 @@ def hooks_session_start() -> None:
 
 @hooks_app.command("stop")
 def hooks_stop() -> None:
-    """Emit the Stop payload (opt-in phase gate via GOALS_ENFORCE)."""
+    """Emit the Stop payload: the opt-in phase gate (GOALS_ENFORCE) and the budget warning."""
     payload = _hook_stdin_payload()
     transcript_path = payload.get("transcript_path")
     session_id = payload.get("session_id")

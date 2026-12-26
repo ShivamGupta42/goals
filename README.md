@@ -37,7 +37,7 @@ in plain files you own.
 - **Learns how you decide.** For simple, reversible choices it stops asking and
   decides the way you have before. The risky or hard-to-undo ones still come to you.
 - **Stops on your terms.** Set a token budget and a finish condition, so a long
-  run can't go forever or quietly run up a bill.
+  run asks "still worth it?" instead of quietly running up a bill.
 - **Stays yours.** The plan, decisions, proof, and history are plain files you can
   read, edit, and resume in a new session — or hand to a different agent.
 
@@ -202,7 +202,7 @@ Most people only need these:
 | `goals start "add login and payments to my site"` | Turn a goal into a tracked plan and open a workspace for it |
 | `goals next` | Get the next step, ready to hand to your AI |
 | `goals note --stopped "…" --next "…"` | Leave a handoff note so a fresh session starts where this one stopped |
-| `goals check` | Plain-language status: progress, proof, and what needs you |
+| `goals check` | Plain-language status: progress, proof, and what needs you; `--rerun` runs the recorded checks again |
 | `goals view` | Open the dashboard — your goal at a glance, for humans |
 | `goals loop import <source>` | Import a loop/catalog from a URL, file, directory, or builder script |
 | `goals loop build/check/activate/improve` | Design, validate, start from, and improve the workflow itself |
@@ -245,6 +245,14 @@ Full design — the situated-observation model, why no fabricated "because," the
 human/agent file split, deliberate tradeoffs, and how an older JSON store is migrated —
 is in [**docs/GOAL_EXECUTION_MEMORY.md**](docs/GOAL_EXECUTION_MEMORY.md).
 
+## A goal does not finish on old proof
+
+A check that passed an hour ago can fail now. Before a goal can finish, Goals runs
+every recorded check again: in the review of the last phase, when the last phase is
+accepted, and in `goals finish`. A check that now fails reopens its phase. It does
+not matter whether the agent said which files the check reads. Details:
+[run again before the goal finishes](docs/architecture/proof.md#run-again-before-the-goal-finishes).
+
 ## Keep long runs safe
 
 A long agent loop can run away — retrying a failing step forever, or quietly
@@ -253,7 +261,13 @@ facts, not a transcript guess. Turn it on with `GOALS_ENFORCE=1`, and it hands
 control back to you when either guard trips:
 
 - a phase fails review too many times — `GOALS_MAX_PHASE_ATTEMPTS` (default 3); or
-- the session crosses a token budget you set — `GOALS_MAX_TOKENS` (off unless set).
+- the session crosses your token ceiling, `GOALS_MAX_TOKENS`.
+
+A goal with a budget (`goals assess budget`) also asks "still worth it?" at a
+quarter and at half of it, with or without the gate. The budget only warns: the
+agent records it, so it never turns the gate off. A goal made by `goals start`,
+`goals create` or `goals loop activate` cannot pass the P2 review without one,
+or without saying its kind (`goals assess kind`).
 
 It never traps a finished, paused, or waiting-on-you goal, and fails open if
 anything goes wrong (a stuck hook never blocks you). Details:

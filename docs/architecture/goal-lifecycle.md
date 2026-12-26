@@ -108,12 +108,13 @@ event; older logs may still hold one.
 
 1. A Discovery revision is still open and this is not the first phase: refused
    with an error, no review is recorded.
-2. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
+2. From the second phase on, the goal's preconditions are run (see below).
+3. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
    on the user, otherwise `FAIL` (or `BLOCKED` at the cap).
-3. No evidence recorded: `FAIL` (or `BLOCKED`).
-4. The evidence is not proven by execution: `FAIL` (or `BLOCKED`). See
-   [proof](proof.md) for the exact findings.
-5. Otherwise `PASS`.
+4. The goal lacks something (see below), no evidence is recorded, or the evidence
+   is not proven by execution: `FAIL` (or `BLOCKED`). All that applies is listed
+   together. See [proof](proof.md) for the findings about evidence.
+5. Otherwise `PASS`. Notes that block nothing are listed with any verdict.
 
 **Accept** (`transition_phase(..., "accept")` in `src/goals/runtime.py`)
 refuses unless all of these hold:
@@ -124,8 +125,76 @@ refuses unless all of these hold:
 4. Every load-bearing assumption and every `--proof auto` desired property bound
    to this phase has an automated check that ran and passed. This catches one
    bound to the phase after its review passed.
-5. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
+5. From the second phase on, nothing the goal needs (below) has gone missing
+   since that review, such as a new precondition.
+6. No passing check is stale: every input it read is unchanged.
+7. If this accept would finish the goal: the recorded checks of every phase pass
+   when run again, none is left unrun (by the time cap, or refused in an unattended
+   run) without your yes, no check of any phase has a changed input, the goal's
+   preconditions pass when run again, and every accepted phase still has a passing
+   review of its proof (see [proof](proof.md#run-again-before-the-goal-finishes)).
+   The rerun can take minutes, so the accept then judges items 1 to 6 and 8 again on
+   what is on record after it, and its write is refused if anything but a user's
+   message is recorded after that look. The review of the last phase does the same
+   checks; `goals finish` runs the checks and the preconditions again too.
+8. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
    was closed on a reply the hook recorded (see below).
+
+**A verdict is only about what it judged.** Checks and preconditions run
+commands, so the evidence can change while they do. Each event that records or
+runs a phase's evidence gives it a new revision, and check results, a passing
+review and an accept name the revision they used. Replay ignores one that names
+an older revision, and the command says to run again.
+
+## What the goal itself must have
+
+These rules hold for every phase after the first one (with one phase, for that
+one). The first phase is where you say what you want; reviews do not enforce
+phase order, so every later phase is held to them.
+
+| Rule | Recorded with | When it fails |
+|---|---|---|
+| A new goal says whether it asks for an answer or a built thing | `goals assess kind research` or `build` | Review and accept refuse a goal made by `goals start`, `goals create` or `goals loop activate` |
+| A research goal names the decision that changes with the answer | `goals assess kind research`, `goals assess decision` | Review and accept refuse. Calling such a goal `build` afterwards needs your yes on a `change-kind` checkpoint; it counts in full only on your reply as the Goals hook records it; on a goal no agent session has touched, a terminal yes is taken and shown as not verified |
+| A budget: tokens, hours and the finishing condition | `goals assess budget` | Review and accept refuse a goal made by `goals start`, `goals create` or `goals loop activate`. A goal from before budgets, or made by `goals run`, gets a warning. A step of a live `goals run` is bounded by the run's caps: it carries `GOALS_IN_RUN` and the run holds the goal's lock. The variable alone waives nothing |
+| Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
+| A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |
+
+`goals check` lists what the current phase still lacks of these, without running
+anything: a precondition is shown by its last recorded result.
+
+A command that Goals can tell always succeeds (`true`, `cmd \|\| true`;
+`is_empty_check`) is refused as a precondition. That catches only some: `test -d
+.`, `ls` or `(true)` are taken, so a failing precondition can still be replaced
+(`--id`) by one that cannot fail. A replacement is never silent: the review and
+`goals finish` list each replaced precondition (a new command or a new question
+under the same id) with each earlier version's command hash, question and last
+result; every earlier version that did not pass is listed.
+
+Goals runs every precondition under `bash -o pipefail`, so a pipe fails when any
+part of it fails, where a plain shell would take only the last part's exit code.
+Write a precondition that cuts no part short: `test -s data.csv` or `head -1
+data.csv`, not `cat data.csv \| head -1`. There `head` stops reading early, `cat`
+dies of SIGPIPE (exit 141) and the pipe fails; the finding says so and how to
+rewrite it. A precondition that names `pipefail` is refused, since it could only
+weaken that (an accident guard, not a lock). Without `bash` on PATH no
+precondition runs, and the review, the finishing accept and `goals finish` stop with
+an error. A nested shell, `eval` or a script can still hide a failing part, like any
+command written to always succeed.
+
+A precondition is run by the same function as a phase check (`run_check`). Of a
+run, only the id, a hash of the command, whether it passed, the exit code and a
+hash of the output are kept, on the reviewed phase. A result counts only while
+the precondition still has the command that produced it. The output is never stored, and neither it nor the
+command goes into `.goals/`. A precondition does not count as proof of any
+criterion.
+
+**Stale proof.** `goals phase verify --input PATH` (or an `inputs` list on a
+check in the evidence) stores each file's sha256 with the check, taken just
+before it runs. If the file later changes or goes missing, the check no longer
+counts: review and accept refuse until it is run again, and `goals check` reports
+it, for accepted phases too. A file nobody declared is caught at the end instead,
+when the checks are [run again](proof.md#run-again-before-the-goal-finishes).
 
 ## The failed-review cap
 
@@ -204,6 +273,9 @@ it says nothing about run time or empty output.
 | Alignment checkpoint | `src/goals/cli.py`, `src/goals/checkpoint_workflows.py` | `_ensure_alignment_check`, `record_checkpoint`, `_closing_provenance` |
 | Checkpoint rules | `src/goals/checkpoints.py` | `phase_checkpoint_blockers`, `checkpoint_waits_on_user` |
 | Unattended rules | `src/goals/gates.py` | `unattended_run`, `unattended_confirmation_blocks`, `_verification_counts_as_coverage` |
+| Goal rules | `src/goals/gates.py`, `src/goals/runtime.py` | `goal_rules_apply`, `goal_findings`, `goal_notes`, `_check_preconditions`, `run_check` |
+| Stale proof | `src/goals/proof_inputs.py`, `src/goals/gates.py` | `input_hashes`, `stale_reason`, `stale_proof` |
+| Rerun before finishing | `src/goals/runtime.py`, `src/goals/gates.py` | `rerun_checks`, `rerun_findings` |
 | Check that always succeeds | `src/goals/empty_checks.py`, `src/goals/gates.py` | `is_empty_check`, `empty_checks`, `empty_check_warnings`, `auto_check_proves` |
 
 ## Terms

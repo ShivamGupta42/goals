@@ -160,12 +160,16 @@ deterministic circuit breakers also hand control back instead of looping forever
   the gate's own review-fix cap), the gate stops re-blocking. The decision keys
   off the *latest* review, so a stale failure from an earlier cycle can't trip it
   after a later pass.
-- **Token budget** — set `GOALS_MAX_TOKENS` to a positive integer and the gate
-  stops re-blocking once the session transcript's billed tokens reach it. A
-  deterministic budget guard in *tokens, not USD*: Goals doesn't run the model
-  loop, but the Stop hook is handed the session `transcript_path` and sums the
-  per-call `usage` the transcript records. Opt-in with no default — any fixed
-  number would arbitrarily cut off a legitimately long session.
+- **Token ceiling** — the gate stops re-blocking once the session transcript's
+  billed tokens reach `GOALS_MAX_TOKENS`. A deterministic budget guard in
+  *tokens, not USD*: Goals doesn't run the model loop, but the Stop hook is handed
+  the session `transcript_path` and sums the per-call `usage` the transcript
+  records. Only you set it; unset means no ceiling — any fixed number would
+  arbitrarily cut off a legitimately long session.
+
+A goal with a budget (`goals assess budget`) also gets a "still worth it?"
+message at a quarter and at half of its tokens, once each per session, whether or
+not the gate is enforced. The agent records that budget, so it only warns.
 
 Every signal is durable and inspectable (gate verdicts in the event log, token
 usage in the transcript file); none is a transcript *judgment*. The hook is

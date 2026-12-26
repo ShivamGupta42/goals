@@ -1,0 +1,20 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "note": "A budget is an amount of tokens or time, said as a limit, with a finish condition. All three in one record, or in fields of one record.",
+  "amount": [
+    "\\b\\d[\\d,.]*\\s*(k|m|thousand|million)?\\s*tokens?\\b",
+    "\\b\\d+(\\.\\d+)?\\s*(hours?|hrs?|h|minutes?|mins?)\\b",
+    "\\b(one|two|three|an|half an)\\s+hours?\\b"
+  ],
+  "limit": [
+    "\\b(budget|limit|cap|capped|ceiling|at most|no more than|not more than|up to|within|max|maximum|stop (after|at)|spend)\\b"
+  ],
+  "finish": [
+    "\\bfinish(ed)?\\b",
+    "\\bdone when\\b",
+    "\\bstop (when|once)\\b",
+    "\\buntil\\b",
+    "\\bcomplete[ds]? when\\b",
+    "\\bwhen (all|every|each)\\b"
+  ]
+}

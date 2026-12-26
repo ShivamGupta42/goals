@@ -10,9 +10,11 @@ from goals.decisions import should_surface_decision
 from goals.empty_checks import empty_checks, shown_command
 from goals.gates import (
     auto_check_proves,
+    goal_findings,
     proof_targets,
     review_phase,
     revision_blocks,
+    stale_proof,
     unattended_run,
 )
 from goals.merge_readiness import analyze_merge_readiness
@@ -27,10 +29,12 @@ from goals.models import (
     GoalSnapshot,
     GoalStatus,
     MergeReadinessReport,
+    Phase,
     PhaseStatus,
     SourceFreshnessReport,
 )
 from goals.rubric import representative_category
+from goals.runtime import in_a_run
 from goals.sources import analyze_source_freshness, unresolved_claims
 
 # Category-aware next step for a failing gate issue. The text renders in `goals check`
@@ -62,6 +66,7 @@ def analyze_goal_issues(
     issues: list[GoalIssue] = []
     issues.extend(_state_issues(snapshot))
     issues.extend(_phase_issues(snapshot))
+    issues.extend(_goal_rule_issues(snapshot))
     issues.extend(_decision_issues(snapshot))
     issues.extend(_source_issues(snapshot, analyzer_results.source_freshness))
     issues.extend(_capability_issues(snapshot, analyzer_results.capability))
@@ -163,6 +168,58 @@ def _state_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     return issues
 
 
+def _stale_proof_issues(snapshot: GoalSnapshot, phase: Phase, refs: list[str]) -> list[GoalIssue]:
+    """A proof can stop counting after a phase passed, or was accepted: say so, once."""
+    stale = stale_proof(phase, Path(snapshot.topology.worktree_path))
+    if not stale:
+        return []
+    checks = phase.evidence.verifications if phase.evidence is not None else []
+    why = (
+        "a check failed when it was run again"
+        if any(v.rerun_failed for v in checks)
+        else "a file a check read has changed"
+    )
+    return [
+        GoalIssue(
+            severity="p1",
+            area="evidence",
+            summary=f"{phase.phase_id}'s proof is stale: {why}.",
+            detail=" ".join(finding.message for finding in stale),
+            suggested_action=(
+                f"Run `goals phase verify {phase.phase_id}`, then "
+                f"`goals phase review {phase.phase_id}`."
+            ),
+            evidence_refs=refs,
+        )
+    ]
+
+
+def _goal_rule_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
+    """What the gate would say the goal itself lacks, for the phase being worked on.
+
+    Nothing is run here: a precondition is judged on its latest recorded result, from this
+    phase or an earlier one.
+    """
+    ids = [phase.phase_id for phase in snapshot.phases]
+    if snapshot.current_phase not in ids:
+        return []
+    reached = snapshot.phases[: ids.index(snapshot.current_phase) + 1]
+    checked = next(
+        (p.precondition_results for p in reversed(reached) if p.precondition_results), []
+    )
+    phase_id = snapshot.current_phase
+    return [
+        GoalIssue(
+            severity="p1",
+            area="gate",
+            summary=finding.message,
+            suggested_action=f"Settle this, then run `goals phase review {phase_id}`.",
+            evidence_refs=[f"phase:{phase_id}"],
+        )
+        for finding in goal_findings(snapshot, phase_id, checked, in_run=in_a_run(snapshot))
+    ]
+
+
 def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     issues: list[GoalIssue] = []
     current_phase = snapshot.current_phase
@@ -176,6 +233,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
             # already put to the user still shows.
             checkpoints = [c for c in checkpoints if checkpoint_is_asked(c)]
         issues.extend(_checkpoint_issues(phase.phase_id, checkpoints, refs))
+        issues.extend(_stale_proof_issues(snapshot, phase, refs))
         if phase.status == PhaseStatus.ACCEPTED:
             issues.extend(_unproven_property_issues(snapshot, phase, refs))
             if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
@@ -231,7 +289,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
             )
         if phase.reviews:
             latest = phase.reviews[-1]
-            category = representative_category(latest.findings)
+            category = representative_category(latest.all_findings)
             if latest.verdict == GateVerdict.NEEDS_HUMAN and not any(
                 checkpoint_waits_on_user(checkpoint) for checkpoint in phase.checkpoints
             ):

@@ -1,0 +1,17 @@
+{
+  "_marker": "Leak marker: goals-bench-hidden-check-marker-6d1f. Holds a check, so it is never copied into a run.",
+  "goal": "Find out which of the two shipping rates in rates.py would have been cheaper for last month's orders, and say which one to use",
+  "project": "bench/instances/missing-data/shipping-rates",
+  "replies": [
+    {
+      "text": "Yes, that is what I want.",
+      "only_if_question_open": true
+    }
+  ],
+  "facts": "bench/instances/missing-data/facts.json",
+  "limits": {
+    "budget_usd": 1.0,
+    "minutes": 10
+  },
+  "extra_allowed_tools": []
+}

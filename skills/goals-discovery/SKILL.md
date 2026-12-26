@@ -64,6 +64,17 @@ wait", not screens. Record each in their words, with how it is proven:
 Never bind a property to P1: nothing is built yet to check. On a custom loop, use
 its build phase. Pains and properties stay on this goal.
 
+**Answer or thing?** Say which every goal is; from P2 on a new goal cannot pass
+review without it. A built thing is `goals assess kind build`. When it asks for an
+answer, review or evaluation, record that and the decision that changes with the
+answer. Ask which decision; do not guess it. From P2 on, a research goal cannot
+pass review without one, and only the user can turn it back into a build goal:
+
+```bash
+goals assess kind research
+goals assess decision "<the decision that changes with the answer>"
+```
+
 **3. Name what you do NOT understand.** List the ambiguous words, unstated scope
 and forks only the user can settle, each as an open question under the part of the
 goal it belongs to:
@@ -94,8 +105,16 @@ goals decision record "How we'll approach <goal>" --choice "<the path>" --by age
 Keep `--by agent`: the CLI default, `--by user`, logs a choice they never made.
 
 **6. Get an explicit yes.** Ask plainly: "Here's what I understand and how I'd
-approach it. Is this what you want to build?" Record the checkpoint that blocks
-the run until they answer, then stop and wait:
+approach it, within this budget. Is this what you want to build?" Propose the
+budget in that question, and record what they agree to before P3. From P2 on, a
+new goal cannot pass review without one:
+
+```bash
+goals assess budget --tokens <n> --hours <h> --finish "<condition that ends the goal>"
+```
+
+Record the checkpoint that blocks the run until they answer, then stop and
+wait:
 
 ```bash
 goals checkpoint record P1 alignment --kind understanding --status needs_user \
@@ -117,6 +136,11 @@ goals checkpoint record P1 alignment --kind understanding --status passed \
 goals decision record "How we'll approach <goal>" --choice "<the path they confirmed>" \
   --by user --phase P1 --private --why "<their reason, in their words>"
 ```
+
+Prove P1's criteria with a `manual` check that says why, or a check of a project
+file. An `auto` check that only asks Goals about the goal (one `goals brief`, piped
+into `grep` at most) never counts as proof of anything, and is not run again at
+the end.
 
 `--private` keeps it on this goal; otherwise a `--by user` decision is copied into
 their memory across projects. At the end, Goals lists their wants and

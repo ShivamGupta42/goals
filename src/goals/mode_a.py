@@ -105,8 +105,6 @@ def recommended_checks(worktree: Path) -> list[str]:
             checks.append("uv run ruff check .")
     checks.extend(
         [
-            "goals brief",
-            "goals checkpoint current",
             "goals capability check",
             "goals architecture check --strict",
             "goals merge-check",

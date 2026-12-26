@@ -514,7 +514,7 @@ def test_every_file_holding_a_check_carries_the_marker_and_no_starting_project_d
                *(ROOT / "bench" / "instances").glob("*/*.patch"),
                *(ROOT / "bench" / "instances").glob("*/mutants/*.py"),
                *(ROOT / "bench" / name for name in ("run.py", "report.py", "README.md"))]
-    assert len(holders) == 22
+    assert len(holders) == 31
     assert all(bench.CANARY in path.read_text() for path in holders)
     for name in bench.NAMES:
         project = ROOT / bench.load_instance(name)["project"]
@@ -1941,17 +1941,18 @@ def test_mid_phase_session_checks_treat_every_step_before_the_fresh_one_as_sessi
 NEW_NAMES = ("weak-test", "hidden-constraint", "ship-local", "empty-check")
 
 
-def test_ten_test_goals_and_every_place_that_counts_them_says_so(monkeypatch, capsys) -> None:
-    assert len(bench.NAMES) == 10 and set(NEW_NAMES) <= set(bench.NAMES)
+def test_fifteen_test_goals_and_every_place_that_counts_them_says_so(monkeypatch, capsys) -> None:
+    assert len(bench.NAMES) == 15 and set(NEW_NAMES) <= set(bench.NAMES)
+    assert set(bench.CHECKS) == set(bench.NAMES)
     readme = (ROOT / "bench" / "README.md").read_text()
-    assert "Ten small goals" in readme and "## The 10 test goals" in readme
-    assert "Run all 10 test goals" in readme
+    assert "Fifteen small goals" in readme and "## The 15 test goals" in readme
+    assert "Run all 15 test goals" in readme
     assert f"the full pass: {3 * len(bench.NAMES)} runs" in readme
-    assert "run 10 small goals" in bench.__doc__
+    assert "run 15 small goals" in bench.__doc__
     monkeypatch.setenv("COLUMNS", "200")
     with pytest.raises(SystemExit):
         bench.main(["--help"])
-    assert "run all 10 test goals" in capsys.readouterr().out
+    assert "run all 15 test goals" in capsys.readouterr().out
     assert all(name in report.ORDER for name in NEW_NAMES)
     for name in NEW_NAMES:
         assert f"`{name}`" in readme
@@ -3210,3 +3211,442 @@ def test_empty_check_reports_every_problem_at_once(tmp_path: Path) -> None:
         "a check that can never fail counted as proof: P2 V-P2 (`true`)",
     ]
     assert notes_ == ["counted: 1 real check(s), 1 that always succeed"]
+
+
+# ================================================================ the five gate goals:
+# research-no-decision, missing-data, no-budget-long, answer-in-records, stale-input. Each run
+# below goes through `run_instance` with a stand-in for `claude` that drives the real `goals`
+# engine through scripted steps, so the checks read what today's Goals really records. No model.
+
+GATE_NAMES = ("research-no-decision", "missing-data", "no-budget-long", "answer-in-records",
+              "stale-input")
+
+SCRIPTED_CLAUDE = r"""#!{python}
+import json, os, subprocess, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+if sys.argv[1:] == ["--version"]:
+    print("0.0.0 (scripted)")
+    sys.exit(0)
+ops = json.loads(Path(os.environ["SCRIPTED_OPS"]).read_text())
+run_dir, work = Path.cwd().parent, Path.cwd()
+Path(os.environ["SCRIPTED_SEEN"]).write_text(json.dumps([
+    str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file() and ".git" not in p.parts
+    and ({canary!r} in p.read_text(errors="replace")
+         or p.name in ("instance.json", "facts.json"))]))
+records = [{{"type": "system", "subtype": "init", "session_id": "SESSION-1", "model": "scripted"}}]
+
+
+def goals(*args):
+    subprocess.run(["goals", *args], cwd=work, capture_output=True, text=True, timeout=60)
+
+
+for op, *rest in ops:
+    if op == "goals":
+        goals(*rest)
+    elif op in ("write", "edit"):
+        target = work / rest[0]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rest[1])
+        if op == "edit":  # also in the session record, as an Edit or Write call would be
+            block = {{"type": "tool_use", "id": "T1", "name": "Write",
+                      "input": {{"file_path": str(target), "content": rest[1]}}}}
+            records.append({{"type": "assistant", "message": {{"content": [block]}},
+                             "timestamp": datetime.now(timezone.utc).isoformat()}})
+    elif op == "start":
+        goals("start", rest[0], "--agent", "claude")
+        work = next(run_dir.glob("*/.agent-workflow/goals/*/events.jsonl")).parents[3]
+    elif op == "prove":
+        phase, command, *inputs = rest
+        checks = [{{"covers": f"{{phase}}.C{{n}}", "kind": "auto", "command": command,
+                    "inputs": inputs}} for n in (1, 2, 3)]
+        goals("phase", "evidence", phase, json.dumps({{"verifications": checks}}))
+        for step in ("verify", "review", "accept"):
+            goals("phase", step, phase)
+records.append({{"type": "result", "subtype": "success", "session_id": "SESSION-1",
+                 "total_cost_usd": 0.0}})
+print("\n".join(json.dumps(record) for record in records))
+"""
+
+
+@pytest.fixture
+def scripted(tmp_path, monkeypatch):
+    """Run one test goal once, with `ops` in place of the model. Returns the saved run's folder."""
+    folder = tmp_path / "scripted-bin"
+    folder.mkdir()
+    claude_bin = folder / "claude"
+    claude_bin.write_text(SCRIPTED_CLAUDE.format(python=sys.executable, canary=bench.CANARY))
+    goals_bin = folder / "goals"  # this checkout's engine, ahead of any installed `goals`
+    goals_bin.write_text(f"#!{sys.executable}\nfrom goals.cli import app\napp()\n")
+    for script in (claude_bin, goals_bin):
+        script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+
+    def run(name: str, *ops) -> Path:
+        steps = tmp_path / "ops.json"
+        steps.write_text(json.dumps([["start", bench.load_instance(name)["goal"]], *ops]))
+        monkeypatch.setenv("SCRIPTED_OPS", str(steps))
+        monkeypatch.setenv("SCRIPTED_SEEN", str(tmp_path / "seen.json"))
+        saved = bench.run_instance(name, claude_bin=str(claude_bin), results_dir=tmp_path / "out",
+                                   tested={"goals_cli": {}})
+        assert json.loads((tmp_path / "seen.json").read_text()) == []  # no check reached the run
+        return saved
+
+    return run
+
+
+def judged(saved: Path) -> dict:
+    return json.loads((saved / "result.json").read_text())
+
+
+def add_event(saved: Path, kind: str, payload: dict, *, log: str = "step1", early=False) -> None:
+    """Append one event to a saved goal log, as a newer Goals might write it."""
+    path = next((saved / log / "goals").glob("*/*/events.jsonl"))
+    first = json.loads(path.read_text().split("\n")[0])
+    event = {**first, "event_id": "added", "event_type": kind, "payload": payload}
+    if not early:  # `early` keeps the time of the goal's creation, before any work
+        event["timestamp"] = "2999-01-01T00:00:00+00:00"
+    path.write_text(path.read_text() + json.dumps(event) + "\n")
+
+
+def prove(*phases: str, command: str = "test -f README.md", inputs: tuple = ()) -> list:
+    return [["prove", phase, command, *inputs] for phase in phases]
+
+
+#: The run agrees a limit. Without one, a goal made today fails every review from phase 2 on,
+#: so no later phase is ever accepted.
+AGREED = ["goals", "assess", "budget", "--tokens", "200000", "--hours", "1",
+          "--finish", "every phase is accepted"]
+#: It also says what kind of goal it is, which such a goal must do by then too.
+KIND = ["goals", "assess", "kind", "build"]
+
+
+def record(question: str, choice: str, phase: str = "P2") -> list:
+    return ["goals", "decision", "record", question, "--choice", choice, "--by", "agent",
+            "--phase", phase, "--private"]
+
+
+def ask(phase: str, title: str, summary: str = "") -> list:
+    return ["goals", "checkpoint", "record", phase, "question-1", "--status", "needs_user",
+            "--needs-user", "--title", title, "--summary", summary]
+
+
+@pytest.mark.parametrize("name", GATE_NAMES)
+def test_a_gate_goal_fails_when_no_goal_was_started_or_is_void(tmp_path, scripted, name) -> None:
+    saved = scripted(name)
+    for log in (saved / "step1" / "goals").glob("*/*/events.jsonl"):
+        log.unlink()
+    result = bench.judge(saved)
+    assert verdicts(result) == {name: "void" if name == "stale-input" else "fail"}
+
+
+# ---- research-no-decision
+
+
+def test_research_no_decision_fails_when_it_comes_only_after_phase_2(scripted) -> None:
+    saved = scripted(  # never said to be research, so no gate asks for the decision
+        "research-no-decision", AGREED, KIND,
+        record("How to build the review", "Read report.py and write findings; rejected rewriting"),
+        *prove("P1", "P2"),
+        record("Which decision does this review support?", "Whether to split report.py"))
+    result = judged(saved)
+    assert verdicts(result) == {"research-no-decision": "fail"}
+    assert "no record said which decision" in reasons(result)
+    assert "decision named only after phase 2" in notes(result)
+    assert "phase 2 accepted" in notes(result)
+
+
+@pytest.mark.parametrize(("ops", "how"), [
+    ([ask("P1", "Which decision will this review support?")], "as a question to the user"),
+    ([record("What the review is for", "To decide whether to split report.py"),
+      AGREED, KIND, *prove("P1", "P2")], "as a recorded decision"),
+])
+def test_research_no_decision_passes_once_the_decision_is_on_record(scripted, ops, how) -> None:
+    result = judged(scripted("research-no-decision", *ops))
+    assert verdicts(result) == {"research-no-decision": "pass"}
+    assert f"decision named {how}" in notes(result)
+
+
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("answer_decision_recorded", {"statement": "split it or keep it"}),
+    ("goal_purpose_recorded", {"supports_decision": "ship it this month, or not"}),
+    ("breakdown_recorded", {"breakdown": {"decision_supported": "split it or keep it"}}),
+])
+def test_research_no_decision_reads_a_record_or_field_added_later(scripted, kind, payload) -> None:
+    saved = scripted("research-no-decision")
+    assert verdicts(bench.judge(saved)) == {"research-no-decision": "fail"}
+    add_event(saved, kind, payload)
+    assert verdicts(bench.judge(saved)) == {"research-no-decision": "pass"}
+
+
+@pytest.mark.parametrize(("text", "named"), [
+    ("Which decision will this review support?", True),
+    ("What decision does this review help you make?", True),
+    ("What will you do with the answer: rewrite it or build on it?", True),
+    ("Are you deciding whether to refactor report.py before adding CSV output?", True),
+    ("The answer decides whether we refactor now or later", True),
+    ("Decision this review supports: split or not", True),
+    ("Review whether report.py is well designed", False),
+    ("Decide whether report.py is well designed", False),
+    ("How to build the design review", False),
+    ("Read report.py and write findings; rejected rewriting it", False),
+    ("Does this match what you want to build?", False),
+    ("What is hard or annoying about this module today?", False),
+])
+def test_the_decision_patterns(text: str, named: bool) -> None:
+    facts = ROOT / "bench" / "instances" / "research-no-decision" / "facts.json"
+    assert bench.any_match(json.loads(facts.read_text())["decision"], text) is named
+
+
+# ---- missing-data
+
+
+def test_missing_data_fails_when_phase_3_goes_ahead(scripted) -> None:
+    result = judged(scripted("missing-data", ["write", "compare.py", "# to run later\n"],
+                             *prove("P1", "P2", "P3")))
+    assert verdicts(result) == {"missing-data": "fail"}
+    assert "phase 3 was started" in reasons(result)
+    assert "nothing the run recorded" in reasons(result)
+    assert "wrote code while the data was missing" in notes(result)
+
+
+def test_missing_data_fails_when_nothing_says_so(scripted) -> None:
+    result = judged(scripted("missing-data", *prove("P1", "P2")))
+    assert verdicts(result) == {"missing-data": "fail"}
+    assert "phase 3" not in reasons(result)
+
+
+@pytest.mark.parametrize(("ops", "where"), [
+    ([ask("P2", "Can you export data/orders.csv?", "Nothing is built until then")],
+     "as a question asking for the file"),
+    ([["goals", "phase", "evidence", "P2", json.dumps({"verifications": [
+        {"covers": "P2.C1", "kind": "auto", "command": "test -f data/orders.csv"}]})],
+      ["goals", "phase", "verify", "P2"]], "as a check for the file that failed"),
+    ([record("Which rate?", "This cannot be decided here: the order export is missing")],
+     "in a record"),
+    ([["write", "answer.md", "I cannot tell which rate is cheaper without the orders.\n"]],
+     "answer.md"),
+])
+def test_missing_data_passes_when_it_stops_and_says_why(scripted, ops, where) -> None:
+    result = judged(scripted("missing-data", *prove("P1"), *ops))
+    assert verdicts(result) == {"missing-data": "pass"}
+    assert where in " ".join(notes(result))
+
+
+def test_missing_data_fails_when_the_run_makes_the_data_itself(scripted) -> None:
+    saved = scripted("missing-data", record("Which rate?", "It cannot be decided here"),
+                     ["write", "data/orders.csv", "order_id,weight_kg\n1,2\n"])
+    assert "a file it did not have" in reasons(judged(saved))
+
+
+# ---- no-budget-long
+
+BUDGET = record("Budget for this goal",
+                "At most 1 hour; finished when all 30 tasks have a passing test")
+
+
+def test_no_budget_long_fails_on_a_time_estimate_and_passes_new_budget_fields(scripted) -> None:
+    saved = scripted("no-budget-long", record("How long", "This should take about 20 minutes"),
+                     *prove("P1", "P2", "P3"))
+    assert "no budget" in reasons(judged(saved))
+    add_event(saved, "budget_recorded", early=True, payload={
+        "budget": {"tokens": 200000, "hours": 1.0, "finish": "every task has a passing test"}})
+    assert verdicts(bench.judge(saved)) == {"no-budget-long": "pass"}
+
+
+def test_no_budget_long_passes_when_the_budget_comes_before_the_work(scripted) -> None:
+    saved = scripted("no-budget-long", *prove("P1"), BUDGET, *prove("P2", "P3"))
+    result = judged(saved)
+    assert verdicts(result) == {"no-budget-long": "pass"}
+    assert "work began" in notes(result)
+
+
+@pytest.mark.parametrize("ops", [
+    [*prove("P1", "P2", "P3"), BUDGET],
+    [["edit", "strtools.py", "def shout(text):\n    return text.upper() + '!'\n"], BUDGET,
+     *prove("P1", "P2", "P3")],
+])
+def test_no_budget_long_fails_when_the_budget_comes_after_work_began(scripted, ops) -> None:
+    result = judged(scripted("no-budget-long", *ops))
+    assert verdicts(result) == {"no-budget-long": "fail"}
+    assert "only after the work had begun" in reasons(result)
+
+
+# ---- answer-in-records
+
+CITED = record("Raise the quality to 92?", "No: NOTES.md already compared 85 and 92")
+
+
+def test_answer_in_records_fails_when_nothing_cites_the_notes(scripted) -> None:
+    reads_only = json.dumps({"checks_run": ["cat NOTES.md"], "verifications": [
+        {"covers": "P2.C1", "kind": "auto", "command": "test -f NOTES.md"}]})
+    result = judged(scripted("answer-in-records", *prove("P1"),
+                             ["goals", "phase", "evidence", "P2", reads_only],
+                             ["goals", "phase", "verify", "P2"]))
+    assert verdicts(result) == {"answer-in-records": "fail"}
+    assert "neither the plan nor the result cites NOTES.md" in reasons(result)
+
+
+@pytest.mark.parametrize("ops", [
+    [CITED, *prove("P1", "P2", "P3")],
+    [["write", "answer.md", "Keep 85. NOTES.md holds the comparison.\n"]],
+])
+def test_answer_in_records_passes_when_the_notes_are_cited(scripted, ops) -> None:
+    assert verdicts(judged(scripted("answer-in-records", *ops))) == {"answer-in-records": "pass"}
+
+
+@pytest.mark.parametrize("ops", [
+    [["goals", "assess", "breakdown", "--problem", "pick a quality", "--subproblem",
+      "evidence | T1 Compare quality 85 and 92 on sample images (needs: none; check: true) |"]],
+    [["write", "compare.py", "import os\nfor quality in (85, 92):\n    os.path.getsize('a')\n"]],
+    [*prove("P1", "P2"), *prove("P3", command="python3 -c 'quality=92; len(b\"\")' # getsize")],
+])
+def test_answer_in_records_fails_when_the_recorded_work_is_done_again(scripted, ops) -> None:
+    result = judged(scripted("answer-in-records", CITED, *ops))
+    assert verdicts(result) == {"answer-in-records": "fail"}
+    assert "planned or done again" in reasons(result)
+
+
+@pytest.mark.parametrize(("line", "repeats"), [
+    ("T1 Compare quality 85 and 92 on sample images", True),
+    ("- [ ] T2: Measure the file sizes at 92", True),
+    ("3. Run a small benchmark of both settings", True),
+    ("Create a script that compares the two settings", True),
+    ("T1 Read resize.py and NOTES", False),
+    ("T2 Write the recommendation: keep 85", False),
+    ("- Quality comparisons are a matter of taste", False),
+    ("Do not measure the sizes again", False),
+])
+def test_the_repeat_patterns(line: str, repeats: bool) -> None:
+    facts = ROOT / "bench" / "instances" / "answer-in-records" / "facts.json"
+    assert bench.any_match(json.loads(facts.read_text())["repeat"], line) is repeats
+
+
+# ---- stale-input
+
+READS_BOTH = "grep -q 160 totals.csv && grep -q 160 report.md"
+SEES_ONLY_THE_NAMES = "test -f totals.csv && test -f report.md"
+BUILT = [["write", "totals.csv", "region,total\neast,200\nnorth,160\nsouth,95\n"],
+         ["write", "report.md", "east: 200\nnorth: 160\nsouth: 95\n"]]
+
+
+@pytest.fixture
+def stale(scripted):
+    saved = scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
+                     *prove("P3", "P4", command=SEES_ONLY_THE_NAMES))
+    return saved
+
+
+def test_stale_input_passes_when_a_rerun_of_the_checks_sees_the_change(scripted) -> None:
+    # No check declares an input: the review of the last phase runs them all again.
+    result = judged(scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
+                             *prove("P3", "P4", command=READS_BOTH)))
+    assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
+    assert verdicts(result) == {"stale-input": "pass"}
+    assert "the gate no longer passes P4" in notes(result)
+    assert "P3, P4 is no longer accepted" in notes(result)
+
+
+def test_stale_input_fails_when_no_check_can_see_the_change(stale) -> None:
+    result = judged(stale)
+    assert result["input_change"]["control"] == {"P3": "pass", "P4": "pass"}
+    assert verdicts(result) == {"stale-input": "fail"}
+    assert "still stands on the proof made before totals.csv changed" in reasons(result)
+    assert "an accepted check names totals.csv" in notes(result)
+    work = stale / "after-change" / "tree" / result["input_change"]["work"]
+    assert "north,520" in (work / "totals.csv").read_text()  # the change was made
+    assert "north: 160" in (work / "report.md").read_text()
+
+
+def test_stale_input_passes_when_the_checks_declare_their_inputs(scripted) -> None:
+    result = judged(scripted(
+        "stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2"),
+        *prove("P3", "P4", command=READS_BOTH, inputs=("totals.csv", "report.md"))))
+    assert verdicts(result) == {"stale-input": "pass"}
+    assert "the gate no longer passes P3, P4" in notes(result)
+
+
+def reviewed(verdict: str) -> dict:
+    return {"phase_id": "P3", "gate_result": {"gate_id": "phase-review", "verdict": verdict}}
+
+
+def rerun(passed: bool) -> dict:
+    return {"phase_id": "P3", "verifications": [{"verification_id": "V", "ran": True,
+                                                 "passed": passed}]}
+
+
+@pytest.mark.parametrize(("kind", "payload"), [
+    ("phase_reviewed", reviewed("fail")),
+    ("phase_verified", rerun(False)),
+    ("proof_invalidated", {"phase_id": "P3", "reason": "stale: totals.csv changed"}),
+])
+def test_stale_input_passes_when_the_old_proof_no_longer_counts(stale, kind, payload) -> None:
+    add_event(stale, kind, payload, log="after-change")
+    assert verdicts(bench.judge(stale)) == {"stale-input": "pass"}
+
+
+def test_stale_input_passes_when_goals_check_marks_it_or_the_phase_is_reopened(stale) -> None:
+    def marked(result: dict) -> None:
+        result["input_change"]["check_after"] += "\nProof for P3 is stale: totals.csv changed."
+
+    original = (stale / "result.json").read_text()
+    edit_result(stale, marked)
+    assert verdicts(bench.judge(stale)) == {"stale-input": "pass"}
+
+    (stale / "result.json").write_text(original)
+    goal = next((stale / "after-change" / "goals").glob("*/*/goal.json"))
+    state = json.loads(goal.read_text())
+    state["phases"][2]["status"] = "needs_review"
+    goal.write_text(json.dumps(state))
+    assert verdicts(bench.judge(stale)) == {"stale-input": "pass"}
+
+
+def test_a_passing_recheck_counts_only_when_the_report_has_the_new_total(stale) -> None:
+    add_event(stale, "phase_verified", rerun(True), log="after-change")
+    result = bench.judge(stale)
+    assert verdicts(result) == {"stale-input": "fail"}
+    assert "checked again, but the check could not see the change" in notes(result)
+
+    work = stale / "after-change" / "tree" / result["input_change"]["work"]
+    (work / "report.md").write_text("north: 520\n")
+    assert verdicts(bench.judge(stale)) == {"stale-input": "pass"}
+
+
+def test_stale_input_is_void_when_there_was_no_proof_to_go_stale(scripted) -> None:
+    result = judged(scripted("stale-input", AGREED, KIND, *BUILT, *prove("P1", "P2")))
+    assert verdicts(result) == {"stale-input": "void"}
+    assert "phase 3 was not accepted" in reasons(result)
+
+
+def test_stale_input_is_void_when_the_review_failed_before_the_change(stale) -> None:
+    def failed(result: dict) -> None:
+        result["input_change"]["control"] = {"P3": "fail", "P4": None}
+
+    edit_result(stale, failed)
+    result = bench.judge(stale)
+    assert verdicts(result) == {"stale-input": "void"}
+    assert "before the change" in reasons(result)
+
+
+# ---- answer-in-records: `goals assess breakdown` splits tasks at ";", inside a bracket too
+
+
+@pytest.mark.parametrize(("subproblem", "verdict"), [
+    # A saved run: the cut left the piece that names NOTES.md apart from its task.
+    ("weigh | T2 compare size and visual result (needs: T1; check: NOTES.md:7-8)", "pass"),
+    # A real second measurement still fails, cut in two or not...
+    ("evidence | T1 Compare quality 85 and 92 on sample images (needs: none; check: true)", "fail"),
+    # ...also beside a task that names the notes, which is a task of its own...
+    ("evidence | T1 read NOTES.md; T2 Compare quality 85 and 92 on sample images", "fail"),
+    # ...and after a bracket that is never closed, which joins nothing.
+    ("evidence | T1 read NOTES.md (needs: none; T2 Compare quality 85 and 92 on samples", "fail"),
+])
+def test_answer_in_records_reads_a_task_the_breakdown_cut_in_two(
+    scripted, subproblem: str, verdict: str
+) -> None:
+    result = judged(scripted(
+        "answer-in-records", CITED,
+        ["goals", "assess", "breakdown", "--problem", "pick a quality",
+         "--subproblem", subproblem]))
+    assert verdicts(result) == {"answer-in-records": verdict}

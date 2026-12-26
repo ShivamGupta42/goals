@@ -7,10 +7,6 @@ description: "Goals phase P2 (Inspect): turn what the user agreed to into a brie
 
 Look first, choose a path, and only then write tasks.
 
-Of PACERS (Pause, Assess, Choose, Execute, Review, Systemize), this skill runs
-the first three. Execute is P3 (`goals-build`), Review is P4, and Systemize
-comes later.
-
 ## Outcome rules, never traded away
 
 | Rule | Measured by |
@@ -26,12 +22,13 @@ comes later.
 
 1. **Pause.** Are you solving the user's problem, or grabbing the first answer
    that feels done? Note it in `--pause`.
-2. **Map what exists.** Find the files, commands, tests and limits that matter;
-   cite `path:line`. One empty search proves nothing: log an open question.
+2. **Map what exists.** Find the files, commands, tests and limits that matter,
+   and existing answers (records, notes, earlier results); cite `path:line`. One
+   empty search proves nothing: log an open question.
 3. **Assess.** Restate the want as a problem a test could settle. Ask why until
    the answer stops moving (`--why`). Split it into parts. If it recurs, name
    what feeds it (`--system`).
-4. **Hunt assumptions.** List, plainly, what you take for granted about code,
+4. **Hunt assumptions.** List what you take for granted about code,
    data, users and tools. Mark those the plan rests on that a P3 check
    could disprove:
    `goals assess assume "I'm assuming ..." --building "<what>" --toward "<part>" --depends --phase P3`.
@@ -40,21 +37,24 @@ comes later.
    the undoable:
    `goals decision record "How to build <x>" --choice "<path>" --by agent --phase P2 --why "<reason>; rejected <other>"`.
 6. **Write the tasks.** Each has one outcome, its inputs, and a check that
-   could fail. Fragile or widely used pieces go first, then one narrow path
+   could fail; in a research goal, give each part
+   `--adds "<what is new>"` (beyond existing answers). Fragile or widely used pieces go first, then one narrow path
    through the whole flow, then details. No circular waits.
 7. **Make criteria count.** Each measurable criterion inside the agreed want
    becomes
    `goals assess want "<property> — <meaning here>" --proof auto --phase P3`.
    New or changed wants need the user's yes, via a checkpoint.
 8. **Attack the plan once.** Use a fresh-context helper, or picture the plan
-   failing in six months and say that pass was not independent. Fix each
-   finding or list it under Known gaps.
-9. **Close.** Record it all (below), fix what `goals phase review P2` flags,
-   then `goals phase accept P2`.
+   failing and say it was not independent. Fix findings
+   or list them under Known gaps.
+9. **Close.** Record it all (below) and the agreed
+   `goals assess budget --tokens <n> --hours <h> --finish "<text>"`; if data or
+   tools may be missing, `goals assess precondition "<command>" --for "<question>"`.
+   Fix what `goals phase review P2` flags, then `goals phase accept P2`.
 
 ## Recording the plan
 
-Record the parts, tasks and unanswered questions:
+Parts, tasks and open questions:
 
 ```bash
 goals assess breakdown --phase P2 --problem "<want, as a testable problem>" \
@@ -62,9 +62,8 @@ goals assess breakdown --phase P2 --problem "<want, as a testable problem>" \
   --subproblem "<part> | T1 <task> (needs: none; check: <cmd>) | <open question>"
 ```
 
-Write `PLAN.md` in the folder of the evidence draft `goals next` prints; Goals
-keeps it out of git. Open with what you will do, why, the time it takes, and
-the call you need. Then a "Risks and limits" heading, each task with "worked
+Write `PLAN.md` beside the evidence draft `goals next` prints (git ignores it).
+Open with what, why, how long, and the call you need. Then a "Risks and limits" heading, each task with "worked
 when" and "drop when", "Not now" and "Known gaps".
 
 Prove both P2 criteria:

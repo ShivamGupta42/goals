@@ -64,6 +64,12 @@ class GateFactType(StrEnum):
     NO_PASSING_CHECK = "no_passing_check"
     MISSING_FALSIFIER = "missing_falsifier"
     CRITERION_UNVERIFIED = "criterion_unverified"
+    STALE_PROOF = "stale_proof"
+    NO_DECISION = "no_decision"
+    NO_BUDGET = "no_budget"
+    PRECONDITION_FAILED = "precondition_failed"
+    NOT_RECHECKED = "not_rechecked"
+    NO_KIND = "no_kind"
 
 
 class GateFindingCategory(StrEnum):
@@ -96,6 +102,12 @@ class EventType(StrEnum):
     DISCOVERY_REVISED = "discovery_revised"
     # Keep new members at the end: an older Goals skips an event type it does not know.
     SESSION_NOTE_RECORDED = "session_note_recorded"
+    GOAL_KIND_RECORDED = "goal_kind_recorded"
+    DECISION_AT_STAKE_RECORDED = "decision_at_stake_recorded"
+    BUDGET_RECORDED = "budget_recorded"
+    PRECONDITION_RECORDED = "precondition_recorded"
+    PRECONDITIONS_CHECKED = "preconditions_checked"
+    CHECKS_RERUN = "checks_rerun"
 
 
 class SessionNote(BaseModel):
@@ -127,6 +139,9 @@ class Event(BaseModel):
     caused_by: str | None = None
     trace_id: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
+    # The agent session that wrote it (set by the event store): its id, "agent" when the
+    # shell is only marked as one, or "" for a shell with neither.
+    host_session: str = ""
 
 
 class CheckpointKind(StrEnum):
@@ -192,6 +207,37 @@ class PhaseProtocol(BaseModel):
     validation_profiles: list[str] = Field(default_factory=list)
 
 
+class PreconditionResult(BaseModel):
+    """What the engine keeps of one run of a precondition: never the command or its output.
+
+    A precondition's output can hold paths, environment values or secrets, so only a hash
+    of it is stored.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    precondition_id: str
+    # Which command ran: a result says nothing about a precondition changed since.
+    command_sha256: str = ""
+    passed: bool
+    exit_code: int | None = None
+    output_sha256: str = ""
+
+
+class RerunResult(BaseModel):
+    """What the engine keeps of one check run again: never the command or its output."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phase_id: str
+    # The evidence the check belonged to: a result says nothing about newer evidence.
+    proof_revision: str = ""
+    verification_id: str
+    passed: bool
+    exit_code: int | None = None
+    output_sha256: str = ""
+
+
 class Phase(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -204,6 +250,11 @@ class Phase(BaseModel):
     evidence: "Evidence | None" = None
     reviews: list["GateResult"] = Field(default_factory=list)
     checkpoints: list[PhaseCheckpoint] = Field(default_factory=list)
+    # Written by the review gate only, and left out of the portable spec.
+    precondition_results: list[PreconditionResult] = Field(default_factory=list)
+    # The id of the last event that recorded or ran this phase's evidence (set on replay).
+    # A verdict, check result or accept that was worked out from an earlier one is refused.
+    proof_revision: str = ""
 
 
 class WorktreeLease(BaseModel):
@@ -243,6 +294,14 @@ class Verification(BaseModel):
     ran_at: str = ""
     exit_code: int | None = None
     output_sha256: str = ""
+    # Files the check reads, relative to the goal's folder. The paths are declared; the
+    # hashes are the engine's (taken just before the check ran). A changed or missing
+    # file makes a passing check stale: see ``goals.proof_inputs``.
+    inputs: list[str] = Field(default_factory=list)
+    input_sha256: dict[str, str] = Field(default_factory=dict)
+    # Engine-owned: it passed when verified and failed when run again before the goal
+    # finished. Only verifying it again, or new evidence, clears this.
+    rerun_failed: bool = False
 
 
 class EvidenceArtifact(BaseModel):
@@ -327,6 +386,9 @@ _REF_BEARING_FACTS = frozenset(
         GateFactType.CHECK_FAILED,
         GateFactType.MISSING_FALSIFIER,
         GateFactType.CRITERION_UNVERIFIED,
+        GateFactType.STALE_PROOF,
+        GateFactType.PRECONDITION_FAILED,
+        GateFactType.NOT_RECHECKED,
     }
 )
 
@@ -356,6 +418,20 @@ class GateFinding(BaseModel):
         return self
 
 
+#: Fact types added after the first eight. An older Goals refuses to load a review that
+#: lists one under ``findings``, but drops a field it does not know, so these are saved apart.
+_ADDED_FACTS = frozenset(
+    {
+        GateFactType.STALE_PROOF,
+        GateFactType.NO_DECISION,
+        GateFactType.NO_BUDGET,
+        GateFactType.PRECONDITION_FAILED,
+        GateFactType.NOT_RECHECKED,
+        GateFactType.NO_KIND,
+    }
+)
+
+
 class GateResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -366,8 +442,26 @@ class GateResult(BaseModel):
     p1: list[str] = Field(default_factory=list)
     p2: list[str] = Field(default_factory=list)
     findings: list[GateFinding] = Field(default_factory=list)
+    added_findings: list[GateFinding] = Field(default_factory=list)
+    # ``Phase.proof_revision`` of the evidence this review judged.
+    proof_revision: str = ""
     attempts: int = 1
     created_at: str = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def _keep_added_facts_apart(self) -> GateResult:
+        if any(finding.fact_type in _ADDED_FACTS for finding in self.findings):
+            self.added_findings = [
+                *self.added_findings,
+                *[f for f in self.findings if f.fact_type in _ADDED_FACTS],
+            ]
+            self.findings = [f for f in self.findings if f.fact_type not in _ADDED_FACTS]
+        return self
+
+    @property
+    def all_findings(self) -> list[GateFinding]:
+        """Every typed finding: read this, not one of the two saved lists."""
+        return [*self.added_findings, *self.findings]
 
 
 class DecisionOption(BaseModel):
@@ -649,6 +743,8 @@ class Subproblem(BaseModel):
     statement: str
     solves: str = ""
     tasks: list[str] = Field(default_factory=list)
+    # What these tasks add to the answers that already exist (research goals).
+    adds: str = ""
     assumption_ids: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
     audience_notes: dict[str, str] = Field(default_factory=dict)
@@ -1241,6 +1337,28 @@ class ModeAPlan(BaseModel):
     prompt: str
 
 
+class GoalBudget(BaseModel):
+    """What a goal may spend before someone asks whether it is still worth it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: int = Field(gt=0)
+    hours: float = Field(gt=0, allow_inf_nan=False)
+    finish: str
+    recorded_at: str = Field(default_factory=utc_now)
+
+
+class Precondition(BaseModel):
+    """A command that must succeed before the question can be decided on this machine."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    precondition_id: str = Field(default_factory=lambda: f"PC-{uuid4().hex[:8]}")
+    command: str
+    question: str
+    recorded_at: str = Field(default_factory=utc_now)
+
+
 class GoalSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1251,6 +1369,18 @@ class GoalSnapshot(BaseModel):
     definition_of_done: list[str] = Field(default_factory=list)
     status: GoalStatus = GoalStatus.ACTIVE
     autonomy: Literal["careful", "standard", "fast", "swarm"] = "standard"
+    # A research goal asks for an answer, review or evaluation; a build goal for a thing.
+    kind: Literal["research", "build"] = "build"
+    # True once `goals assess kind` has said which; a new goal must say before Execute.
+    kind_recorded: bool = False
+    # The decision that changes with the answer (research goals).
+    decision_at_stake: str = ""
+    budget: GoalBudget | None = None
+    # True on goals made by `goals start` and `goals create`: they need a budget to pass
+    # the gates. A goal stored before budgets has no such field, and one made by
+    # `goals run` is bounded by the run's caps; both are only warned.
+    budget_required: bool = False
+    preconditions: list[Precondition] = Field(default_factory=list)
     topology: WorktreeLease
     phases: list[Phase]
     current_phase: str | None = None

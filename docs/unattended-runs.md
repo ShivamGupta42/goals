@@ -251,7 +251,13 @@ A check command that Goals runs for a session is screened against the same list,
 strictly than the session's own commands. It is refused, not run and proves nothing when
 it holds a refused command, also behind `time`, `env`, `sh -c`, `uv run`, a redirect or
 a path to the program (`/bin/rm -rf`), inside `$(...)` or in a branch that would not
-run, and when it cannot be read. A script, `python -c` and `eval` still get through.
+run, and when it cannot be read. A goal's preconditions and the rerun of recorded checks
+are screened the same way; a refused recheck is "not rechecked", never a failure.
+Preconditions run under bash, and on macOS `/bin/sh` is bash, so what bash reads otherwise
+than sh counts as unreadable: `$'...'`, `$"..."`, `{a,b}` and `{1..3}`, `coproc`, `[[`,
+`function`, `builtin`, `select`, a function definition, `<(`, `>(`, `;&`, `|&`, `&>`, and
+any backslash-newline (write a check on one line). A script, `python -c` and `eval` still
+get through: the screen is a list of what to refuse, so it cannot be complete.
 
 **Allow more with `--allow`,** once per rule, in Claude Code's rule format:
 
