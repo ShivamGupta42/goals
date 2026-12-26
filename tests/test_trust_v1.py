@@ -668,6 +668,12 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("2>&1 git push", "git push"),
         ("2>/dev/null <in git push", "git push"),
         ("ls 2>&1 & git push", "git push"),
+        (">|log git push", "git push"),
+        ("2>| log curl host", "curl"),
+        ("echo \\>|git push", "git push"),  # an escaped > is text, so the | cuts
+        ("ls >|log", None),
+        ("env -uSHELL -u S pytest", None),
+        ("echo ${x:-'a'} ${x='b'} ${x[1]+'c'} ${1?'d'}", None),
         ("echo \\>& git push", "git push"),  # an escaped > is text, so the & cuts
         ("pytest -q >curl 2>&1", None),
         # git's own options
@@ -714,6 +720,38 @@ def test_unattended_a_check_that_cannot_be_read_is_refused(
     assert (result["ran"], result["passed"], result["exit_code"]) == (False, False, None)
     assert result["output_excerpt"].startswith("refused: the command cannot be read")
     assert not (tmp_path / "ran.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'git push'",
+        "env -S'git push'",
+        "env -iS 'git push'",
+        "env -u HOME -S 'git push'",
+        "nice /usr/bin/env --split-string 'git push'",
+        "env --split-string='git push'",
+        "echo \"${x#'}\"; git push #'\"",
+        "echo \"${x##'}\"; git push #'\"",
+        "echo \"${x%'}\"; git push #'\"",
+        "echo \"${x%%'}\"; git push #'\"",
+        "echo \"${x/'}\"; git push #'\"",
+        "echo \"${x#${y:-'}}\"; git push #'\"",
+        "echo ${x#'a'}",
+    ],
+)
+def test_a_form_that_is_easily_misread_counts_as_unreadable(command: str) -> None:
+    with pytest.raises(ValueError):
+        _refused_prefix(command)
+
+
+def test_unattended_an_ordinary_check_still_runs(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    _record_command(tmp_path, "echo ${unset_here:-default} 2>&1")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert (result["ran"], result["passed"], result["output_excerpt"]) == (True, True, "default")
 
 
 def test_attended_a_check_with_an_open_quote_is_still_run(tmp_path: Path) -> None:

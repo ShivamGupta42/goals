@@ -512,7 +512,7 @@ _WRAPPERS = {
     "exec": {"-a"},
     "nohup": set(),
     "nice": {"-n", "--adjustment"},
-    "env": {"-u", "--unset", "-C", "--chdir", "-P", "-S"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
 }
 _SHELLS = {"sh", "bash", "zsh", "dash"}
 #: The same options of a shell, of ``git`` and of ``uv run`` (from its help).
@@ -565,7 +565,12 @@ def _commands_in(
             commands += inner
             command += "$"  # stands for its output
         elif two == "${":
-            inner, at = _commands_in(text, at + 2, "}", quoted or in_quotes)
+            start = at + 2
+            inner, at = _commands_in(text, start, "}", quoted or in_quotes)
+            # After any operator but - = + ? a shell may read a single quote another way.
+            default = r"!?(?:\w+|[@*#?$!-])(?:\[[^]]*\])?:?[-=+?]"
+            if "'" in text[start:at] and not re.match(default, text[start:at]):
+                raise ValueError("a single quote in a ${...}")
             commands += inner[:-1]  # the last one is the text of the ${...} itself
             command += "$"
         elif char == "`":
@@ -583,7 +588,8 @@ def _commands_in(
         elif end == "}" and char != end:
             command += char
             at += 1
-        elif char == "&" and re.search(r"(?<!\\)[<>]$", command):  # `2>&1` does not cut
+        elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
+            # `2>&1` and `>|log` are redirects: no cut
             command += char
             at += 1
         elif char == "#" and could_start:
@@ -624,7 +630,7 @@ def _plain_command(words: list[str]) -> list[str]:
         if word and set(word) <= {"<", ">"}:
             if plain and plain[-1].isdigit():  # the 2 of `2>log`
                 plain.pop()
-            if next(rest, "") == "&":  # `>& log`
+            if next(rest, "") in ("&", "|"):  # `>& log`, `>| log`
                 next(rest, "")
         else:
             plain.append(word)
@@ -639,6 +645,9 @@ def _plain_command(words: list[str]) -> list[str]:
             return []  # only asks where a program is
         elif name in _WRAPPERS:
             plain = _after_options(after, _WRAPPERS[name])
+            options = after[: len(after) - len(plain)]
+            if name == "env" and any(re.match(r"-(?:[^-uCP]*S|-s)", o) for o in options):
+                raise ValueError("env -S holds a command as text")
         elif name == "uv" and _after_options(after, _UV_VALUES)[:1] == ["run"]:
             plain = _after_options(_after_options(after, _UV_VALUES)[1:], _UV_VALUES)
         elif name == "git":
