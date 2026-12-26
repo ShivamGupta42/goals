@@ -738,3 +738,41 @@ def test_a_backgrounded_piece_cannot_stop_the_command(command: str) -> None:
 )
 def test_a_foreground_piece_can_stop_the_command(command: str) -> None:
     assert not is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "exit 0 ; false & exit 1 ; true",
+        "exit 0 ; pytest",
+        "pytest; exit 0; exit 1",
+        # The `|| false` is skipped because the `set -e` before it succeeds.
+        "true & set -e || false ; true",
+        "set -e; false || true || false; true",
+    ],
+)
+def test_nothing_after_an_exit_0_or_in_a_skipped_part_can_fail(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest || exit 1; exit 0; true",
+        "set -e; pytest; exit 0",
+        # Here the `exit 0` may never run: a block, a subshell, a pipe or a heredoc holds it.
+        "false && {\nexit 0\n}; pytest",
+        "if true; then :; else\nexit 0\nfi; pytest",
+        "(\nexit 0\n)\npytest",
+        "true |\nexit 0; pytest",
+        "cat <<EOF\nexit 0\nEOF\npytest",
+        "exit 0 > /nonexistent/out; pytest",
+        "exit 0 & pytest",
+        # A `&` later in the list sends the `exit 0` to the background.
+        "exit 0 && true & pytest",
+        "exit 0 || true & pytest; true && pytest",
+        "exit 0 && { true; } & pytest",
+    ],
+)
+def test_an_exit_0_that_may_not_run_cuts_nothing(command: str) -> None:
+    assert not is_empty_check(command)

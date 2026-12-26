@@ -128,7 +128,8 @@ command whose last part always exits 0 (`pytest || true`, `pytest; true`,
 `pytest; echo done`), or a chain an earlier part already decided (`true || false`;
 `is_empty_check` in `src/goals/empty_checks.py`). An earlier `exit 1`, or a
 failing step under `set -e`, keeps it from being flagged, also when it follows a
-lone `&`. It is computed when read
+lone `&`. Nothing after an `exit 0`
+that always runs is read. It is computed when read
 and never stored. Under `GOALS_UNATTENDED` such a check does not cover a
 criterion, a load-bearing assumption or a `--proof auto` property, and the finding
 names it. In a normal run it still counts, and the review and accept output, `goals

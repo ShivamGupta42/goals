@@ -165,3 +165,12 @@ def test_the_create_command_carries_the_same_advice() -> None:
     assert REVIEWER_ADVICE in text
     assert "not a gate" in text
     assert "same evidence file" in text and "again" in text
+
+
+def test_mode_a_prompt_names_the_exported_files_where_they_are(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GOALS_HOME", str(tmp_path / "home"))
+
+    prompt = build_mode_a_plan(snapshot_for(tmp_path), "auto").prompt
+
+    assert f"`{tmp_path}/.goals/GOAL.md` and `{tmp_path}/.goals/goal-state.json`" in prompt
+    assert "refresh `.goals/GOAL.md` and `.goals/goal-state.json`" in prompt

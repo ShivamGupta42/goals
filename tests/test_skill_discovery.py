@@ -363,3 +363,27 @@ def test_install_that_fails_to_copy_leaves_nothing_behind(monkeypatch, tmp_path:
         install_bundled_skills(["claude"], bundled_dir=bundled, target_dirs=dirs)
 
     assert list(dirs["claude"].iterdir()) == []
+
+
+def test_install_keeps_the_backup_when_a_partial_swap_cannot_be_rolled_back(
+    monkeypatch, tmp_path: Path
+) -> None:
+    bundled, dirs = _bundled_demo(tmp_path)
+    root = dirs["claude"]
+    old = _write_skill(root, "demo", description="An older copy.") / "SKILL.md"
+    old_text = old.read_text(encoding="utf-8")
+    replace = os.replace
+
+    def failing(source, target) -> None:
+        if Path(target) == root / "demo":
+            Path(target).mkdir(exist_ok=True)  # something is left at the destination
+            raise OSError("disk says no")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", failing)
+
+    with pytest.raises(OSError, match="disk says no"):
+        install_bundled_skills(["claude"], force=True, bundled_dir=bundled, target_dirs=dirs)
+
+    kept = list(root.glob(".demo.goals-*/old/SKILL.md"))
+    assert [path.read_text(encoding="utf-8") for path in kept] == [old_text]

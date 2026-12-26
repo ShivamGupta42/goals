@@ -286,6 +286,7 @@ def _copy_into_place(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f".{dest.name}.goals-", dir=dest.parent))
     tmp, backup = work / "new", work / "old"
+    finished = False
     try:
         shutil.copytree(src, tmp)
         if dest.exists():
@@ -296,8 +297,9 @@ def _copy_into_place(src: Path, dest: Path) -> None:
             if backup.exists():
                 os.replace(backup, dest)  # roll back to the original
             raise
+        finished = True
     finally:
-        if dest.exists() or not backup.exists():
+        if finished or not backup.exists():
             shutil.rmtree(work)
         else:
             # The roll back failed too: the backup is the only copy of the original.

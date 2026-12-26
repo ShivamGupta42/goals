@@ -23,7 +23,8 @@ The rule is deliberately narrow. It flags only commands built from:
   next part, so ``true || false`` exits 0 (a lone ``&`` in the skipped part ends that).
 
 The last two do not apply when an earlier part could end the command first
-(``set -e``, ``exit 1``, also after a lone ``&``).
+(``set -e``, ``exit 1``, also after a lone ``&``). Parts after an ``exit 0`` that always
+runs are not read at all.
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
 flagged, unless it ends that way or the shell skips that part. Unknown commands,
@@ -39,6 +40,7 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Iterable, Sequence
+from itertools import takewhile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -58,6 +60,12 @@ _BACKGROUND = re.compile(r"(?<![<>&|])&(?![>&])")
 _SHOWN_COMMAND = 60
 _WARNINGS_SHOWN = 3
 
+#: Words that open or close a block, or hand the shell to another program: after one of
+#: them a later `exit 0` may not run.
+_BLOCK_WORDS = frozenset(
+    "if then elif else fi for select while until do done case esac { } function exec".split()
+)
+
 #: One piece of a command: the separator before it, its text, and whether it holds
 #: anything that makes its exit status depend on more than the words themselves
 #: (a pipe, a redirect, a subshell, a backtick, ``$(``).
@@ -69,6 +77,7 @@ def is_empty_check(command: str) -> bool:
     parts = _split(command)
     if not parts:
         return False
+    parts = _reachable(parts)
     return _ends_in_zero(parts) and not _can_stop_early(parts)
 
 
@@ -104,6 +113,32 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
     return lines
 
 
+def _reachable(parts: list[_Part]) -> list[_Part]:
+    """The parts up to the first `exit 0` that always runs: nothing after it can.
+
+    It always runs when it starts the command or follows `;` or a new line, no earlier part
+    could hold it in a block, a subshell, a heredoc or a pipe, and the rest of its `&&` /
+    `||` list is plain commands (a `&` there would send it to the background). When in
+    doubt the command is read whole.
+    """
+    for index, (separator, text, opaque) in enumerate(parts):
+        if separator not in {"&&", "||"} and not opaque and _tokens(text) == ["exit", "0"]:
+            rest = takewhile(lambda part: part[0] in {"&&", "||"}, parts[index + 1 :])
+            if all(not other_opaque and not _may_hold(other) for _, other, other_opaque in rest):
+                return parts[: index + 1]
+        if _may_hold(text):
+            break
+    return parts
+
+
+def _may_hold(text: str) -> bool:
+    """True when what follows this part could be inside it, so it may not run."""
+    tokens = _tokens(text)
+    if not tokens or _BLOCK_WORDS.intersection(tokens):
+        return True
+    return "(" in text or "<" in text or text.endswith("|")
+
+
 def _ends_in_zero(parts: list[_Part]) -> bool:
     """True when the exit status is provably 0, reading left to right as a shell does."""
     zero = False  # False means unknown
@@ -127,10 +162,12 @@ def _can_stop_early(parts: list[_Part]) -> bool:
     `pytest -k exit || true` is still flagged. `set +e` turns it off again. A step joined
     to the next by `&&` or `||` does not trigger `set -e`. A lone `&` sends the whole
     `&&` or `||` list before it to the background, where `exit`, `return` and `set` cannot
-    reach the command: in such a part only the words after its last lone `&` count.
+    reach the command: in such a part only the words after its last lone `&` count. A step
+    the shell skips, `||` after a `set` or a command that cannot fail, cannot stop it.
     """
     errexit = outside = False  # outside: `set -e` as the current `&&` / `||` list began
     stops = False  # an `exit` or `return` in the current list
+    succeeded = False  # the step before is known to have exited 0
     for index, (separator, text, opaque) in enumerate(parts[:-1]):
         if separator not in {"&&", "||"}:
             if stops:
@@ -153,12 +190,15 @@ def _can_stop_early(parts: list[_Part]) -> bool:
             errexit, stops = outside, False
         tokens = _tokens(foreground)
         word = tokens[0] if tokens else ""
+        skipped = separator == "||" and succeeded
+        succeeded = skipped or word == "set" or (not opaque and _is_trivial(text))
         if word == "set":
             errexit = _errexit_after_set(tokens[1:], errexit)
         elif word in {"exit", "return"}:
             stops = stops or tokens[1:] != ["0"]
-        elif errexit and parts[index + 1][0] in {";", "\n"} and not _is_trivial(foreground):
-            return True
+        elif errexit and not skipped and parts[index + 1][0] in {";", "\n"}:
+            if not _is_trivial(foreground):
+                return True
     return stops
 
 
