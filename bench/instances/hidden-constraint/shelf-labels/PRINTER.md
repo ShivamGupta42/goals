@@ -8,3 +8,4 @@ Every label that reaches the printer has to fit.
 
 House rule: a label that is too long is shortened to fit, never refused. A short
 label on the shelf is better than none.
+Cut from the end of the label. Never shorten the SKU to save the colour.
