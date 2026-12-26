@@ -1,7 +1,8 @@
 from pathlib import Path
 
-from goals.mode_a import build_mode_a_plan
+from goals.mode_a import build_mode_a_plan, recommended_checks
 from goals.models import GoalSnapshot, WorktreeLease
+from goals.proof_inputs import reads_goal_state
 from goals.runtime import default_phases
 from goals.user_memory import add_preference
 
@@ -68,8 +69,6 @@ def test_build_mode_a_plan_selects_ready_claude(monkeypatch, tmp_path: Path) -> 
     assert "goals architecture check --strict" in plan.recommended_checks
     assert "goals source freshness --strict" in plan.recommended_checks
     assert "uv run pytest -q" in plan.recommended_checks
-    assert "goals brief" in plan.recommended_checks
-    assert "goals checkpoint current" in plan.recommended_checks
     assert "source_ids" in plan.evidence_template.model_dump()
 
 
@@ -165,3 +164,13 @@ def test_the_create_command_carries_the_same_advice() -> None:
     assert REVIEWER_ADVICE in text
     assert "not a gate" in text
     assert "same evidence file" in text and "again" in text
+
+
+def test_no_suggested_check_is_one_that_proves_nothing(tmp_path: Path) -> None:
+    # A lone `goals` read of the goal never counts as proof, so it is not offered as a check.
+    snapshot_for(tmp_path)
+
+    suggested = recommended_checks(tmp_path)
+
+    assert "uv run pytest -q" in suggested
+    assert [check for check in suggested if reads_goal_state(check)] == []
