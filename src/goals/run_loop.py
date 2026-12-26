@@ -220,7 +220,12 @@ from goals.runner.lock import (
     read_lock,
 )
 from goals.runner.stop import STOP_NAME, clear_stop, stop_requested
-from goals.runtime import append_event, claim_worktree, load_active_snapshot
+from goals.runtime import (
+    append_event,
+    claim_worktree,
+    held_to_research,
+    load_active_snapshot,
+)
 from goals.storage import EventStore, GoalsError, derive_snapshot
 
 #: The prompt of every step, unless the caller gives the first step of a start another.
@@ -701,7 +706,7 @@ class _Run:
                              partial(record_checkpoint, self.folder, phase.phase_id,
                                      item.checkpoint_id, status=CheckpointStatus.NEEDS_USER,
                                      summary=item.asked_summary)))  # not a waiver's words
-        if self.settled.kind == "research" and now.kind == "build":
+        if self.settled.research and not now.research:
             # The yes that allowed it is asked again above, so the change it allowed goes too.
             todo.append(("goals assess kind research", "made the goal research again",
                          partial(_record_kind, self.folder, "research")))
@@ -924,8 +929,9 @@ class _Settled:
     questions: dict[tuple[str, str], tuple[bool, str]]
     #: Each accepted phase -> how often the log accepts it, so one accepted again differs.
     accepted: dict[str, int]
-    #: The goal's kind: a research goal called build since rests on a yes the undo withdraws.
-    kind: str = "build"
+    #: Whether the goal is held to the research rules (`held_to_research`): one called
+    #: build since rests on a yes the undo withdraws.
+    research: bool = False
 
 
 def _settled_in(events: list[Event], snapshot: GoalSnapshot) -> _Settled:
@@ -938,7 +944,8 @@ def _settled_in(events: list[Event], snapshot: GoalSnapshot) -> _Settled:
                if event.event_type == EventType.PHASE_ACCEPTED]
     return _Settled(questions, {phase.phase_id: accepts.count(phase.phase_id)
                                 for phase in snapshot.phases
-                                if phase.status == PhaseStatus.ACCEPTED}, snapshot.kind)
+                                if phase.status == PhaseStatus.ACCEPTED},
+                    held_to_research(snapshot))
 
 
 def _record_kind(folder: Path, kind: str) -> None:

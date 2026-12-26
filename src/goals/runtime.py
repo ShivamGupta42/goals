@@ -1463,49 +1463,62 @@ def _closed_on_the_users_word(checkpoint: dict) -> bool:
     )
 
 
+def held_to_research(snapshot: GoalSnapshot) -> bool:
+    """Whether the goal is held to the research rules: recorded as research, or naming a
+    decision with no kind recorded. Calling it build then needs the user's yes."""
+    return snapshot.kind == "research" or (
+        bool(snapshot.decision_at_stake.strip()) and not snapshot.kind_recorded
+    )
+
+
 def build_relabel_check(cwd: Path) -> tuple[str, str]:
     """``(refusal, note)`` for calling this goal a build goal: why it can't be done without
     the user, or "", and what to say about the yes that allows it, or "".
 
     A research goal must name the decision its answer supports; switching it to build
-    would drop that rule, so only the user's yes, given to a question asked since the goal
-    last became research, allows it. A question put before that, on any phase, answers
-    nothing now, and a reply that one change of kind used never allows another.
+    would drop that rule, so only the user's yes allows it. The yes must close the
+    question of its own phase, put since the goal last became research, on a reply
+    recorded after that question; a reply that one change of kind used never allows
+    another.
     """
     snapshot = load_active_snapshot(cwd)
-    asked_as_research = snapshot.kind == "research" or (
-        bool(snapshot.decision_at_stake.strip()) and not snapshot.kind_recorded
-    )
-    if not asked_as_research:
+    if not held_to_research(snapshot):
         return "", ""
-    asked_at, asked, yes = "", False, None
-    seen: set[str] = set()  # when each change-kind question was put, on any phase
+    yes = None
+    asked: dict[str, tuple[str, int]] = {}  # phase -> (asked_at, log position) of its question
+    seen: set[str] = set()  # when each question was put, on any phase
     stale: set[str] = set()  # those put before the goal last became research
     used: set[str] = set()  # the replies earlier changes of kind rested on
-    for event in EventStore(active_goal_dir(cwd)).read_events():
+    replies: dict[str, int] = {}  # reply id -> its log position
+    for position, event in enumerate(EventStore(active_goal_dir(cwd)).read_events()):
         if event.event_type == EventType.DECISION_AT_STAKE_RECORDED or (
             event.event_type == EventType.GOAL_KIND_RECORDED
             and event.payload.get("kind") == "research"
         ):
-            asked, yes = False, None  # an earlier yes was about an earlier state
+            yes = None  # an earlier yes was about an earlier state
             stale |= seen
         elif event.event_type == EventType.GOAL_KIND_RECORDED and yes is not None:
             used.add(yes.get("user_message_id") or "")
+        elif event.event_type == EventType.USER_MESSAGE_RECORDED:
+            message_id = (event.payload.get("message") or {}).get("message_id", "")
+            replies.setdefault(message_id, position)
         if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
             continue
         checkpoint = event.payload.get("checkpoint") or {}
         if checkpoint.get("checkpoint_id") != CHANGE_KIND_CHECKPOINT:
             continue
-        when = checkpoint.get("asked_at") or ""
-        if when in stale:
-            continue  # closing an old question again is no answer to the goal as it is now
-        if when:
-            seen.add(when)
-        if when and when != asked_at:
-            asked, asked_at = True, when
+        phase_id = event.payload.get("phase_id", "")
+        if checkpoint.get("asked_at"):  # put to the user (again): this phase's question now
+            asked[phase_id] = (checkpoint["asked_at"], position)
+            seen.add(checkpoint["asked_at"])
+            yes = None
+            continue
+        question = asked.get(phase_id)
+        if question is None or question[0] in stale:
+            continue  # it closes no question put since the goal last became research
         reply = checkpoint.get("user_message_id") or ""
-        fresh = not (reply and reply in used)
-        yes = checkpoint if asked and fresh and _closed_on_the_users_word(checkpoint) else None
+        valid_reply = not reply or (reply not in used and replies.get(reply, -1) > question[1])
+        yes = checkpoint if valid_reply and _closed_on_the_users_word(checkpoint) else None
     if yes is not None:
         note = (
             ""

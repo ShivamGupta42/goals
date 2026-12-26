@@ -17,7 +17,7 @@ from typer.testing import CliRunner
 from goals import runtime
 from goals.agent_hooks import MAX_TOKENS_ENV, stop_payload
 from goals.cli import app
-from goals.models import Event, EventType, UserMessage
+from goals.models import CheckpointStatus, Event, EventType, UserMessage
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
 
@@ -834,6 +834,52 @@ def test_an_old_yes_on_another_phase_does_not_turn_research_into_build(repo: Pat
 
     assert "change-kind" in _fails("assess", "kind", "build")
     assert load_active_snapshot(repo).kind == "research"
+
+
+def test_a_question_on_p2_does_not_validate_a_close_on_p1(repo: Path) -> None:
+    # The yes to P1's question came before the goal became research again; P2's question
+    # is the one that counts now, and the user has not said yes to it.
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P1", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "yes, just build it")
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_an_old_yes_never_used_for_a_change_does_not_count_later(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _users_yes_to_change_the_kind(repo)  # closed on the user's yes, but never used
+    _ok("assess", "decision", "whether to replace module X")  # the goal is research again
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_a_reply_recorded_before_the_question_does_not_count(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _say(repo, "yes")
+    early = load_active_snapshot(repo).user_messages[-1].message_id
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    # A close written straight into the log (an older Goals, or by hand) citing that reply.
+    asked = next(c for c in _phase(repo, "P2").checkpoints if c.checkpoint_id == "change-kind")
+    closed = asked.model_copy(update={"status": CheckpointStatus.PASSED, "user_message_id": early,
+                                      "asked_at": "", "needs_user": False})  # fmt: skip
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id,
+        event_type=EventType.PHASE_CHECKPOINT_RECORDED,
+        payload={"phase_id": "P2", "checkpoint": closed.model_dump()}))  # fmt: skip
+
+    assert "change-kind" in _fails("assess", "kind", "build")
 
 
 def test_the_agent_cannot_say_yes_to_the_change_itself(repo: Path) -> None:

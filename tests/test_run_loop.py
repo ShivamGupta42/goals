@@ -1403,6 +1403,20 @@ def test_a_tripped_step_has_its_change_of_kind_undone(tmp_path: Path) -> None:
     assert build_relabel_check(folder)[0] != ""  # the made-up yes no longer counts
 
 
+def test_a_goal_held_to_its_decision_is_held_again_after_the_undo(tmp_path: Path) -> None:
+    # A decision and no recorded kind: build_relabel_check treats it as research too.
+    folder = git_project(tmp_path)
+    append_event(folder, Event(goal_id="ship-it", event_type=EventType.DECISION_AT_STAKE_RECORDED,
+                               payload={"decision": "whether to replace X"}))  # fmt: skip
+    assert build_relabel_check(folder)[0] != ""
+
+    result = run(folder, Script(step(relabels_research_as_build)))
+
+    assert "made the goal research again" in result.decision.reason
+    assert load_active_snapshot(folder).kind == "research"
+    assert build_relabel_check(folder)[0] != ""
+
+
 def test_a_new_run_after_the_undo_waits_on_the_person(tmp_path: Path) -> None:
     folder = git_project(tmp_path)
     run(folder, Script(step(approves_its_own_work)))
