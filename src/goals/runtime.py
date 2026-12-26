@@ -1260,6 +1260,9 @@ def verify_phase(
     ``inputs`` are files every check of this run reads, on top of those each check
     declares. Their hashes are taken before the check runs, and they stay with the
     check, so a later run hashes them again.
+
+    A check an unattended run refuses is not run. One the engine ran before on this
+    evidence keeps that result, as it was, and says why it was ``refused`` beside it.
     """
     refuse_inside_a_check(f"goals phase verify {phase_id}")
     snapshot = load_active_snapshot(cwd)
@@ -1293,6 +1296,11 @@ def verify_phase(
             )
     results: list[dict] = []
     for v in auto:
+        refusal = check_refusal(v.command)
+        if refusal and v.ran:  # only the engine sets ``ran``, and new evidence clears it
+            kept = v.model_dump(exclude={"covers", "kind", "command", "rationale"})
+            results.append({**kept, "refused": refusal})
+            continue
         paths = list(dict.fromkeys([*v.inputs, *inputs]))
         hashes = input_hashes(worktree, paths)
         results.append(

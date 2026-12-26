@@ -84,10 +84,11 @@ of reviews, so a pass can never ride on older proof.
 `_run_check` in `src/goals/runtime.py`: a phase's checks at verify, the goal's
 preconditions, and the rerun of recorded checks. So all three are held to the same
 rules: in an unattended run the deny screen (`check_refusal`) refuses a command
-before it starts (it counts as not run and not passed; a refused recheck is "not
-rechecked"); a timeout stops the command's whole process tree; output that is not
-valid text is decoded with replacements, never a crash. Preconditions alone run
-under `bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
+before it starts (it counts as not run and not passed, but a check Goals already ran
+on the same evidence keeps that result; a refused recheck is "not rechecked"); a
+timeout stops the command's whole process tree; output that is not valid text is
+decoded with replacements, never a crash. Preconditions alone run under
+`bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
 
 **No checks inside a check.** Every command the executor starts carries
 `GOALS_IN_CHECK=1` in its environment. While it is set (to anything but empty),

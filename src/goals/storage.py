@@ -396,7 +396,8 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                         verification.output_sha256 = result.get("output_sha256", "")
                         verification.inputs = result.get("inputs", verification.inputs)
                         verification.input_sha256 = result.get("input_sha256", {})
-                        verification.rerun_failed = False
+                        # Set only in a result kept because the check was refused.
+                        verification.rerun_failed = bool(result.get("rerun_failed"))
                 phase.evidence.artifacts = [
                     EvidenceArtifact.model_validate(
                         _drop_unknown_fields(item, EvidenceArtifact)

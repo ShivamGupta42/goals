@@ -2655,9 +2655,16 @@ def phase_verify(
         for r in report.results:
             mark = "PASS" if r["passed"] else "FAIL"
             why = "" if r["ran"] else f" ({r['output_excerpt']})"  # refused, or could not start
+            if "refused" in r:
+                earlier = "passed" if r["passed"] else "failed"
+                mark = "NOT RUN"
+                why = f" ({r['refused']}; not run again, so its earlier result stays: {earlier})"
             typer.echo(f"  [{mark}] {r['verification_id']}{why}")
+        kept = sum("refused" in r for r in report.results)
+        note = f" {kept} of them not run again, counted by the earlier result." if kept else ""
         typer.echo(
             f"Verified {phase_id}: {report.passed_count}/{len(report.results)} automated check(s) passed."
+            + note
         )
         if not report.passed:
             raise typer.Exit(1)

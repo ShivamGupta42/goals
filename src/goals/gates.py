@@ -210,6 +210,17 @@ def _tasks_without_adds(snapshot: GoalSnapshot, limit: int = 3) -> list[str]:
     return notes
 
 
+def _verify_step(phase: Phase, v: Verification) -> str:
+    """How to get a new result for this check: verify, where this run may run it."""
+    if not _refused_here(v.command):
+        return f"Run `goals phase verify {phase.phase_id}`"
+    return (
+        "A verify here does not run it, because an unattended run refuses its command: "
+        f"replace the check with one that may run here (record {phase.phase_id}'s evidence "
+        f"again), or, in a watched session, run `goals phase verify {phase.phase_id}`"
+    )
+
+
 def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
     """One finding per check of this phase that passed once and no longer counts.
 
@@ -230,7 +241,7 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
                 f"Check {v.verification_id} in {phase.phase_id} (covers {v.covers}) passed "
                 f"when it was verified and failed when it was run again ({code}), so "
                 f"{phase.phase_id}'s proof is stale and {phase.phase_id} does not count as "
-                f"accepted. Fix the cause, then run `goals phase verify {phase.phase_id}`, "
+                f"accepted. Fix the cause. {_verify_step(phase, v)}, then "
                 f"`goals phase review {phase.phase_id}` and `goals phase accept "
                 f"{phase.phase_id}`. If the check could only hold part-way through the goal, "
                 "record that phase's evidence again with one that still holds."
@@ -238,7 +249,7 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
         elif worktree is not None and (reason := stale_reason(v, worktree)):
             message = (
                 f"Check {v.verification_id} (covers {v.covers}) is stale: {reason}. "
-                f"Run `goals phase verify {phase.phase_id}` again."
+                f"{_verify_step(phase, v)} again."
             )
         else:
             continue
@@ -290,16 +301,13 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     a phase that still says accepted. A rerun's own failures are told by ``stale_proof``.
     """
     checks = phase.evidence.verifications if phase.evidence is not None else []
-    again = (
-        f"Run `goals phase verify {phase.phase_id}`, then `goals phase review {phase.phase_id}`."
-    )
     findings = [
         GateFinding(
             fact_type=GateFactType.STALE_PROOF,
             message=(
                 f"{phase.phase_id}'s proof is not whole: its check {v.verification_id} (covers "
                 f"{v.covers}) {'failed the last time it ran' if v.ran else 'was never run'}. "
-                f"{again}"
+                f"{_verify_step(phase, v)}, then `goals phase review {phase.phase_id}`."
             ),
             ref=v.verification_id,
         )
