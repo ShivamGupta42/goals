@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 from goals.checkpoints import (
@@ -27,8 +28,8 @@ from goals.models import (
     utc_now,
 )
 from goals.gates import GATE_APPROVALS, auto_check_proves, unattended_run
-from goals.runtime import append_event, load_active_snapshot
-from goals.storage import GoalsError
+from goals.runtime import active_goal_dir, append_event, load_active_snapshot
+from goals.storage import EventStore, GoalsError
 
 
 def current_checkpoint(cwd: Path) -> CurrentCheckpointBrief:
@@ -175,6 +176,7 @@ def record_checkpoint(
     notes: str = "",
     user_message_id: str | None = None,
     unverified: bool = False,
+    confirm_person: Callable[[str], bool] | None = None,
 ) -> PhaseCheckpoint:
     """Record or update a checkpoint.
 
@@ -229,6 +231,8 @@ def record_checkpoint(
         closing=closing,
         user_message_id=user_message_id,
         unverified=unverified,
+        session_on_record=lambda: _seen_by_a_host_session(cwd),
+        confirm_person=confirm_person,
     )
     # Asking starts the reply window. An edit to an already-asked checkpoint keeps
     # it (so the user's answer still counts); an explicit --status needs_user
@@ -283,6 +287,8 @@ def record_checkpoint(
 #: user-prompt hook receives the same id, so a reply can be tied to the session
 #: that asked. Unknown host → no stamp → any reply after asking counts.
 HOST_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID",)
+#: What Claude Code sets in its sessions' shells: the session's id and `CLAUDECODE`.
+AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
 
 
 def current_host_session() -> str:
@@ -333,6 +339,7 @@ def waive_checkpoint(
         closing=True,
         user_message_id=user_message_id,
         unverified=unverified,
+        session_on_record=lambda: _seen_by_a_host_session(cwd),
     )
     checkpoint = existing.model_copy(
         update={
@@ -381,6 +388,8 @@ def _closing_provenance(
     closing: bool,
     user_message_id: str | None,
     unverified: bool,
+    session_on_record: Callable[[], bool],
+    confirm_person: Callable[[str], bool] | None = None,
 ) -> tuple[str, bool]:
     """Decide how a checkpoint may be closed; return (cited message id, unverified).
 
@@ -410,13 +419,8 @@ def _closing_provenance(
         return replies[-1].message_id, False
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
-        if checkpoint_id in GATE_APPROVALS and current_host_session():
-            raise GoalsError(
-                f"{phase_id} checkpoint {checkpoint_id} lifts a rule of this goal, so an agent "
-                "session can't close it with --unverified. Ask the user, end your turn, and "
-                "close it on their recorded reply. Where the host records none, they run this "
-                "command themselves in their own terminal."
-            )
+        if checkpoint_id in GATE_APPROVALS:
+            _require_a_person(phase_id, checkpoint_id, session_on_record(), confirm_person)
         return "", True  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
         otherwise = (
@@ -448,6 +452,42 @@ def _closing_provenance(
         "been recorded since it was asked. Ask them and wait for their answer — Goals records "
         f"it when they reply. {otherwise}"
     )
+
+
+def _require_a_person(
+    phase_id: str,
+    checkpoint_id: str,
+    session_on_record: bool,
+    confirm_person: Callable[[str], bool] | None,
+) -> None:
+    """The approvals that lift a rule fail closed. With no recorded reply, only a person who
+    confirms at a terminal can give one, on a goal no agent session has touched."""
+    label = (
+        f"{phase_id} checkpoint {checkpoint_id} lifts a rule of this goal, so --unverified"
+    )
+    agent = [name for name in AGENT_SHELL_ENV if os.environ.get(name)]
+    if agent or session_on_record:
+        why = f"{agent[0]} is set" if agent else "an agent session is on this goal's record"
+        raise GoalsError(
+            f"{label} can't close it: {why}. It needs the user's reply: ask them, end your "
+            "turn, and close it on the recorded reply."
+        )
+    question = f"{phase_id} {checkpoint_id}: do you approve this yourself?"
+    if confirm_person is None or not confirm_person(question):
+        raise GoalsError(f"{label} needs you to say yes at an interactive terminal.")
+
+
+def _seen_by_a_host_session(cwd: Path) -> bool:
+    """Whether a host session is on this goal's record: a reply it recorded, or a question
+    asked from it. A closed checkpoint forgets who asked, so the log is read."""
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.event_type == EventType.USER_MESSAGE_RECORDED:
+            if (event.payload.get("message") or {}).get("session_id"):
+                return True
+        elif event.event_type == EventType.PHASE_CHECKPOINT_RECORDED:
+            if (event.payload.get("checkpoint") or {}).get("asked_session"):
+                return True
+    return False
 
 
 def _clip(text: str, limit: int = 160) -> str:

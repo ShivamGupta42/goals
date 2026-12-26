@@ -55,7 +55,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import goals
-from goals.checkpoint_workflows import HOST_SESSION_ENV_VARS
+from goals.checkpoint_workflows import AGENT_SHELL_ENV
 from goals.empty_checks import is_empty_check, shown_command
 from goals.gates import UNATTENDED_ENV
 from goals.git_ops import find_git_root, git_in
@@ -951,11 +951,6 @@ def _start_run(options: RunOptions, *, cwd: Path, environ: Mapping[str, str], ou
 def _inside(environ: Mapping[str, str]) -> list[str]:
     """The variables that mark a run's session set in `environ`, if any."""
     return [name for name in (IN_RUN_ENV, RUNNER_STEP_ENV) if environ.get(name)]
-
-
-#: What Claude Code sets in its sessions' shells: the session's id (`HOST_SESSION_ENV_VARS`)
-#: and `CLAUDECODE`.
-AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
 
 
 def _in_agent_shell(environ: Mapping[str, str]) -> list[str]:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 from typer.main import get_command
 from typer.testing import CliRunner
 
-from goals import runtime
+from goals import cli, runtime
 from goals.cli import app
 from goals.models import Event, EventType, UserMessage
 from goals.proof_inputs import READ_ONLY_COMMANDS, reads_goal_state
@@ -236,12 +237,14 @@ def test_the_agent_cannot_accept_skipped_checks_on_its_own(repo: Path, monkeypat
     assert "not rechecked" in _fails("phase", "review", "P4")
 
 
-def test_a_yes_covers_only_the_checks_that_were_asked_about(repo: Path, monkeypatch) -> None:
+def test_a_yes_covers_only_the_checks_that_were_asked_about(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
     _ready_for_final_review(repo)
     monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
     _fails("phase", "review", "P4")
     _ask_to_skip()
-    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
     _ok("phase", "review", "P4")
     monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
     _accept(repo, "P3")  # new checks, so new ids the user never saw
@@ -255,13 +258,13 @@ def test_a_yes_covers_only_the_checks_that_were_asked_about(repo: Path, monkeypa
 
 
 def test_an_unverified_yes_does_not_count_in_an_unattended_run(
-    repo: Path, monkeypatch
+    repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
     monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
     _fails("phase", "review", "P4")
     _ask_to_skip()
-    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
     monkeypatch.setenv("GOALS_UNATTENDED", "1")
 
     assert "not rechecked" in _fails("phase", "review", "P4")
@@ -624,7 +627,7 @@ def _accept_as(repo: Path, phase_id: str, command: str) -> None:
 
 @pytest.mark.parametrize("command", [f"{PLAIN} && test -d .", PLAIN])
 def test_a_yes_does_not_carry_over_to_new_proof_under_old_ids(
-    repo: Path, monkeypatch, command: str
+    repo: Path, monkeypatch, command: str, at_a_terminal
 ) -> None:
     for phase_id in ("P1", "P2"):
         _accept(repo, phase_id)
@@ -634,7 +637,7 @@ def test_a_yes_does_not_carry_over_to_new_proof_under_old_ids(
     monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
     _fails("phase", "review", "P4")
     _ask_to_skip()
-    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
     _ok("phase", "review", "P4")
     monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
     _accept_as(repo, "P3", command)  # the same ids: another command, or the same run again
@@ -769,39 +772,72 @@ def _two_phases_left(repo: Path) -> None:
 
 
 def _accept_both_at_once(monkeypatch):
-    """`accept P3`, with `accept P4` landing after it has looked and before it writes."""
+    """`accept P3`, with `accept P4` tried after it has looked and before it writes."""
     real = runtime.append_event
+    other = []
 
-    def other_accept_lands_first(cwd, event):
+    def other_accept_tries_first(cwd, event):
         if event.event_type == EventType.PHASE_ACCEPTED:
             monkeypatch.setattr(runtime, "append_event", real)
-            _ok("phase", "accept", "P4")  # it sees P3 still open, so it does not rerun
+            other.append(_run("phase", "accept", "P4"))
         return real(cwd, event)
 
-    monkeypatch.setattr(runtime, "append_event", other_accept_lands_first)
-    return _run("phase", "accept", "P3")
+    monkeypatch.setattr(runtime, "append_event", other_accept_tries_first)
+    first = _run("phase", "accept", "P3")
+    return first, other[0]
 
 
 def test_two_accepts_at_once_cannot_finish_without_a_rerun(repo: Path, monkeypatch) -> None:
     _two_phases_left(repo)
     (repo / "data.csv").write_text("2\n")
 
-    result = _accept_both_at_once(monkeypatch)
+    first, other = _accept_both_at_once(monkeypatch)
 
-    assert result.exit_code == 1 and "goals phase verify P2" in result.output
+    assert first.exit_code == 0, first.output
+    assert other.exit_code == 1 and "Another accept" in other.output
     assert load_active_snapshot(repo).status == "active"
-    assert _phase("P2").status != "accepted" and _phase("P3").status != "accepted"
+    # Tried again, it is the accept that finishes the goal, so it reruns and sees the change.
+    assert "goals phase verify P2" in _fails("phase", "accept", "P4")
+    assert load_active_snapshot(repo).status == "active"
 
 
-def test_two_accepts_at_once_finish_when_the_rerun_passes(repo: Path, monkeypatch) -> None:
+def test_two_accepts_at_once_finish_one_after_the_other(repo: Path, monkeypatch) -> None:
     _two_phases_left(repo)
     before = len(_events(EventType.CHECKS_RERUN))
+    _accept_both_at_once(monkeypatch)
 
-    result = _accept_both_at_once(monkeypatch)
+    _ok("phase", "accept", "P4")
 
-    assert result.exit_code == 0, result.output
     assert load_active_snapshot(repo).status == "complete"
     assert len(_events(EventType.CHECKS_RERUN)) == before + 1
+
+
+def test_a_crash_in_the_finishing_rerun_never_leaves_the_goal_complete(
+    repo: Path, monkeypatch
+) -> None:
+    _two_phases_left(repo)
+    (repo / "data.csv").write_text("2\n")
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("the machine stopped")
+
+    monkeypatch.setattr(runtime, "rerun_checks", crash)
+    _accept_both_at_once(monkeypatch)
+    _run("phase", "accept", "P4")
+
+    assert load_active_snapshot(repo).status == "active"
+
+
+def test_an_accept_that_stopped_dead_does_not_block_the_next(repo: Path) -> None:
+    _two_phases_left(repo)
+    finished = subprocess.Popen(["true"])
+    finished.wait()
+    held = active_goal_dir(repo) / "accept"
+    held.mkdir(exist_ok=True)
+    (held / "runner.lock").write_text(json.dumps(
+        {"pid": finished.pid, "host": socket.gethostname(), "started_at": "x"}))
+
+    _ok("phase", "accept", "P3")
 
 
 # --- a session cannot give the user's approval for them --------------------- #
@@ -810,9 +846,16 @@ def _ask(phase_id: str, checkpoint_id: str) -> None:
         "--status", "needs_user")
 
 
-def _close_unverified(phase_id: str, checkpoint_id: str):
-    return _run("checkpoint", "record", phase_id, checkpoint_id, "--status", "passed",
-                "--unverified")
+def _close_unverified(phase_id: str, checkpoint_id: str, typed: str = "y\n"):
+    return runner.invoke(app, [
+        "checkpoint", "record", phase_id, checkpoint_id, "--status", "passed", "--unverified",
+    ], input=typed)
+
+
+@pytest.fixture
+def at_a_terminal(monkeypatch) -> None:
+    """A person's terminal: the shell is interactive, so Goals can ask them to confirm."""
+    monkeypatch.setattr(cli, "_stdin_is_terminal", lambda: True, raising=False)
 
 
 def test_a_session_cannot_approve_the_change_of_kind_itself(repo: Path, monkeypatch) -> None:
@@ -839,7 +882,9 @@ def test_a_session_cannot_approve_the_skipped_checks_itself(repo: Path, monkeypa
     _fails("phase", "review", "P4")
 
 
-def test_an_unverified_approval_of_the_change_of_kind_is_said_to_be_one(repo: Path) -> None:
+def test_an_unverified_approval_of_the_change_of_kind_is_said_to_be_one(
+    repo: Path, at_a_terminal
+) -> None:
     _ok("assess", "kind", "research")  # no session id: a person's terminal
     _ask("P1", "change-kind")
     assert _close_unverified("P1", "change-kind").exit_code == 0
@@ -850,7 +895,7 @@ def test_an_unverified_approval_of_the_change_of_kind_is_said_to_be_one(repo: Pa
 
 
 def test_an_unverified_approval_of_skipped_checks_is_said_to_be_one(
-    repo: Path, monkeypatch
+    repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
     monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
@@ -862,3 +907,86 @@ def test_an_unverified_approval_of_skipped_checks_is_said_to_be_one(
                if "were not rechecked" in line]
 
     assert "not verified" in note and "the user agreed" not in note
+
+
+# --- with no session variable, the two approvals still need a person -------- #
+def _research_asked(phase_id: str = "P2") -> None:
+    _ok("assess", "kind", "research")
+    _ask(phase_id, "change-kind")
+
+
+def _refused(result) -> None:
+    assert result.exit_code == 1 and "--unverified" in result.output, result.output
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_the_claude_code_mark_alone_refuses_an_approval(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    _research_asked()
+    monkeypatch.setenv("CLAUDECODE", "1")  # no session id
+
+    _refused(_close_unverified("P2", "change-kind"))
+
+
+def test_a_question_asked_by_a_session_cannot_be_closed_without_one(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+    _research_asked()
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")  # the shell drops its variable
+
+    _refused(_close_unverified("P2", "change-kind"))
+
+
+@pytest.mark.parametrize("record", ["reply", "earlier-question"])
+def test_a_goal_that_has_seen_a_host_session_takes_no_unverified_approval(
+    repo: Path, monkeypatch, at_a_terminal, record: str
+) -> None:
+    if record == "reply":
+        append_event(repo, Event(
+            goal_id=load_active_snapshot(repo).goal_id,
+            event_type=EventType.USER_MESSAGE_RECORDED, actor="user-prompt-hook",
+            payload={"message": UserMessage(text="hello", session_id="s-1").model_dump()}))
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+        _ask("P1", "question-1")
+        _ok("checkpoint", "record", "P1", "question-1", "--status", "passed", "--unverified")
+        monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    _research_asked()
+
+    _refused(_close_unverified("P2", "change-kind"))
+
+
+def test_a_shell_that_is_no_terminal_cannot_confirm(repo: Path) -> None:
+    _research_asked()
+
+    _refused(_close_unverified("P2", "change-kind", typed="y\n"))  # piped, so no person
+
+
+def test_a_person_who_says_no_approves_nothing(repo: Path, at_a_terminal) -> None:
+    _research_asked()
+
+    _refused(_close_unverified("P2", "change-kind", typed="n\n"))
+
+
+def test_a_person_at_a_terminal_can_approve(repo: Path, at_a_terminal) -> None:
+    _research_asked()
+
+    closed = _close_unverified("P2", "change-kind")
+
+    assert closed.exit_code == 0, closed.output
+    assert "do you approve" in closed.output
+    assert "not verified" in _ok("assess", "kind", "build").lower()
+
+
+def test_the_skipped_checks_approval_needs_a_person_too(repo: Path, monkeypatch) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask("P4", "not-rechecked")
+
+    closed = _close_unverified("P4", "not-rechecked")
+
+    assert closed.exit_code == 1 and "--unverified" in closed.output
+    _fails("phase", "review", "P4")

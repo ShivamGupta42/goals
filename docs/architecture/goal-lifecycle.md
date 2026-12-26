@@ -151,7 +151,7 @@ phase order, so every later phase is held to them.
 | Rule | Recorded with | When it fails |
 |---|---|---|
 | A new goal says whether it asks for an answer or a built thing | `goals assess kind research` or `build` | Review and accept refuse a goal made by `goals start`, `goals create` or `goals loop activate` |
-| A research goal names the decision that changes with the answer | `goals assess kind research`, `goals assess decision` | Review and accept refuse. Calling such a goal `build` afterwards needs your yes on a `change-kind` checkpoint; an agent session can't close it with `--unverified` |
+| A research goal names the decision that changes with the answer | `goals assess kind research`, `goals assess decision` | Review and accept refuse. Calling such a goal `build` afterwards needs your yes on a `change-kind` checkpoint; `--unverified` takes it only from a person at a terminal, on a goal no agent session has touched |
 | A budget: tokens, hours and the finishing condition | `goals assess budget` | Review and accept refuse a goal made by `goals start`, `goals create` or `goals loop activate`. A goal from before budgets, or made by `goals run`, gets a warning. A step of a live `goals run` is bounded by the run's caps: it carries `GOALS_IN_RUN` and the run holds the goal's lock. The variable alone waives nothing |
 | Every precondition command succeeds | `goals assess precondition` | Review and accept refuse with "cannot decide here" and the question |
 | A research goal's tasks say what they add | `goals assess breakdown --adds` | A note only |

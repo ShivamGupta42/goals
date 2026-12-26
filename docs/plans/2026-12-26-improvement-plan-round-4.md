@@ -92,9 +92,12 @@ Known gaps of the budget (gate 2):
 - **The state check trusts the `goals` found on PATH.** A check that is one
   `goals` call is skipped by its words; a script of that name earlier on PATH
   would be run at verify and not again.
-- **`--unverified` rests on the host's session id.** An agent that removes
-  `CLAUDE_CODE_SESSION_ID` from its own shell is taken for a person's terminal.
-  It takes a deliberate act, and the output still says "not verified".
+- **The two approvals need a reply hook under an agent.** A Claude Code session
+  whose host records no replies cannot close them, so a research goal stays
+  research and a check the time cap cut must be rerun (more time) or replaced.
+  An agent that strips its markers, fakes a terminal and works a goal with no
+  session on record would still pass with `--unverified`; that takes deliberate
+  steps, and the output says "not verified".
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.

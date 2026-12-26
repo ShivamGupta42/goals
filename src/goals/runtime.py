@@ -52,7 +52,6 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalSnapshot,
-    GoalStatus,
     Phase,
     PhaseStatus,
     PreconditionResult,
@@ -408,9 +407,25 @@ def _refresh_portable_export(snapshot: GoalSnapshot) -> None:
 
 
 def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"]) -> GoalSnapshot:
+    """Start or accept a phase. One accept runs at a time, so that "does this one finish the
+    goal?" and the rerun it then owes still hold when the accept is written: the goal is
+    never on record as complete without that rerun, whatever stops the command."""
+    if action != "accept":
+        return _transition_phase(cwd, phase_id, action)
+    try:
+        with hold_lock(active_goal_dir(cwd) / "accept", started_at=utc_now()):
+            return _transition_phase(cwd, phase_id, action)
+    except LockError as exc:
+        raise GoalsError(
+            f"Another accept of this goal is running. Try again when it is done. ({exc})"
+        ) from exc
+
+
+def _transition_phase(
+    cwd: Path, phase_id: str, action: Literal["start", "accept"]
+) -> GoalSnapshot:
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
-    finishes = False
     if action == "start":
         event_type = EventType.PHASE_STARTED
     elif action == "accept":
@@ -465,10 +480,7 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
             if unconfirmed:
                 raise GoalsError(unconfirmed)
-        finishes = all(
-            p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase
-        )
-        if finishes:
+        if all(p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase):
             _rerun_before_finishing(cwd, phase_id)
         event_type = EventType.PHASE_ACCEPTED
     else:
@@ -484,31 +496,7 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             f"{phase_id}'s evidence changed while it was being accepted, so it is not accepted. "
             f"Run `goals phase verify {phase_id}` and `goals phase review {phase_id}` again."
         )
-    if action == "accept" and updated.status == GoalStatus.COMPLETE and not finishes:
-        # Another accept landed after this one looked: each saw the other phase open.
-        _rerun_after_finishing(cwd, phase_id)
-        updated = load_active_snapshot(cwd)
     return updated
-
-
-def _rerun_after_finishing(cwd: Path, phase_id: str) -> None:
-    """The rerun an accept owes when it finds it finished the goal without one.
-
-    When it fails, the accept is taken back: the phase is started again, and accepting it
-    once more reruns first.
-    """
-    try:
-        _rerun_before_finishing(cwd, phase_id)
-    except GoalsError:
-        append_event(
-            cwd,
-            Event(
-                goal_id=load_active_snapshot(cwd).goal_id,
-                event_type=EventType.PHASE_STARTED,
-                payload={"phase_id": phase_id},
-            ),
-        )
-        raise
 
 
 def claim_worktree(cwd: Path) -> WorktreeLease:

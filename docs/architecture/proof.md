@@ -115,10 +115,13 @@ verify).
 - **Your yes.** A check the time cap cut is listed and the goal can't finish until
   you accept that. The agent asks with a `not-rechecked` checkpoint on the last
   phase. Your recorded yes covers the checks listed when you were asked, as they
-  were then: record the phase's evidence again and you are asked again. An agent
-  session (one with a host session id) can't close this checkpoint, or the
-  `change-kind` one, with `--unverified`; closed that way from a terminal, the
-  output says "not verified".
+  were then: record the phase's evidence again and you are asked again.
+- **Who can say yes.** This checkpoint and the `change-kind` one lift a rule, so
+  they need your recorded reply. `--unverified` closes them only when no agent
+  marker is set (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`), no host session is on
+  the goal's record, and you type yes at an interactive terminal; the output then
+  says "not verified". In an agent session with no reply hook they cannot be
+  closed at all.
 - **Whole proof.** An accepted phase holding a check that failed or never ran, or
   with no passing review of its current proof (its checks were run again since),
   blocks the finish too (`unproven_acceptance` in `src/goals/gates.py`).
@@ -129,9 +132,9 @@ verify).
   and no command.
 - One pass at a time per goal (a lock in the goal's folder), so a check that asks
   for a rerun cannot recurse.
-- Two accepts at once can each see the other phase still open. The one that finds
-  the goal complete without having rerun does so then, and on a failure takes its
-  accept back (the phase is started again).
+- One accept of a goal runs at a time (a second is refused until it ends), so the
+  accept that finishes the goal knows it does, and is written only after its rerun
+  passed. A crash in between leaves the goal unfinished.
 
 ## What the review looks for
 

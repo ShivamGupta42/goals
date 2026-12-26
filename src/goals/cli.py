@@ -912,7 +912,9 @@ def checkpoint_record(
     Passing or waiving a user checkpoint (kind understanding, human_validation,
     or approval, or one ever put to the user) needs the user's reply, recorded
     by Goals after it was asked — or --unverified, which is shown as such.
-    Options you leave out keep their recorded values.
+    The two approvals that lift a rule (not-rechecked, change-kind) take
+    --unverified only from a person who says yes at a terminal, on a goal no
+    agent session has touched. Options you leave out keep their recorded values.
     """
 
     def run():
@@ -931,11 +933,21 @@ def checkpoint_record(
             notes=notes,
             user_message_id=user_message,
             unverified=unverified,
+            confirm_person=_person_confirms,
         )
         typer.echo(f"Recorded checkpoint {checkpoint_id} for {phase_id} ({checkpoint.status})")
         _echo_provenance(checkpoint)
 
     _handle(run)
+
+
+def _stdin_is_terminal() -> bool:
+    return sys.stdin.isatty()
+
+
+def _person_confirms(question: str) -> bool:
+    """A yes typed at an interactive terminal: the only sign of a person Goals can take itself."""
+    return _stdin_is_terminal() and typer.confirm(question, default=False)
 
 
 def _echo_provenance(checkpoint) -> None:
