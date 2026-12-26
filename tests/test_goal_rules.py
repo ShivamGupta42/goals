@@ -668,6 +668,20 @@ def test_a_replaced_precondition_is_shown_in_the_review(repo: Path) -> None:
     assert pid in line and old in line and "failed with exit code 1 in P2" in line
 
 
+def test_the_failing_command_stays_named_after_many_swaps(repo: Path) -> None:
+    _budget()
+    pid = _replace_a_failing_precondition(repo)
+    for command in ("(true)", "sh -c true", "! false", "test 1 = 1", "ls", "test -d ."):
+        _ok("assess", "precondition", command, "--for", "are the figures here?", "--id", pid)
+
+    out = _ok("phase", "review", "P2")
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    (line,) = [line for line in out.splitlines() if "was replaced" in line]
+    assert f"sha256 {old} (last failed with exit code 1 in P2)" in line
+    assert "that never ran" in line
+
+
 def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
     _budget()
     pid = _replace_a_failing_precondition(repo)

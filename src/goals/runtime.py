@@ -1466,19 +1466,21 @@ def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
                 last[key] = (item, event.payload.get("phase_id", ""))
     notes = []
     for pid, hashes in earlier.items():
-        shown = [f"sha256 {old[:12]} ({_last_result(*last.get((pid, old), ({}, '')))})"
-                 for old in reversed(hashes)][:limit]  # fmt: skip
-        more = f" and {len(hashes) - limit} more" if len(hashes) > limit else ""
+        ran = [old for old in dict.fromkeys(hashes) if (pid, old) in last]
+        shown = [f"sha256 {old[:12]} ({_last_result(*last[pid, old])})" for old in ran[:limit]]
+        if len(ran) > limit:
+            shown.append(f"{len(ran) - limit} more that ran")
+        never = len(set(hashes)) - len(ran)
+        if never:
+            shown.append(f"{never} that never ran")
         notes.append(
             f"Note: precondition {pid} (for \"{' '.join(questions[pid].split())}\") was "
-            f"replaced; its earlier command(s), latest first: {', '.join(shown)}{more}."
+            f"replaced; its earlier command(s): {', '.join(shown)}."
         )
     return notes
 
 
 def _last_result(result: dict, phase_id: str) -> str:
-    if not result:
-        return "never run"
     if result.get("passed"):
         return f"last passed in {phase_id}"
     if result.get("exit_code") is not None:
