@@ -762,6 +762,8 @@ def _commands_in(
             close = text.index("'", at + 1) + 1
             command += text[at:close]
             at = close
+        elif two in ("$'", '$"') and not quoted and not in_quotes and end != "<<":
+            raise ValueError(f"bash reads {two}...' otherwise than sh")
         elif two == "$(":
             inner, at = _commands_in(text, at + 2, ")")
             commands += inner
@@ -790,6 +792,12 @@ def _commands_in(
         elif end in ("}", "<<") and char != end:
             command += char
             at += 1
+        elif at >= shifts_until and (
+            two in ("<(", ">(", "|&", "&>") or text.startswith((";&", ";;&"), at)
+        ):
+            raise ValueError(f"bash reads {two} otherwise than sh")
+        elif char == "{" and _brace_expansion_at(text, at):
+            raise ValueError("bash reads a word like {a,b} or {1..3} as several words")
         elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
             # `2>&1` and `>|log` are redirects: no cut
             command += char
@@ -839,6 +847,38 @@ def _commands_in(
     if quoted or waiting or end not in ("", "<<"):
         raise ValueError("a quote, a substitution or a here-document is not closed")
     return [*commands, command], at
+
+
+def _brace_expansion_at(text: str, at: int) -> bool:
+    """Whether the ``{`` at ``at``, outside quotes, starts what bash expands into several
+    words: a ``,`` or ``..`` outside quotes before its ``}``, in the same word. A
+    substitution inside counts too, since it can hold either."""
+    depth, quote, i = 0, "", at
+    while i < len(text):
+        char = text[i]
+        if quote:
+            if char == quote:
+                quote = ""
+            elif char == "\\" and quote == '"':
+                i += 1
+        elif char == "\\":
+            i += 1
+        elif char in "'\"":
+            quote = char
+        elif depth and (char == "`" or text.startswith(("$(", "${"), i)):
+            return True
+        elif char.isspace() or char in ";&|<>()":
+            return False
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if not depth:
+                return False
+        elif char == "," or text.startswith("..", i):
+            return True
+        i += 1
+    return False
 
 
 def _arithmetic_end(text: str, at: int) -> int:
@@ -990,6 +1030,8 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
     if shell_around or any(w and w[0] in _SHELLS | {"eval", "source", "."} for w in judged):
         judged += [_plain_command(_words(p)) for p in pieces if isinstance(p, _BodyLine)]
     for words in judged:
+        if words[:1] in (["coproc"], ["[["]):
+            raise ValueError(f"{words[0]} is bash's, and this screen reads sh")
         script = _inline_script(words) if words and words[0] in _SHELLS else None
         refused = _refused_prefix(script, shell_around=True) if script else None
         if refused:

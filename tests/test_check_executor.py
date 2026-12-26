@@ -368,3 +368,106 @@ def test_a_precondition_that_calls_review_is_refused_at_once(
     assert "failed with exit code 1" in out  # refused, not timed out
     assert _count(EventType.PHASE_REVIEWED) == 1  # the outer review only
     assert _count(EventType.PRECONDITIONS_CHECKED) == 1
+
+
+# --- the unattended screen fails closed on what bash reads otherwise than sh --------------- #
+# Preconditions run under bash, and on macOS /bin/sh is bash, but the screen models POSIX sh.
+BASH_FORMS = [
+    "test -f README.md || $'git' push",
+    "test -f README.md || {git,push}",
+    "echo $'\\'' ; git push #'",
+]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        *BASH_FORMS,
+        'test -f x || $"git" push',
+        "test -f x || {g,}it push",
+        "test -f x || echo {1..3}",
+        "test -f x || {'git',push}",
+        "test -f x || {$(echo git),push}",
+        "coproc git push",
+        "[[ -f README.md ]]",
+        "if [[ -f x ]]; then ls; fi",
+        "diff <(ls) <(ls)",
+        "tee >(cat) </dev/null",
+        "case x in x) ls ;& y) ls ;; esac",
+        "case x in x) ls ;;& esac",
+        "ls |& cat",
+        "ls &>/dev/null",
+    ],
+)
+def test_a_form_only_bash_reads_counts_as_unreadable(command: str) -> None:
+    with pytest.raises(ValueError):
+        runtime._refused_prefix(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git rev-parse @{u}",
+        "{ ls; }",
+        "find . -exec ls {} \\;",
+        "echo '{git,push}' \"$'x'\"",
+        "ls 2>&1 >/dev/null",
+        "case x in x) ls ;; esac",
+        "test -f a || test -f b",
+    ],
+)
+def test_a_form_both_shells_read_alike_is_still_judged(command: str) -> None:
+    assert runtime._refused_prefix(command) is None
+
+
+@pytest.mark.parametrize("command", BASH_FORMS)
+def test_unattended_a_bash_form_is_refused_as_a_verify_check(
+    repo: Path, monkeypatch, command: str
+) -> None:
+    _record(repo, "P1", f"touch ran.flag; {command}")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    results = runtime.verify_phase(repo, "P1")
+
+    assert {(r["ran"], r["passed"]) for r in results} == {(False, False)}
+    assert results[0]["output_excerpt"].startswith("refused: the command cannot be read")
+    assert not (repo / "ran.flag").exists()
+
+
+@pytest.mark.parametrize("command", BASH_FORMS)
+def test_unattended_a_bash_form_is_refused_as_a_precondition(
+    repo: Path, monkeypatch, command: str
+) -> None:
+    _precondition(f"touch ran.flag; test -f README.md && {command}")
+    _record(repo, "P2", PLAIN)
+    _ok("phase", "verify", "P2")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    out = _fails("phase", "review", "P2")
+
+    assert "cannot decide here" in out and "an unattended run refused it" in out
+    assert not (repo / "ran.flag").exists()
+
+
+@pytest.mark.parametrize("command", BASH_FORMS[:2])  # the third cannot pass when watched
+def test_unattended_a_bash_form_is_refused_in_a_rerun(
+    repo: Path, monkeypatch, command: str
+) -> None:
+    _accept(repo, "P1", command)  # watched: it passes on its first part
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    report = runtime.rerun_checks(repo)
+
+    assert report.results == [] and len(report.refused) == CRITERIA["P1"]
+    assert _phase("P1").status == "accepted"
+
+
+def test_unattended_a_plain_precondition_still_runs(repo: Path, monkeypatch) -> None:
+    _precondition("cat README.md | head -1")
+    _record(repo, "P2", PLAIN)
+    _ok("phase", "verify", "P2")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    _ok("phase", "review", "P2")
+
+    assert [r.passed for r in _phase("P2").precondition_results] == [True]
