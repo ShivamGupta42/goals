@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 import subprocess
@@ -89,10 +89,25 @@ DEFAULT_MAX_PHASE_ATTEMPTS = 3
 #: How long one check or precondition command may run.
 CHECK_TIMEOUT_SECONDS = 120
 
+#: Set in the environment of every command the engine runs (a check, a precondition, a
+#: rerun). The Goals commands that run checks refuse while it is set: run inside a check,
+#: they would start the same checks again inside themselves.
+IN_CHECK_ENV = "GOALS_IN_CHECK"
+
 #: How long one rerun of a goal's recorded checks may take in all. A check it does not
 #: reach is "not rechecked", which blocks finishing, so a small value can't skip anything.
 RERUN_CAP_ENV = "GOALS_RERUN_CAP_SECONDS"
 DEFAULT_RERUN_CAP_SECONDS = 600.0
+
+
+def refuse_inside_a_check(command: str) -> None:
+    """Raise when this process is a command the engine started as a check or precondition."""
+    if os.environ.get(IN_CHECK_ENV):
+        raise GoalsError(
+            f"`{command}` can't run inside a check or precondition that Goals runs "
+            f"({IN_CHECK_ENV} is set): it would run the checks again inside themselves. "
+            "Run it from your own shell, not from a check."
+        )
 
 
 def in_a_run(snapshot: GoalSnapshot) -> bool:
@@ -417,6 +432,7 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
     never on record as complete without that rerun, whatever stops the command."""
     if action != "accept":
         return _transition_phase(cwd, phase_id, action)
+    refuse_inside_a_check(f"goals phase accept {phase_id}")
     try:
         with hold_lock(active_goal_dir(cwd) / "accept", started_at=utc_now()):
             return _transition_phase(cwd, phase_id, action)
@@ -527,6 +543,7 @@ def claim_worktree(cwd: Path) -> WorktreeLease:
 
 
 def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> GateResult:
+    refuse_inside_a_check(f"goals phase review {phase_id}")
     if max_attempts is None:
         max_attempts = resolve_max_phase_attempts()
     snapshot, phase = _reviewable(cwd, phase_id)
@@ -543,7 +560,9 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
     if rerun is not None:
         agreed = accepted_unrechecked(cwd, snapshot)
-        goal += rerun_findings(snapshot, rerun.not_rechecked, agreed, reviewing=phase_id)
+        goal += rerun_findings(
+            snapshot, rerun.not_rechecked, agreed, reviewing=phase_id, refused=rerun.refused
+        )
         notes += rerun_notes(rerun, agreed)
     load_bearing, desired = proof_targets(snapshot, phase_id)
     result = review_phase(
@@ -935,6 +954,20 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
     return None
 
 
+def check_refusal(command: str) -> str:
+    """Why an unattended run refuses to run this command, or "" when it may run it."""
+    if not unattended_run():
+        return ""
+    try:
+        refused = _refused_prefix(command)
+    except (ValueError, RecursionError):
+        return (
+            "refused: the command cannot be read, so it cannot be held to the refused list "
+            "in an unattended run"
+        )
+    return f"refused: {refused} is not allowed in an unattended run" if refused else ""
+
+
 def _run_check(command: str, cwd: Path, timeout: int):
     """``subprocess.run`` for one check, but a timeout or an interrupt stops its whole tree.
 
@@ -944,16 +977,11 @@ def _run_check(command: str, cwd: Path, timeout: int):
     """
     import subprocess
 
-    try:
-        refused = _refused_prefix(command) if unattended_run() else None
-    except (ValueError, RecursionError):
-        raise _CheckRefused(
-            "refused: the command cannot be read, so it cannot be held to the refused list "
-            "in an unattended run"
-        ) from None
-    if refused:
-        raise _CheckRefused(f"refused: {refused} is not allowed in an unattended run")
-    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace"}
+    refusal = check_refusal(command)
+    if refusal:
+        raise _CheckRefused(refusal)
+    env = {**os.environ, IN_CHECK_ENV: "1"}  # see refuse_inside_a_check
+    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace", "env": env}
     if os.name != "posix":
         return subprocess.run(command, capture_output=True, timeout=timeout, **options)
     pipe = subprocess.PIPE
@@ -1097,6 +1125,7 @@ def verify_phase(
     declares. Their hashes are taken before the check runs, and they stay with the
     check, so a later run hashes them again.
     """
+    refuse_inside_a_check(f"goals phase verify {phase_id}")
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
     if phase.evidence is None:
@@ -1193,8 +1222,11 @@ class RerunReport:
     """One pass over a goal's recorded checks."""
 
     results: list[RerunResult]
-    not_rechecked: list[SkippedCheck]  # the pass's time cap was reached first
+    not_rechecked: list[SkippedCheck]  # the pass's time cap was reached first, or `refused`
     state_checks: list[SkippedCheck]  # they only ask Goals about the goal: never run again
+    # Not run because an unattended run refuses their commands (also in `not_rechecked`):
+    # a refusal says nothing about the check, so it is neither a pass nor a failure.
+    refused: list[SkippedCheck] = field(default_factory=list)
 
     @property
     def failed(self) -> list[tuple[str, str]]:
@@ -1246,6 +1278,10 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
             if reads_goal_state(v.command):
                 report.state_checks.append(check)
                 continue
+            if check_refusal(v.command):
+                report.not_rechecked.append(check)
+                report.refused.append(check)
+                continue
             if v.command not in outcomes:
                 left = cap - (time.monotonic() - started)
                 outcomes[v.command] = _run_within(v.command, worktree, left)
@@ -1273,6 +1309,7 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
                     "results": [r.model_dump() for r in report.results],
                     "not_rechecked": [check._asdict() for check in report.not_rechecked],
                     "state_checks": [check._asdict() for check in report.state_checks],
+                    "refused": [check._asdict() for check in report.refused],
                 },
             ),
         )
@@ -1451,6 +1488,7 @@ def _rerun_before_finishing(cwd: Path, phase_id: str) -> None:
         rerun.not_rechecked,
         accepted_unrechecked(cwd, snapshot),
         finishing=phase_id,
+        refused=rerun.refused,
     )
     if open_findings:
         raise GoalsError(

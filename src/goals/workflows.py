@@ -35,6 +35,7 @@ from goals.runtime import (
     claim_worktree,
     create_goal,
     load_active_snapshot,
+    refuse_inside_a_check,
     rerun_checks,
 )
 from goals.user_memory import build_goal_memory_digest
@@ -188,7 +189,7 @@ def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> 
 
 def _rerun_open(cwd: Path, snapshot: GoalSnapshot, ran: RerunReport) -> tuple[GateFinding, ...]:
     agreed = accepted_unrechecked(cwd, snapshot)
-    return tuple(rerun_findings(snapshot, ran.not_rechecked, agreed))
+    return tuple(rerun_findings(snapshot, ran.not_rechecked, agreed, refused=ran.refused))
 
 
 def _rerun_section(report: WorkflowCheck) -> list[str]:
@@ -198,8 +199,13 @@ def _rerun_section(report: WorkflowCheck) -> list[str]:
     lines = [f"{len(ran.results) - len(ran.failed)} check(s) passed again."]
     if ran.failed:
         lines.append(f"Failed now, so the proof is stale: {check_names(ran.failed)}.")
-    if ran.not_rechecked:
-        lines.append(f"Time cap reached, not rechecked: {check_names(ran.not_rechecked)}.")
+    capped = [check for check in ran.not_rechecked if check not in ran.refused]
+    if capped:
+        lines.append(f"Time cap reached, not rechecked: {check_names(capped)}.")
+    if ran.refused:
+        lines.append(
+            f"Refused in an unattended run, not rechecked: {check_names(ran.refused)}."
+        )
     if ran.state_checks:
         lines.append(
             "Not run again, each only asks Goals about the goal's own state: "
@@ -223,6 +229,7 @@ def view_workflow(cwd: Path) -> WorkflowView:
 
 
 def finish_workflow(cwd: Path) -> WorkflowFinish:
+    refuse_inside_a_check("goals finish")
     check = check_workflow(cwd, refresh=True, rerun=True)
     export = export_goal(cwd)
     snapshot = load_active_snapshot(cwd)

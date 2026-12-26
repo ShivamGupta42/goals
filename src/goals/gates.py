@@ -114,7 +114,10 @@ def goal_findings(
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
         else:
-            why = "gave no exit code: it timed out or could not start"
+            why = (
+                "gave no exit code: it timed out or could not start, or an unattended run "
+                "refused it"
+            )
         findings.append(
             GateFinding(
                 fact_type=GateFactType.PRECONDITION_FAILED,
@@ -288,13 +291,16 @@ def rerun_findings(
     *,
     reviewing: str = "",
     finishing: str = "",
+    refused: Collection[SkippedCheck] = (),
 ) -> list[GateFinding]:
     """What stands against finishing the goal once its recorded checks have been run again.
 
     ``reviewing`` names the phase the review judges itself, and ``finishing`` the one about
-    to be accepted. ``accepted`` holds the checks the time cap cut that the user agreed to
-    finish without. Checks that only ask Goals about the goal are listed elsewhere and
-    stand against nothing (see ``goals.proof_inputs.reads_goal_state``).
+    to be accepted. ``accepted`` holds the checks the rerun left out that the user agreed to
+    finish without; ``refused`` those of ``not_rechecked`` left out because an unattended
+    run refuses their commands (the rest met the time cap). Checks that only ask Goals
+    about the goal are listed elsewhere and stand against nothing (see
+    ``goals.proof_inputs.reads_goal_state``).
     """
     others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
     findings = [finding for phase in others for finding in stale_proof(phase, None)]
@@ -308,16 +314,29 @@ def rerun_findings(
     if not cut:
         return findings
     record = f"goals checkpoint record {snapshot.phases[-1].phase_id} {NOT_RECHECKED_CHECKPOINT}"
+    capped = [check for check in cut if check not in refused]
+    refusals = [check for check in cut if check in refused]
+    reasons = []
+    if capped:
+        reasons.append(f"because the time cap of one rerun was reached: {check_names(capped)}")
+    if refusals:
+        reasons.append(
+            f"because an unattended run refuses their commands: {check_names(refusals)}"
+        )
+    other_ways = []
+    if capped:
+        other_ways.append("Or give the rerun more time with GOALS_RERUN_CAP_SECONDS.")
+    if refusals:
+        other_ways.append("Or finish the goal in a watched session, where they may run.")
     findings.append(
         GateFinding(
             fact_type=GateFactType.NOT_RECHECKED,
             message=(
-                f"{len(cut)} recorded check(s) were not rechecked, because the time cap of one "
-                f"rerun was reached: {check_names(cut)}. The goal can't finish on them unless "
-                f"the user accepts that. Ask them: run `{record} --kind approval --status "
-                f"needs_user`, name these checks to them and end your turn; on their yes run "
-                f"`{record} --status passed`. {APPROVAL_ROUTE} Or give the rerun more time "
-                "with GOALS_RERUN_CAP_SECONDS."
+                f"{len(cut)} recorded check(s) were not rechecked, {'; and '.join(reasons)}. "
+                "The goal can't finish on them unless the user accepts that. Ask them: run "
+                f"`{record} --kind approval --status needs_user`, name these checks to them "
+                f"and end your turn; on their yes run `{record} --status passed`. "
+                f"{APPROVAL_ROUTE} {' '.join(other_ways)}"
             ),
             ref=NOT_RECHECKED_CHECKPOINT,
         )
