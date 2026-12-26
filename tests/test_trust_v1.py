@@ -722,6 +722,20 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("/bin/bash -s x <<'EOF'\nls; git push\nEOF", "git push"),
         ("sh <<EOF $(ls)\necho \\$(git push)\nEOF", "git push"),
         ("sh <<EOF\nls\nEOF", None),
+        # arithmetic: << is a shift there
+        ("((1 << 2))", None),
+        ("((1|1<<2))", None),
+        ("if ((x <<= (1 + 2))); then ls; fi", None),
+        ("echo $((1|1<<2)) $(((1 << 2) + 1))", None),
+        ("((1<<true))\ngit push\ntrue", "git push"),
+        ("((1<<true))\nsh -c 'git push'\ntrue", "git push"),
+        ("((1 << $(git push)))", "git push"),
+        ("((1 #$(git push)))", "git push"),  # and # starts no comment there
+        ("echo $((1 #$(git push)))", "git push"),
+        # but these are nested subshells
+        ("((git push); true)", "git push"),
+        ("((# don't\ngit push); true)", "git push"),
+        ("echo $((cat <<EOF\nit's\nEOF\n); git push)", "git push"),
         # git's own options
         ("git --no-pager push", "git push"),
         ("git -c a.b=c --git-dir=x --work-tree=y -C z push", "git push"),
@@ -769,8 +783,6 @@ def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> 
         "sh <<EOF\necho 'a\nEOF",
         "cat <<EOF\nbody\\\nEOF\nEOF",  # the line before goes on, so this EOF is text
         "cat <<EOF\nEO\\\nF\nsh -c 'git push'\nEOF",  # and here the first two lines end it
-        "((1<<true))\ngit push\ntrue",  # a shift, not a here-document
-        "((1<<true))\nsh -c 'git push'\ntrue",
     ],
 )
 def test_unattended_a_check_that_cannot_be_read_is_refused(
@@ -816,6 +828,16 @@ def test_unattended_an_ordinary_check_still_runs(tmp_path: Path, monkeypatch) ->
     [result] = verify_phase(tmp_path, "P1")
 
     assert (result["ran"], result["passed"], result["output_excerpt"]) == (True, True, "default")
+
+
+@pytest.mark.parametrize("command", ["((1 << 2))", "echo $((1 << 2))", "((1|1<<2))"])
+def test_unattended_a_shift_is_not_refused(tmp_path: Path, monkeypatch, command: str) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    _record_command(tmp_path, command)
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert result["ran"] is True  # whether it passes is up to the shell: dash has no `((`
 
 
 def test_unattended_a_here_document_with_a_lone_quote_still_runs(

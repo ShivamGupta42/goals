@@ -549,7 +549,7 @@ def _commands_in(
 
     commands: list[str] = []
     waiting: list[list] = []  # here-documents whose body comes after this line
-    arithmetic = end == ")" and text[at : at + 1] == "("  # `$((1 << 2))`
+    shifts_until = _arithmetic_end(text, at - 1) if end == ")" else 0  # `$((1 << 2))`
     command, quoted, depth = "", False, 0
     word_may_start = True
     while at < len(text):
@@ -597,20 +597,26 @@ def _commands_in(
             # `2>&1` and `>|log` are redirects: no cut
             command += char
             at += 1
-        elif two == "<<" and not arithmetic:
+        elif two == "((" and at >= shifts_until and set(command.split()) <= _BEFORE_A_COMMAND:
+            shifts_until = _arithmetic_end(text, at)
+            depth += 2
+            command += two
+            at += 2
+            word_may_start = True
+        elif two == "<<" and at >= shifts_until:
             if text.startswith("<<<", at):  # a here-string: one word, on this line
                 command += "<<<"
                 at += 3
                 continue
             word = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()'"\\])+"""
             here = re.compile(rf"<<(-?)[ \t]*({word})", re.DOTALL).match(text, at)
-            if here is None or "((" in command:  # `((1<<x))` is a shift
+            if here is None or "((" in command:  # perhaps a shift
                 raise ValueError("a here-document has no clear delimiter")
             literal = bool(re.search(r"""['"\\]""", here[2]))
             waiting.append(["", here[1], "".join(shlex.split(here[2])), literal])
             command += "<<_"
             at = here.end()
-        elif char == "#" and could_start:
+        elif char == "#" and could_start and at >= shifts_until:
             at = (text + "\n").index("\n", at)
         elif char in ";&|\n":
             commands.append(command)
@@ -633,6 +639,25 @@ def _commands_in(
     if quoted or waiting or end not in ("", "<<"):
         raise ValueError("a quote, a substitution or a here-document is not closed")
     return [*commands, command], at
+
+
+def _arithmetic_end(text: str, at: int) -> int:
+    """Where the ``((...))`` that starts at ``at`` ends; 0 when it is not arithmetic.
+
+    As a shell tells it from nested subshells: the second ``(`` closes right before the
+    first one does.
+    """
+    import re
+
+    if not text.startswith("((", at):
+        return 0
+    depth = 0
+    parts = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|[()]""", re.DOTALL)
+    for part in parts.finditer(text, at):
+        depth += (part[0] == "(") - (part[0] == ")")
+        if part[0] == ")" and depth == 1:
+            return part.end() + 1 if text.startswith(")", part.end()) else 0
+    return 0
 
 
 def _in_here_document(
