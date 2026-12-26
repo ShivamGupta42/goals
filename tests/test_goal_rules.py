@@ -864,6 +864,19 @@ def test_an_old_yes_never_used_for_a_change_does_not_count_later(repo: Path) -> 
     assert "change-kind" in _fails("assess", "kind", "build")
 
 
+def test_a_later_question_supersedes_an_unused_yes_on_another_phase(repo: Path) -> None:
+    # Only the latest change-kind question, whatever its phase, can be answered.
+    _ok("assess", "kind", "research")
+    _users_yes_to_change_the_kind(repo)  # P1: closed on a yes, never used for a change
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "no, keep it research")
+
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
 def test_a_reply_recorded_before_the_question_does_not_count(repo: Path) -> None:
     _ok("assess", "kind", "research")
     _say(repo, "yes")

@@ -1503,18 +1503,21 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
     the user, or "", and what to say about the yes that allows it, or "".
 
     A research goal must name the decision its answer supports; switching it to build
-    would drop that rule, so only the user's yes allows it. The yes must close the
-    question of its own phase, put since the goal last became research, on a reply
-    recorded after that question; a reply that one change of kind used never allows
+    would drop that rule, so only the user's yes allows it. Only the latest change-kind
+    question, on whatever phase, can be answered, and only if it was put since the goal
+    last became research: a new question makes every earlier one stale, and closing a
+    question again changes nothing, so a superseded yes never comes back. The reply must
+    be recorded after the question, and a reply one change of kind used never allows
     another.
     """
     snapshot = load_active_snapshot(cwd)
     if not held_to_research(snapshot):
         return "", ""
     yes = None
-    asked: dict[str, tuple[str, int]] = {}  # phase -> (asked_at, log position) of its question
-    seen: set[str] = set()  # when each question was put, on any phase
-    stale: set[str] = set()  # those put before the goal last became research
+    question: tuple[str, str, int] | None = None  # (phase, asked_at, log position): latest
+    closed = False  # whether that question was closed already
+    first_asked: dict[str, int] = {}  # asked_at -> log position it was first put at
+    stale: set[str] = set()  # questions put before the goal last became research
     used: set[str] = set()  # the replies earlier changes of kind rested on
     replies: dict[str, int] = {}  # reply id -> its log position
     for position, event in enumerate(EventStore(active_goal_dir(cwd)).read_events()):
@@ -1523,7 +1526,7 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
             and event.payload.get("kind") == "research"
         ):
             yes = None  # an earlier yes was about an earlier state
-            stale |= seen
+            stale |= set(first_asked)
         elif event.event_type == EventType.GOAL_KIND_RECORDED and yes is not None:
             used.add(yes.get("user_message_id") or "")
         elif event.event_type == EventType.USER_MESSAGE_RECORDED:
@@ -1535,16 +1538,18 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
         if checkpoint.get("checkpoint_id") != CHANGE_KIND_CHECKPOINT:
             continue
         phase_id = event.payload.get("phase_id", "")
-        if checkpoint.get("asked_at"):  # put to the user (again): this phase's question now
-            asked[phase_id] = (checkpoint["asked_at"], position)
-            seen.add(checkpoint["asked_at"])
-            yes = None
+        when = checkpoint.get("asked_at") or ""
+        if when:  # put to the user (an edit keeps its asked_at): the latest question now
+            first_asked.setdefault(when, position)
+            if question is None or question[:2] != (phase_id, when):
+                closed = False
+            question, yes = (phase_id, when, first_asked[when]), None
             continue
-        question = asked.get(phase_id)
-        if question is None or question[0] in stale:
-            continue  # it closes no question put since the goal last became research
+        if question is None or question[0] != phase_id or question[1] in stale or closed:
+            continue  # it answers no open question put since the goal became research
+        closed = True
         reply = checkpoint.get("user_message_id") or ""
-        valid_reply = not reply or (reply not in used and replies.get(reply, -1) > question[1])
+        valid_reply = not reply or (reply not in used and replies.get(reply, -1) > question[2])
         yes = checkpoint if valid_reply and _closed_on_the_users_word(checkpoint) else None
     if yes is not None:
         note = (
