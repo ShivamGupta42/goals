@@ -130,7 +130,7 @@ from goals.simulate import render_simulation_report, run_simulations
 from goals.runtime import (
     active_goal_dir,
     append_event,
-    build_relabel_refusal,
+    build_relabel_check,
     claim_worktree,
     create_goal,
     emit_architecture,
@@ -2178,12 +2178,15 @@ def assess_kind(
 
     def run():
         chosen = _validate_choice(kind, {"research", "build"}, "kind")
+        note = ""
         if chosen == "build":
-            refusal = build_relabel_refusal(Path.cwd())
+            refusal, note = build_relabel_check(Path.cwd())
             if refusal:
                 raise GoalsError(refusal)
         snapshot = _record_goal_setting(EventType.GOAL_KIND_RECORDED, {"kind": chosen})
         typer.echo(f"Recorded goal kind: {chosen}")
+        if note:
+            typer.echo(note)
         if chosen == "research" and not snapshot.decision_at_stake:
             typer.echo(
                 'Next: `goals assess decision "<the decision that changes with the answer>"`.'

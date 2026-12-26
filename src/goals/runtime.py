@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 import os
@@ -25,6 +25,7 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    CHANGE_KIND_CHECKPOINT,
     IN_RUN_ENV,
     NOT_RECHECKED_CHECKPOINT,
     SkippedCheck,
@@ -51,6 +52,7 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalSnapshot,
+    GoalStatus,
     Phase,
     PhaseStatus,
     PreconditionResult,
@@ -408,6 +410,7 @@ def _refresh_portable_export(snapshot: GoalSnapshot) -> None:
 def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"]) -> GoalSnapshot:
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
+    finishes = False
     if action == "start":
         event_type = EventType.PHASE_STARTED
     elif action == "accept":
@@ -462,7 +465,10 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
             if unconfirmed:
                 raise GoalsError(unconfirmed)
-        if all(p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase):
+        finishes = all(
+            p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase
+        )
+        if finishes:
             _rerun_before_finishing(cwd, phase_id)
         event_type = EventType.PHASE_ACCEPTED
     else:
@@ -478,7 +484,31 @@ def transition_phase(cwd: Path, phase_id: str, action: Literal["start", "accept"
             f"{phase_id}'s evidence changed while it was being accepted, so it is not accepted. "
             f"Run `goals phase verify {phase_id}` and `goals phase review {phase_id}` again."
         )
+    if action == "accept" and updated.status == GoalStatus.COMPLETE and not finishes:
+        # Another accept landed after this one looked: each saw the other phase open.
+        _rerun_after_finishing(cwd, phase_id)
+        updated = load_active_snapshot(cwd)
     return updated
+
+
+def _rerun_after_finishing(cwd: Path, phase_id: str) -> None:
+    """The rerun an accept owes when it finds it finished the goal without one.
+
+    When it fails, the accept is taken back: the phase is started again, and accepting it
+    once more reruns first.
+    """
+    try:
+        _rerun_before_finishing(cwd, phase_id)
+    except GoalsError:
+        append_event(
+            cwd,
+            Event(
+                goal_id=load_active_snapshot(cwd).goal_id,
+                event_type=EventType.PHASE_STARTED,
+                payload={"phase_id": phase_id},
+            ),
+        )
+        raise
 
 
 def claim_worktree(cwd: Path) -> WorktreeLease:
@@ -851,10 +881,6 @@ def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | Non
     return run
 
 
-#: The user checkpoint whose "yes" lets a research goal be called a build goal.
-CHANGE_KIND_CHECKPOINT = "change-kind"
-
-
 def _closed_on_the_users_word(checkpoint: dict) -> bool:
     """A recorded checkpoint closed as passed on the user's reply, or (never in an
     unattended run) with ``--unverified`` on a host that records none."""
@@ -864,8 +890,9 @@ def _closed_on_the_users_word(checkpoint: dict) -> bool:
     )
 
 
-def build_relabel_refusal(cwd: Path) -> str:
-    """Why this goal can't be called a build goal without the user, or "".
+def build_relabel_check(cwd: Path) -> tuple[str, str]:
+    """``(refusal, note)`` for calling this goal a build goal: why it can't be done without
+    the user, or "", and what to say about the yes that allows it, or "".
 
     A research goal must name the decision its answer supports; switching it to build
     would drop that rule, so only the user's yes, given to a question asked since the goal
@@ -876,14 +903,14 @@ def build_relabel_refusal(cwd: Path) -> str:
         bool(snapshot.decision_at_stake.strip()) and not snapshot.kind_recorded
     )
     if not asked_as_research:
-        return ""
-    asked_at, asked, agreed = "", False, False
+        return "", ""
+    asked_at, asked, yes = "", False, None
     for event in EventStore(active_goal_dir(cwd)).read_events():
         if event.event_type == EventType.DECISION_AT_STAKE_RECORDED or (
             event.event_type == EventType.GOAL_KIND_RECORDED
             and event.payload.get("kind") == "research"
         ):
-            asked = agreed = False  # an earlier yes was about an earlier state
+            asked, yes = False, None  # an earlier yes was about an earlier state
         if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
             continue
         checkpoint = event.payload.get("checkpoint") or {}
@@ -891,9 +918,15 @@ def build_relabel_refusal(cwd: Path) -> str:
             continue
         if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
             asked, asked_at = True, checkpoint["asked_at"]
-        agreed = asked and _closed_on_the_users_word(checkpoint)
-    if agreed:
-        return ""
+        yes = checkpoint if asked and _closed_on_the_users_word(checkpoint) else None
+    if yes is not None:
+        note = (
+            ""
+            if yes.get("user_message_id")
+            else "Not verified: this change of kind was accepted on a checkpoint closed "
+            "without a recorded reply from the user."
+        )
+        return "", note
     phase_id = snapshot.current_phase or snapshot.phases[0].phase_id
     record = f"goals checkpoint record {phase_id} {CHANGE_KIND_CHECKPOINT}"
     return (
@@ -901,7 +934,8 @@ def build_relabel_refusal(cwd: Path) -> str:
         "calling it a build goal would drop the rule that the answer names its decision. Only "
         f"the user can change that: run `{record} --kind approval --status needs_user --title "
         '"Treat this as a build goal?"`, ask them and end your turn; on their yes run '
-        f"`{record} --status passed`, then `goals assess kind build` again."
+        f"`{record} --status passed`, then `goals assess kind build` again.",
+        "",
     )
 
 
@@ -917,8 +951,9 @@ def last_state_checks(cwd: Path) -> list[SkippedCheck]:
     return []
 
 
-def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]:
-    """The checks the time cap cut that the user agreed to finish without.
+def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck, bool]:
+    """The checks the time cap cut that may be finished without, each with True when the
+    user's recorded reply says so and False when that is not verified.
 
     A yes covers the checks the last rerun had not reached when the question was put to them,
     as they were then (their command and evidence), and no others. It counts only when
@@ -929,7 +964,7 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]
     listed: set[SkippedCheck] = set()
     asked: set[SkippedCheck] = set()
     asked_at = ""
-    agreed: set[SkippedCheck] = set()
+    agreed: dict[SkippedCheck, bool] = {}
     for event in EventStore(active_goal_dir(cwd)).read_events():
         if event.event_type == EventType.CHECKS_RERUN:
             listed = {_skipped_check(item) for item in event.payload.get("not_rechecked", [])}
@@ -944,7 +979,9 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> set[SkippedCheck]
         if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
             asked, asked_at = listed, checkpoint["asked_at"]
         if _closed_on_the_users_word(checkpoint):
-            agreed |= asked
+            replied = bool(checkpoint.get("user_message_id"))
+            for check in asked:
+                agreed[check] = agreed.get(check, False) or replied
     return agreed
 
 
@@ -958,14 +995,20 @@ def state_checks_note(checks: Sequence[SkippedCheck]) -> str:
     )
 
 
-def rerun_notes(rerun: RerunReport, agreed: set[SkippedCheck]) -> list[str]:
+def rerun_notes(rerun: RerunReport, agreed: Mapping[SkippedCheck, bool]) -> list[str]:
     """What a rerun left out and a review does not block on: said, never silent."""
     notes = []
     skipped = [check for check in rerun.not_rechecked if check in agreed]
     if skipped:
+        how = (
+            "the user agreed to finish without them"
+            if all(agreed[check] for check in skipped)
+            else "finishing without them was accepted, not verified (closed without a recorded "
+            "reply from the user)"
+        )
         notes.append(
-            f"Note: {len(skipped)} check(s) were not rechecked, and the user agreed to finish "
-            f"without them: {check_names(skipped)}."
+            f"Note: {len(skipped)} check(s) were not rechecked, and {how}: "
+            f"{check_names(skipped)}."
         )
     if rerun.state_checks:
         notes.append(state_checks_note(rerun.state_checks))

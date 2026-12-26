@@ -12,7 +12,6 @@ the portable spec, which must not carry machine paths.
 from __future__ import annotations
 
 import hashlib
-import re
 import shlex
 import unicodedata
 from pathlib import Path
@@ -132,7 +131,8 @@ def _greps_only_its_input(words: list[str]) -> bool:
 def _pipeline(command: str) -> list[list[str]]:
     """The words of each program of a command that is one plain pipeline, or [] for any other.
 
-    A leading `!` and `GOALS_...=value` settings are left out. It fails closed: text that a
+    A leading `!` is left out; a `NAME=value` setting is not, since it can point a command
+    at other files. It fails closed: text that a
     shell could read differently (a new line, any space but a space or tab, a control
     character, a `#` or a wildcard outside quotes, a substitution) gives [], and so does a
     second command, a redirection or a subshell.
@@ -157,7 +157,7 @@ def _pipeline(command: str) -> list[list[str]]:
         else:
             programs[-1].append(token)
     first = programs[0]
-    while first and (first[0] == "!" or re.match(r"GOALS_[A-Z_]*=", first[0])):
+    while first[:1] == ["!"]:
         first.pop(0)
     return programs if all(programs) else []
 

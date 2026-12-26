@@ -89,6 +89,12 @@ Known gaps of the budget (gate 2):
 - **`goals brief` and `goals next` print some lines from the worktree** (a stale
   proof, suggested checks, commits). A check that greps them is not run again.
   It proves nothing either: such a check never counts as coverage.
+- **The state check trusts the `goals` found on PATH.** A check that is one
+  `goals` call is skipped by its words; a script of that name earlier on PATH
+  would be run at verify and not again.
+- **`--unverified` rests on the host's session id.** An agent that removes
+  `CLAUDE_CODE_SESSION_ID` from its own shell is taken for a person's terminal.
+  It takes a deliberate act, and the output still says "not verified".
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.

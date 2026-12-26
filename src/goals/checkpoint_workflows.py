@@ -26,7 +26,7 @@ from goals.models import (
     PhaseCheckpoint,
     utc_now,
 )
-from goals.gates import auto_check_proves, unattended_run
+from goals.gates import GATE_APPROVALS, auto_check_proves, unattended_run
 from goals.runtime import append_event, load_active_snapshot
 from goals.storage import GoalsError
 
@@ -410,6 +410,13 @@ def _closing_provenance(
         return replies[-1].message_id, False
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
+        if checkpoint_id in GATE_APPROVALS and current_host_session():
+            raise GoalsError(
+                f"{phase_id} checkpoint {checkpoint_id} lifts a rule of this goal, so an agent "
+                "session can't close it with --unverified. Ask the user, end your turn, and "
+                "close it on their recorded reply. Where the host records none, they run this "
+                "command themselves in their own terminal."
+            )
         return "", True  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
         otherwise = (

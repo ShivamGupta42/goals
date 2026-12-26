@@ -207,6 +207,10 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
 
 #: The user checkpoint whose "yes" lets a goal finish with checks that were not run again.
 NOT_RECHECKED_CHECKPOINT = "not-rechecked"
+#: The user checkpoint whose "yes" lets a research goal be called a build goal.
+CHANGE_KIND_CHECKPOINT = "change-kind"
+#: Checkpoints that lift a rule: an agent session can't close them with `--unverified`.
+GATE_APPROVALS = frozenset({NOT_RECHECKED_CHECKPOINT, CHANGE_KIND_CHECKPOINT})
 
 
 class SkippedCheck(NamedTuple):

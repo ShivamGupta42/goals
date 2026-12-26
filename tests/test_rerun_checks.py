@@ -442,7 +442,6 @@ def test_a_work_check_mixed_with_a_record_read_is_rerun(repo: Path) -> None:
         "goals status | grep -q '# Goal Status'",
         "goals status | grep -v -- '-x'",
         "! goals status | grep -q 'needs attention'",
-        "GOALS_HOME=/tmp/h goals brief",
     ],
 )
 def test_a_lone_read_only_goals_call_is_recognised(command: str) -> None:
@@ -524,6 +523,14 @@ def test_a_lone_read_only_goals_call_is_recognised(command: str) -> None:
         "uv run goals status",
         "python -m goals status",
         "PATH=. goals status",
+        "GOALS_HOME=data goals user show | grep -q 520",
+        "GOALS_HOME=data goals status | grep -q 520",
+        "GOALS_HOME=/tmp/h goals brief",
+        "! GOALS_HOME=data goals status",
+        "goals status | GREP_OPTIONS=-r grep x",
+        "goals user show",
+        "goals user digest",
+        "goals memory suggest",
         "grep -q x .agent-workflow/goals/abc/goal.json",
         "test -s .goals/GOAL.md",
         "python3 check.py | grep x",
@@ -655,3 +662,110 @@ def test_a_rerun_keeps_no_output_text(repo: Path) -> None:
     log = (active_goal_dir(repo) / "events.jsonl").read_text()
     assert "token-9f3" not in log
     assert "token-9f3" not in (repo / ".goals" / "goal-state.json").read_text()
+
+
+# --- two accepts at once still end in a rerun ------------------------------- #
+def _two_phases_left(repo: Path) -> None:
+    """P1 and P2 accepted, P3 and P4 reviewed and waiting for their accept."""
+    _accept(repo, "P1")
+    _accept(repo, "P2", ON_DATA)
+    for phase_id in ("P3", "P4"):
+        _record(repo, phase_id, PLAIN)
+        _ok("phase", "verify", phase_id)
+        _ok("phase", "review", phase_id)
+
+
+def _accept_both_at_once(monkeypatch):
+    """`accept P3`, with `accept P4` landing after it has looked and before it writes."""
+    real = runtime.append_event
+
+    def other_accept_lands_first(cwd, event):
+        if event.event_type == EventType.PHASE_ACCEPTED:
+            monkeypatch.setattr(runtime, "append_event", real)
+            _ok("phase", "accept", "P4")  # it sees P3 still open, so it does not rerun
+        return real(cwd, event)
+
+    monkeypatch.setattr(runtime, "append_event", other_accept_lands_first)
+    return _run("phase", "accept", "P3")
+
+
+def test_two_accepts_at_once_cannot_finish_without_a_rerun(repo: Path, monkeypatch) -> None:
+    _two_phases_left(repo)
+    (repo / "data.csv").write_text("2\n")
+
+    result = _accept_both_at_once(monkeypatch)
+
+    assert result.exit_code == 1 and "goals phase verify P2" in result.output
+    assert load_active_snapshot(repo).status == "active"
+    assert _phase("P2").status != "accepted" and _phase("P3").status != "accepted"
+
+
+def test_two_accepts_at_once_finish_when_the_rerun_passes(repo: Path, monkeypatch) -> None:
+    _two_phases_left(repo)
+    before = len(_events(EventType.CHECKS_RERUN))
+
+    result = _accept_both_at_once(monkeypatch)
+
+    assert result.exit_code == 0, result.output
+    assert load_active_snapshot(repo).status == "complete"
+    assert len(_events(EventType.CHECKS_RERUN)) == before + 1
+
+
+# --- a session cannot give the user's approval for them --------------------- #
+def _ask(phase_id: str, checkpoint_id: str) -> None:
+    _ok("checkpoint", "record", phase_id, checkpoint_id, "--kind", "approval",
+        "--status", "needs_user")
+
+
+def _close_unverified(phase_id: str, checkpoint_id: str):
+    return _run("checkpoint", "record", phase_id, checkpoint_id, "--status", "passed",
+                "--unverified")
+
+
+def test_a_session_cannot_approve_the_change_of_kind_itself(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-resumed")  # no reply recorded yet
+    _ok("assess", "kind", "research")
+    _ask("P2", "change-kind")
+
+    closed = _close_unverified("P2", "change-kind")
+
+    assert closed.exit_code == 1 and "--unverified" in closed.output
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_a_session_cannot_approve_the_skipped_checks_itself(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-resumed")
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask("P4", "not-rechecked")
+
+    closed = _close_unverified("P4", "not-rechecked")
+
+    assert closed.exit_code == 1 and "--unverified" in closed.output
+    _fails("phase", "review", "P4")
+
+
+def test_an_unverified_approval_of_the_change_of_kind_is_said_to_be_one(repo: Path) -> None:
+    _ok("assess", "kind", "research")  # no session id: a person's terminal
+    _ask("P1", "change-kind")
+    assert _close_unverified("P1", "change-kind").exit_code == 0
+
+    out = _ok("assess", "kind", "build")
+
+    assert "not verified" in out.lower()
+
+
+def test_an_unverified_approval_of_skipped_checks_is_said_to_be_one(
+    repo: Path, monkeypatch
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask("P4", "not-rechecked")
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
+
+    (note,) = [line for line in _ok("phase", "review", "P4").splitlines()
+               if "were not rechecked" in line]
+
+    assert "not verified" in note and "the user agreed" not in note
