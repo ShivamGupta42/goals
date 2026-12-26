@@ -37,6 +37,7 @@ from goals.gates import (
     goal_findings,
     goal_notes,
     goal_rules_apply,
+    precondition_findings,
     proof_targets,
     rerun_findings,
     review_phase,
@@ -448,62 +449,22 @@ def _transition_phase(
 ) -> GoalSnapshot:
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
+    guard = None
     if action == "start":
         event_type = EventType.PHASE_STARTED
     elif action == "accept":
-        blocked = revision_blocks(snapshot, phase_id)
-        if blocked:
-            raise GoalsError(blocked)
-        checkpoint_issues = phase_checkpoint_blockers(phase)
-        if checkpoint_issues:
-            raise GoalsError(
-                "Required checkpoint must pass or be waived before acceptance: "
-                + "; ".join(checkpoint_issues)
-            )
-        if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
-            raise GoalsError(
-                f"Latest phase review must pass before accepting {phase_id}. "
-                f"Record evidence, then run `goals phase review {phase_id}` and fix "
-                "any findings first."
-            )
-        # Something to prove may have been bound to this phase after that review
-        # passed (a desired property or load-bearing assumption): it needs its own
-        # executed check before the phase counts as done.
-        load_bearing, desired = proof_targets(snapshot, phase_id)
-        verifications = phase.evidence.verifications if phase.evidence is not None else []
-        unproven = [
-            target_id
-            for target_id, _ in [*load_bearing, *desired]
-            if not any(auto_check_proves(v, target_id, unattended_run()) for v in verifications)
-        ]
-        if unproven:
-            raise GoalsError(
-                f"{phase_id}'s last review passed before {', '.join(unproven)} had to be proven "
-                "here. Add an automated check covering each, run "
-                f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
-                + (empty_check_note(verifications) if unattended_run() else "")
-                + state_check_note(verifications)
-            )
-        # The same holds for what the goal itself needs, and for a check's inputs.
-        lacking = goal_findings(
-            snapshot,
-            phase_id,
-            phase.precondition_results,
-            in_run=in_a_run(snapshot),
-        )
-        lacking += stale_proof(phase, Path(snapshot.topology.worktree_path))
-        if lacking:
-            raise GoalsError(
-                f"{phase_id} can't be accepted on its last review. "
-                + " ".join(finding.message for finding in lacking)
-                + f" Then run `goals phase review {phase_id}` again."
-            )
-        if unattended_run():
-            unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
-            if unconfirmed:
-                raise GoalsError(unconfirmed)
+        _refuse_accept(snapshot, phase)
         if all(p.status == PhaseStatus.ACCEPTED for p in snapshot.phases if p is not phase):
-            _rerun_before_finishing(cwd, phase_id)
+            # This accept would finish the goal: its rerun runs the recorded checks and the
+            # goal's preconditions again. It can take minutes, so what is on record after it
+            # is judged again, and the write is refused if anything is recorded after that.
+            last = snapshot.phases[-1].phase_id
+            rerun = rerun_checks(cwd, also=phase_id, preconditions_for=last)
+            snapshot = load_active_snapshot(cwd)
+            phase = _find_phase(snapshot, phase_id)
+            _refuse_finishing(cwd, snapshot, phase_id, rerun)
+            _refuse_accept(snapshot, phase)
+            guard = _nothing_recorded_since(snapshot.event_count, phase_id)
         event_type = EventType.PHASE_ACCEPTED
     else:
         raise GoalsError(f"Unsupported phase transition: {action}")
@@ -511,7 +472,7 @@ def _transition_phase(
     if action == "accept":
         payload["proof_revision"] = phase.proof_revision
     updated = append_event(
-        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload)
+        cwd, Event(goal_id=snapshot.goal_id, event_type=event_type, payload=payload), guard=guard
     )
     if action == "accept" and _find_phase(updated, phase_id).proof_revision != phase.proof_revision:
         raise GoalsError(
@@ -519,6 +480,76 @@ def _transition_phase(
             f"Run `goals phase verify {phase_id}` and `goals phase review {phase_id}` again."
         )
     return updated
+
+
+def _refuse_accept(snapshot: GoalSnapshot, phase: Phase) -> None:
+    """Raise when ``phase`` can't be accepted on what ``snapshot`` holds."""
+    phase_id = phase.phase_id
+    blocked = revision_blocks(snapshot, phase_id)
+    if blocked:
+        raise GoalsError(blocked)
+    checkpoint_issues = phase_checkpoint_blockers(phase)
+    if checkpoint_issues:
+        raise GoalsError(
+            "Required checkpoint must pass or be waived before acceptance: "
+            + "; ".join(checkpoint_issues)
+        )
+    if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
+        raise GoalsError(
+            f"Latest phase review must pass before accepting {phase_id}. "
+            f"Record evidence, then run `goals phase review {phase_id}` and fix "
+            "any findings first."
+        )
+    # Something to prove may have been bound to this phase after that review
+    # passed (a desired property or load-bearing assumption): it needs its own
+    # executed check before the phase counts as done.
+    load_bearing, desired = proof_targets(snapshot, phase_id)
+    verifications = phase.evidence.verifications if phase.evidence is not None else []
+    unproven = [
+        target_id
+        for target_id, _ in [*load_bearing, *desired]
+        if not any(auto_check_proves(v, target_id, unattended_run()) for v in verifications)
+    ]
+    if unproven:
+        raise GoalsError(
+            f"{phase_id}'s last review passed before {', '.join(unproven)} had to be proven "
+            "here. Add an automated check covering each, run "
+            f"`goals phase verify {phase_id}`, then `goals phase review {phase_id}` again."
+            + (empty_check_note(verifications) if unattended_run() else "")
+            + state_check_note(verifications)
+        )
+    # The same holds for what the goal itself needs, and for a check's inputs.
+    lacking = goal_findings(
+        snapshot,
+        phase_id,
+        phase.precondition_results,
+        in_run=in_a_run(snapshot),
+    )
+    lacking += stale_proof(phase, Path(snapshot.topology.worktree_path))
+    if lacking:
+        raise GoalsError(
+            f"{phase_id} can't be accepted on its last review. "
+            + " ".join(finding.message for finding in lacking)
+            + f" Then run `goals phase review {phase_id}` again."
+        )
+    if unattended_run():
+        unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
+        if unconfirmed:
+            raise GoalsError(unconfirmed)
+
+
+def _nothing_recorded_since(seen: int, phase_id: str) -> Callable[[list[Event]], None]:
+    """A guard for the finishing accept's write: refuse it when anything but a user's
+    message was recorded after the accept last judged the goal (``seen`` events)."""
+
+    def guard(events: list[Event]) -> None:
+        if any(e.event_type != EventType.USER_MESSAGE_RECORDED for e in events[seen:]):
+            raise GoalsError(
+                f"The goal changed while {phase_id} was being accepted, so it is not accepted. "
+                f"Run `goals phase accept {phase_id}` again."
+            )
+
+    return guard
 
 
 def claim_worktree(cwd: Path) -> WorktreeLease:
@@ -562,7 +593,12 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     if rerun is not None:
         agreed = accepted_unrechecked(cwd, snapshot)
         goal += rerun_findings(
-            snapshot, rerun.not_rechecked, agreed, reviewing=phase_id, refused=rerun.refused
+            snapshot,
+            rerun.not_rechecked,
+            agreed,
+            reviewing=phase_id,
+            refused=rerun.refused,
+            worktree=Path(snapshot.topology.worktree_path),
         )
         notes += rerun_notes(rerun, agreed)
     load_bearing, desired = proof_targets(snapshot, phase_id)
@@ -1258,19 +1294,24 @@ def resolve_rerun_cap() -> tuple[float, str]:
     )
 
 
-def rerun_checks(cwd: Path, *, also: str = "") -> RerunReport:
+def rerun_checks(cwd: Path, *, also: str = "", preconditions_for: str = "") -> RerunReport:
     """Run again every passing check of every accepted phase, and record what happened.
 
     This needs nothing from the agent: a check that passed once and fails now takes the
     phase's proof with it, whether or not anyone declared the file that changed. ``also``
     names a phase that is not accepted yet (the one being reviewed or accepted).
+    ``preconditions_for`` names a phase to run the goal's preconditions for in the same
+    pass, and record them on (the finishing accept and `goals finish` use the last phase).
 
     One pass at a time per goal, so a check that itself asks for a rerun can't recurse.
     """
     goal_dir = active_goal_dir(cwd)
     try:
         with hold_lock(goal_dir / "rerun", started_at=utc_now()):
-            return _rerun_checks(cwd, also)
+            report = _rerun_checks(cwd, also)
+            if preconditions_for:
+                _check_preconditions(cwd, load_active_snapshot(cwd), preconditions_for)
+            return report
     except LockError as exc:
         raise GoalsError(f"A rerun of this goal's checks is already running: {exc}") from exc
 
@@ -1499,17 +1540,21 @@ def rerun_notes(rerun: RerunReport, agreed: Mapping[SkippedCheck, bool]) -> list
     return notes
 
 
-def _rerun_before_finishing(cwd: Path, phase_id: str) -> None:
-    """Refuse the accept that would finish the goal while a rerun leaves something open."""
-    rerun = rerun_checks(cwd, also=phase_id)
-    snapshot = load_active_snapshot(cwd)
+def _refuse_finishing(
+    cwd: Path, snapshot: GoalSnapshot, phase_id: str, rerun: RerunReport
+) -> None:
+    """Refuse the accept that would finish the goal while its rerun leaves something open:
+    a check that failed, was not rechecked or has a changed input, in any phase, or a
+    precondition that does not pass now."""
     open_findings = rerun_findings(
         snapshot,
         rerun.not_rechecked,
         accepted_unrechecked(cwd, snapshot),
         finishing=phase_id,
         refused=rerun.refused,
+        worktree=Path(snapshot.topology.worktree_path),
     )
+    open_findings += precondition_findings(snapshot)
     if open_findings:
         raise GoalsError(
             f"{phase_id} can't be accepted: this accept would finish the goal. "

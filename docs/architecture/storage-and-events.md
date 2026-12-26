@@ -129,7 +129,7 @@ sequenceDiagram
 
 ## Event types
 
-All 25 types are in `EventType` in `src/goals/models.py`. New types are added at
+All 26 types are in `EventType` in `src/goals/models.py`. New types are added at
 the end, and a type this version does not know is skipped on replay, so an
 older Goals can still open a newer goal.
 
@@ -159,7 +159,8 @@ older Goals can still open a newer goal.
 | `decision_at_stake_recorded` | `goals assess decision` in `cli.py` | Sets the decision the answer supports |
 | `budget_recorded` | `goals assess budget` in `cli.py` | Sets or replaces the budget |
 | `precondition_recorded` | `goals assess precondition` in `cli.py` | Adds or replaces a precondition |
-| `preconditions_checked` | `runtime.run_gate` | Sets the reviewed phase's precondition results: id, command hash, passed, exit code and output hash only |
+| `preconditions_checked` | `runtime.run_gate`; `runtime.rerun_checks` for the accept that finishes the goal and `goals finish` (on the last phase) | Sets the phase's precondition results: id, command hash, passed, exit code and output hash only |
+| `checks_rerun` | `runtime.rerun_checks` (final review, finishing accept, `goals finish`, `goals check --rerun`) | A check that failed when run again is marked `rerun_failed`: its phase is no longer accepted and its reviews are dropped. Results, the checks not rechecked (time cap, or `refused` in an unattended run), the checks only about the goal's state and the cap used (`cap_seconds`); hashes only, never a command or its output |
 
 ## How the state, the handoff and the brief are rebuilt
 

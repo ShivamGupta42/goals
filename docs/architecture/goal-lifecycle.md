@@ -129,10 +129,14 @@ refuses unless all of these hold:
    since that review, such as a new precondition.
 6. No passing check is stale: every input it read is unchanged.
 7. If this accept would finish the goal: the recorded checks of every phase pass
-   when run again, none is left unrun by the time cap without your yes, and every accepted phase
-   still has a passing review of its proof (see
-   [proof](proof.md#run-again-before-the-goal-finishes)). The review of the last
-   phase does the same.
+   when run again, none is left unrun (by the time cap, or refused in an unattended
+   run) without your yes, no check of any phase has a changed input, the goal's
+   preconditions pass when run again, and every accepted phase still has a passing
+   review of its proof (see [proof](proof.md#run-again-before-the-goal-finishes)).
+   The rerun can take minutes, so the accept then judges items 1 to 6 and 8 again on
+   what is on record after it, and its write is refused if anything but a user's
+   message is recorded after that look. The review of the last phase does the same
+   checks; `goals finish` runs the checks and the preconditions again too.
 8. When `GOALS_UNATTENDED` is set and this is the first phase: a user checkpoint
    was closed on a reply the hook recorded (see below).
 

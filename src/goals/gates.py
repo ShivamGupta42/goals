@@ -131,6 +131,20 @@ def goal_findings(
     return findings
 
 
+def precondition_findings(snapshot: GoalSnapshot) -> list[GateFinding]:
+    """The goal's preconditions that did not pass when last run for its last phase.
+
+    Where a goal finishes, they are run again for that phase first (see
+    ``goals.runtime.rerun_checks``), so a file deleted after the review is found.
+    """
+    last = snapshot.phases[-1]
+    return [
+        finding
+        for finding in goal_findings(snapshot, last.phase_id, last.precondition_results)
+        if finding.fact_type == GateFactType.PRECONDITION_FAILED
+    ]
+
+
 def goal_notes(snapshot: GoalSnapshot) -> list[str]:
     """Things a review says about the goal without blocking it."""
     notes: list[str] = []
@@ -292,18 +306,20 @@ def rerun_findings(
     reviewing: str = "",
     finishing: str = "",
     refused: Collection[SkippedCheck] = (),
+    worktree: Path | None = None,
 ) -> list[GateFinding]:
     """What stands against finishing the goal once its recorded checks have been run again.
 
     ``reviewing`` names the phase the review judges itself, and ``finishing`` the one about
     to be accepted. ``accepted`` holds the checks the rerun left out that the user agreed to
     finish without; ``refused`` those of ``not_rechecked`` left out because an unattended
-    run refuses their commands (the rest met the time cap). Checks that only ask Goals
-    about the goal are listed elsewhere and stand against nothing (see
+    run refuses their commands (the rest met the time cap). With a ``worktree``, a check
+    of another phase whose declared input changed stands against finishing too. Checks
+    that only ask Goals about the goal are listed elsewhere and stand against nothing (see
     ``goals.proof_inputs.reads_goal_state``).
     """
     others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
-    findings = [finding for phase in others for finding in stale_proof(phase, None)]
+    findings = [finding for phase in others for finding in stale_proof(phase, worktree)]
     findings += [
         finding
         for phase in others

@@ -158,9 +158,9 @@ def test_an_accept_written_after_the_evidence_changed_does_not_count(
     _ok("phase", "review", "P2")
     real = runtime.append_event
 
-    def change_then_append(cwd, event):
+    def change_then_append(cwd, event, *, guard=None):
         record_phase_evidence(repo, "P2", _evidence("false"))
-        return real(cwd, event)
+        return real(cwd, event, guard=guard)
 
     monkeypatch.setattr(runtime, "append_event", change_then_append)
 

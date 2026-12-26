@@ -803,11 +803,11 @@ def _accept_both_at_once(monkeypatch):
     real = runtime.append_event
     other = []
 
-    def other_accept_tries_first(cwd, event):
+    def other_accept_tries_first(cwd, event, *, guard=None):
         if event.event_type == EventType.PHASE_ACCEPTED:
             monkeypatch.setattr(runtime, "append_event", real)
             other.append(_run("phase", "accept", "P4"))
-        return real(cwd, event)
+        return real(cwd, event, guard=guard)
 
     monkeypatch.setattr(runtime, "append_event", other_accept_tries_first)
     first = _run("phase", "accept", "P3")
@@ -1156,3 +1156,130 @@ def test_the_prompt_shows_control_characters_as_visible_escapes(repo: Path, monk
     assert f"Asked: Finish?{shown}All ran." in prompt
     assert f"P1/V{shown}-1: {command.replace(hidden, shown)}" in prompt
     assert "\x1b" not in prompt and "\r" not in prompt
+
+
+# --- the finishing accept judges again what is on record after its rerun (G1) ---------- #
+def _ready_with_p2_on_data(repo: Path) -> None:
+    """P2's check does not read data.csv, but declares it: only the input says it is stale."""
+    _accept(repo, "P1")
+    _record(repo, "P2", PLAIN, inputs=["data.csv"])
+    _ok("phase", "verify", "P2")
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+    _accept(repo, "P3")
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+
+
+def test_a_changed_input_of_an_accepted_phase_blocks_the_final_review(repo: Path) -> None:
+    _ready_with_p2_on_data(repo)
+    (repo / "data.csv").write_text("2\n")
+
+    out = _fails("phase", "review", "P4")
+
+    assert f"Check {_ids('P2')[0]}" in out and "data.csv" in out and "stale" in out
+
+
+def test_a_changed_input_of_an_accepted_phase_blocks_the_finishing_accept(repo: Path) -> None:
+    _ready_with_p2_on_data(repo)
+    _ok("phase", "review", "P4")
+    (repo / "data.csv").write_text("2\n")
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "would finish the goal" in out and f"Check {_ids('P2')[0]}" in out
+    assert load_active_snapshot(repo).status == "active"
+    assert "phase verify P2" in _fails("finish")  # finish names the phase too
+
+
+def _during_the_rerun(monkeypatch, act) -> None:
+    """Do ``act`` once the finishing rerun has run, before the accept is written."""
+    real = runtime._rerun_checks
+
+    def rerun_then_act(cwd: Path, also: str):
+        report = real(cwd, also)
+        act()
+        return report
+
+    monkeypatch.setattr(runtime, "_rerun_checks", rerun_then_act)
+
+
+def test_a_question_opened_during_the_rerun_blocks_the_finishing_accept(
+    repo: Path, monkeypatch
+) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _during_the_rerun(monkeypatch, lambda: _ok(
+        "checkpoint", "record", "P4", "ask-first", "--kind", "approval",
+        "--status", "needs_user"))  # fmt: skip
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "ask-first" in out
+    assert load_active_snapshot(repo).status == "active"
+
+
+def test_an_input_changed_during_the_rerun_blocks_the_finishing_accept(
+    repo: Path, monkeypatch
+) -> None:
+    for phase_id in ("P1", "P2", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN, inputs=["data.csv"])
+    _ok("phase", "verify", "P4")
+    _ok("phase", "review", "P4")
+    _during_the_rerun(monkeypatch, lambda: (repo / "data.csv").write_text("2\n"))
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "data.csv" in out and "stale" in out
+    assert load_active_snapshot(repo).status == "active"
+
+
+def test_a_record_written_after_the_last_look_refuses_the_finishing_accept(
+    repo: Path, monkeypatch
+) -> None:
+    # A verify between the accept's last look and its write (the plan's old gap).
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    real = runtime.append_event
+
+    def verify_first(cwd: Path, event: Event, *, guard=None):
+        if event.event_type == EventType.PHASE_ACCEPTED:
+            real(cwd, Event(goal_id=event.goal_id, event_type=EventType.PHASE_VERIFIED,
+                            payload={"phase_id": "P2", "verifications": []}))  # fmt: skip
+        return real(cwd, event, guard=guard)
+
+    monkeypatch.setattr(runtime, "append_event", verify_first)
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "changed while" in out and "goals phase accept P4" in out
+    assert load_active_snapshot(repo).status == "active"
+
+
+# --- the goal's preconditions run again in the finishing rerun (round-4 task 4) ------- #
+def test_a_precondition_that_no_longer_holds_blocks_the_finishing_accept(repo: Path) -> None:
+    (repo / "sales.csv").write_text("1\n")
+    _ok("assess", "precondition", "test -f sales.csv", "--for", "are the sales here?")
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    (repo / "sales.csv").unlink()
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "would finish the goal" in out
+    assert "are the sales here?" in out and "`test -f sales.csv` failed" in out
+    assert load_active_snapshot(repo).status == "active"
+
+
+def test_a_precondition_that_no_longer_holds_fails_goals_finish(repo: Path) -> None:
+    (repo / "sales.csv").write_text("1\n")
+    _ok("assess", "precondition", "test -f sales.csv", "--for", "are the sales here?")
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+    (repo / "sales.csv").unlink()
+
+    out = _fails("finish")
+
+    assert "are the sales here?" in out and "`test -f sales.csv` failed" in out

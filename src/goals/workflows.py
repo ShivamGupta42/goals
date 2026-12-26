@@ -26,7 +26,7 @@ from goals.models import (
     PhaseStatus,
     PortableExport,
 )
-from goals.gates import check_names, rerun_findings
+from goals.gates import check_names, precondition_findings, rerun_findings
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
     GOALS_METADATA_PREFIXES,
@@ -162,9 +162,16 @@ def next_workflow(cwd: Path, *, agent: ModeAAdapter = "auto", full: bool = False
     return WorkflowNext(snapshot=snapshot, plan=plan, dashboard_path=dashboard_path)
 
 
-def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> WorkflowCheck:
+def check_workflow(
+    cwd: Path, *, refresh: bool = False, rerun: bool = False, finishing: bool = False
+) -> WorkflowCheck:
+    """``finishing`` (with ``rerun``): the goal's preconditions run again too, as where
+    the goal finishes, and one that fails stands against it."""
     claim_worktree(cwd)
-    ran = rerun_checks(cwd) if rerun else None
+    ran = None
+    if rerun:
+        last = load_active_snapshot(cwd).phases[-1].phase_id
+        ran = rerun_checks(cwd, preconditions_for=last if finishing else "")
     snapshot = load_active_snapshot(cwd)
     worktree = Path(snapshot.topology.worktree_path)
     export = export_goal(cwd) if refresh else None
@@ -183,13 +190,21 @@ def check_workflow(cwd: Path, *, refresh: bool = False, rerun: bool = False) -> 
         registry_count=health.registry_count,
         portable_path=Path(export.markdown_path) if export is not None else None,
         rerun=ran,
-        rerun_open=_rerun_open(cwd, snapshot, ran) if ran is not None else (),
+        rerun_open=_rerun_open(cwd, snapshot, ran, finishing) if ran is not None else (),
     )
 
 
-def _rerun_open(cwd: Path, snapshot: GoalSnapshot, ran: RerunReport) -> tuple[GateFinding, ...]:
+def _rerun_open(
+    cwd: Path, snapshot: GoalSnapshot, ran: RerunReport, finishing: bool
+) -> tuple[GateFinding, ...]:
     agreed = accepted_unrechecked(cwd, snapshot)
-    return tuple(rerun_findings(snapshot, ran.not_rechecked, agreed, refused=ran.refused))
+    worktree = Path(snapshot.topology.worktree_path)
+    open_findings = rerun_findings(
+        snapshot, ran.not_rechecked, agreed, refused=ran.refused, worktree=worktree
+    )
+    if finishing:
+        open_findings += precondition_findings(snapshot)
+    return tuple(open_findings)
 
 
 def _rerun_section(report: WorkflowCheck) -> list[str]:
@@ -234,7 +249,7 @@ def view_workflow(cwd: Path) -> WorkflowView:
 
 def finish_workflow(cwd: Path) -> WorkflowFinish:
     refuse_inside_a_check("goals finish")
-    check = check_workflow(cwd, refresh=True, rerun=True)
+    check = check_workflow(cwd, refresh=True, rerun=True, finishing=True)
     export = export_goal(cwd)
     snapshot = load_active_snapshot(cwd)
     try:
