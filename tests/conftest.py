@@ -16,6 +16,9 @@ def _no_host_session(monkeypatch) -> None:
     # Claude Code also marks its shells with CLAUDECODE; `goals run` refuses to start a run
     # where it is set, and the tests that check that set it themselves.
     monkeypatch.delenv("CLAUDECODE", raising=False)
+    # A Codex shell marks itself with these; the tests that check that set them.
+    for name in ("CODEX_THREAD_ID", "CODEX_SANDBOX"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture(autouse=True)

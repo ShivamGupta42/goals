@@ -976,11 +976,12 @@ def _refused(result) -> None:
     assert "change-kind" in _fails("assess", "kind", "build")
 
 
-def test_the_claude_code_mark_alone_refuses_an_approval(
-    repo: Path, monkeypatch, at_a_terminal
+@pytest.mark.parametrize("mark", ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX"])
+def test_an_agent_shell_mark_alone_refuses_an_approval(
+    repo: Path, monkeypatch, at_a_terminal, mark: str
 ) -> None:
     _research_asked()
-    monkeypatch.setenv("CLAUDECODE", "1")  # no session id
+    monkeypatch.setenv(mark, "1")  # no session id; a Codex shell sets these (G6)
 
     _refused(_close_unverified("P2", "change-kind"))
 
@@ -1058,7 +1059,8 @@ def _events_log() -> list[Event]:
 
 @pytest.mark.parametrize(
     ("env", "stamp"),
-    [({}, ""), ({"CLAUDE_CODE_SESSION_ID": "s-1"}, "s-1"), ({"CLAUDECODE": "1"}, "agent")],
+    [({}, ""), ({"CLAUDE_CODE_SESSION_ID": "s-1"}, "s-1"), ({"CLAUDECODE": "1"}, "agent"),
+     ({"CODEX_THREAD_ID": "t-1"}, "agent")],  # fmt: skip
 )
 def test_every_event_says_which_agent_session_wrote_it(
     repo: Path, monkeypatch, env: dict, stamp: str

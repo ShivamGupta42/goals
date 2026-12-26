@@ -125,7 +125,8 @@ verify).
   They count in full only on your reply as the Goals hook records it.
   `--unverified` is taken only on a goal no agent session has ever touched: every
   event is stamped with the session that wrote it (`host_session`), and an agent
-  marker in the shell (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`), a stamped event,
+  marker in the shell (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, or Codex's
+  `CODEX_THREAD_ID`, `CODEX_SANDBOX`), a stamped event,
   a recorded reply or a question asked from a session all refuse it. You are
   shown the question and the exact checks, and type yes at a terminal. That is
   recorded and shown as **not verified (terminal confirmation, an accident guard,

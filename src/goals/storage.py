@@ -52,8 +52,9 @@ class GoalsError(RuntimeError):
 
 #: Env vars through which a host tells the agent's shell its session id.
 HOST_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID",)
-#: What Claude Code sets in its sessions' shells: the session's id and `CLAUDECODE`.
-AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
+#: What marks an agent's shell: Claude Code's session id and `CLAUDECODE`, and the two
+#: names a Codex shell sets (found in the Codex CLI 0.180 binary).
+AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX")
 
 
 def host_stamp() -> str:

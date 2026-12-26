@@ -597,8 +597,8 @@ run ends (see [Your reply](#your-reply)).
    one or both on every step, and everything a step starts inherits them, a check
    `goals phase verify` runs included), starting, resuming or answering a run
    (`--reply`) is refused, since it would spend past the outer run's cap. The same goes
-   where `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set: an agent's shell in a Claude
-   Code session, where an agent could start a run or answer one as if it were you. A
+   where `CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `CODEX_THREAD_ID` or `CODEX_SANDBOX` is
+   set: an agent's shell in a Claude Code or Codex session, where an agent could start a run or answer one as if it were you. A
    convenience only: a session that clears them passes (see [Your reply](#your-reply)). `--stop` and `--status` are not refused there
    (see [Inside an agent step](#inside-an-agent-step)).
 2. The options: the limits above; a share of the money cap under one cent, or of a
@@ -965,8 +965,8 @@ on, or stops waiting on you, as the rules say. The code decides this, not a mode
 Both variables are only environment variables: a session that runs Python can clear them,
 and the goal's lock refuses a second run on the same goal at the same time, not a run on
 another goal. `goals run` also refuses to start, resume or answer a run where
-`CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
-sessions' shells. That is a convenience check against an agent typing the command by
+`CLAUDE_CODE_SESSION_ID`, `CLAUDECODE`, `CODEX_THREAD_ID` or `CODEX_SANDBOX` is set, the
+variables Claude Code and Codex export to their sessions' shells. That is a convenience check against an agent typing the command by
 accident, not proof: the caller controls its environment, and a session that clears the
 variables passes it. What holds is the tripwire, which refuses to go on with the run and
 undoes what was closed and accepted since its last check, and the goal's lock. Not a
