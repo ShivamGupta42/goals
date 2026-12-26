@@ -664,6 +664,8 @@ def _maybe_migrate_legacy() -> None:
                 data = json.loads(memory_json.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 data = {}
+            if not isinstance(data, dict):
+                data = {}
             for claim in data.get("claims", []):
                 if not isinstance(claim, dict) or claim.get("status") != "active":
                     continue

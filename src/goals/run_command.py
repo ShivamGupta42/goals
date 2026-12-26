@@ -134,11 +134,12 @@ DENIED_TOOLS = (
     "Bash(goals run:*)",
 )
 #: The goal's event store, in its own folder: the log of everything recorded, the
-#: person's replies included, its lock, and the snapshot built from it. Sessions may not
-#: edit them with a file tool, so they cannot forge a reply. The rest of the goal's folder
-#: stays writable: the handoff tells sessions to write their evidence draft
-#: (`evidence-p1.json`) and keep `architecture.md` there.
-EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "goal.json")
+#: person's replies included, its lock, the guard that a stale-lock takeover holds, and the
+#: snapshot built from it. Sessions may not edit them with a file tool, so they cannot
+#: forge a reply. The rest of the goal's folder stays writable: the handoff tells sessions
+#: to write their evidence draft (`evidence-p1.json`) and keep `architecture.md` there.
+EVENT_STORE_FILES = ("events.jsonl", "events.jsonl.lock", "events.jsonl.lock.takeover",
+                     "goal.json")
 #: Passed from this process's environment to every session, when set.
 BASE_ENV = ("PATH", "HOME", "LANG", "TERM", "USER", "SHELL", "TMPDIR")
 #: Goals' own folder setting, also passed when set: not a secret, and without it a
@@ -772,7 +773,9 @@ def _run_lines(run_id: str, path: Path) -> list[str]:
 
 
 def ledger_lines(ledger: Ledger) -> list[str]:
-    """Steps, spend, tokens and active time, each against its cap."""
+    """Steps, spend, tokens and active time, each against its cap; then each step that left
+    processes running, naming their group. Only the number is printed, never a step's text,
+    and no command: a session can write to the ledger."""
     caps = ledger.caps
     lines = [f"Steps: {ledger.steps}" + (f" of {caps.max_steps}" if caps.max_steps else ""),
              f"Spent: ${ledger.spent_usd:.2f}"
@@ -782,6 +785,11 @@ def ledger_lines(ledger: Ledger) -> list[str]:
     hours = ledger.active_seconds / 3600
     lines.append(f"Active time: {hours:.2f} h"
                  + (f" of {caps.active_hours:g} h" if caps.active_hours is not None else ""))
+    for step in ledger.records:
+        group = step.left_running
+        if isinstance(group, int) and not isinstance(group, bool) and group > 1:
+            lines.append(f"Step {step.number} left processes running in process group {group}: "
+                         "look at that group by hand and stop what belongs to the session.")
     return lines
 
 
@@ -1037,7 +1045,9 @@ def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], date
             raise GoalsError(
                 f"run {run_id} was stopped by the reply check: a reply was recorded that the run "
                 "did not deliver, so it may not be yours, and the run is not started again. "
-                f"Check the replies in {goal_dir / 'events.jsonl'}. If one is not yours, put the "
+                "It asked the questions again and reopened the phases itself, as far as its "
+                f"reason says. Check the replies in {goal_dir / 'events.jsonl'}. If one that is "
+                "not yours still counts, put the "
                 "question to you again (`goals checkpoint record <phase> <checkpoint> --status "
                 "needs_user`: replies recorded before that stop counting). Then start a new run "
                 "with a new --run-id: it counts replies recorded before it starts as already "

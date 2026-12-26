@@ -18,12 +18,17 @@ The rule is deliberately narrow. It flags only commands built from:
 - any of those joined with ``;``, ``&&`` or ``||``;
 - or anything at all whose last part always exits 0 (``|| true``, ``; true``, a new
   line then ``true``; also ``:``, ``exit 0`` and ``echo`` or ``printf`` alone), which
-  makes every check before it always pass, unless an earlier part could end the command first (``set -e``,
-  ``exit 1``).
+  makes every check before it always pass;
+- or a chain an earlier part already decided: after ``true ||`` the shell skips the
+  next part, so ``true || false`` exits 0 (a lone ``&`` in the skipped part ends that).
+
+The last two do not apply when an earlier part could end the command first
+(``set -e``, ``exit 1``, also after a lone ``&``). Parts after an ``exit 0`` that always
+runs are not read at all.
 
 A command with a pipe, a redirect, a subshell, a backtick or ``$(...)`` is never
-flagged, unless it ends that way. Unknown commands, scripts and test
-runners are never flagged. A rule about run time or missing output is
+flagged, unless it ends that way or the shell skips that part. Unknown commands,
+scripts and test runners are never flagged. A rule about run time or missing output is
 deliberately not included.
 
 This module imports nothing from ``goals``: the bench judge loads it by file
@@ -35,6 +40,7 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Iterable, Sequence
+from itertools import takewhile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -49,8 +55,16 @@ _PRINTERS = frozenset(
 #: The one-argument form of ``test`` and ``[`` is true for any non-empty word.
 _CONSTANT = re.compile(r"[\w.+-]+")
 _CLOSERS = {"[": "]", "[[": "]]"}
+#: A lone ``&``: not part of ``>&``, ``<&``, ``&>`` or ``|&``.
+_BACKGROUND = re.compile(r"(?<![<>&|])&(?![>&])")
 _SHOWN_COMMAND = 60
 _WARNINGS_SHOWN = 3
+
+#: Words that open or close a block, or hand the shell to another program: after one of
+#: them a later `exit 0` may not run.
+_BLOCK_WORDS = frozenset(
+    "if then elif else fi for select while until do done case esac { } function exec".split()
+)
 
 #: One piece of a command: the separator before it, its text, and whether it holds
 #: anything that makes its exit status depend on more than the words themselves
@@ -63,15 +77,8 @@ def is_empty_check(command: str) -> bool:
     parts = _split(command)
     if not parts:
         return False
-    last_separator, last_text, last_opaque = parts[-1]
-    if (
-        last_separator in {"||", ";", "\n"}
-        and not last_opaque
-        and _exits_zero(last_text)
-        and not _can_stop_early(parts)
-    ):
-        return True
-    return all(not opaque and _is_trivial(text) for _, text, opaque in parts)
+    parts = _reachable(parts)
+    return _ends_in_zero(parts) and not _can_stop_early(parts)
 
 
 def empty_checks(verifications: Iterable[Verification]) -> list[Verification]:
@@ -106,6 +113,45 @@ def empty_check_warnings(checks: Sequence[Verification], limit: int = _WARNINGS_
     return lines
 
 
+def _reachable(parts: list[_Part]) -> list[_Part]:
+    """The parts up to the first `exit 0` that always runs: nothing after it can.
+
+    It always runs when it starts the command or follows `;` or a new line, no earlier part
+    could hold it in a block, a subshell, a heredoc or a pipe, and the rest of its `&&` /
+    `||` list is plain commands (a `&` there would send it to the background). When in
+    doubt the command is read whole.
+    """
+    for index, (separator, text, opaque) in enumerate(parts):
+        if separator not in {"&&", "||"} and not opaque and _tokens(text) == ["exit", "0"]:
+            rest = takewhile(lambda part: part[0] in {"&&", "||"}, parts[index + 1 :])
+            if all(not other_opaque and not _may_hold(other) for _, other, other_opaque in rest):
+                return parts[: index + 1]
+        if _may_hold(text):
+            break
+    return parts
+
+
+def _may_hold(text: str) -> bool:
+    """True when what follows this part could be inside it, so it may not run."""
+    tokens = _tokens(text)
+    if not tokens or _BLOCK_WORDS.intersection(tokens):
+        return True
+    return "(" in text or "<" in text or text.endswith("|")
+
+
+def _ends_in_zero(parts: list[_Part]) -> bool:
+    """True when the exit status is provably 0, reading left to right as a shell does."""
+    zero = False  # False means unknown
+    for separator, text, opaque in parts:
+        if separator == "||" and zero:
+            # Skipped. A lone `&` ends the list, though, and what follows it still runs.
+            # `_split` marks a part with a bare `&` opaque; elsewhere the `&` is only text.
+            zero = not (opaque and _BACKGROUND.search(text))
+        elif separator != "&&" or zero:
+            zero = not opaque and _is_trivial(text)
+    return zero
+
+
 def _can_stop_early(parts: list[_Part]) -> bool:
     """True when something before the last part could end the command with a failure.
 
@@ -114,20 +160,46 @@ def _can_stop_early(parts: list[_Part]) -> bool:
     (`pytest || exit 1; x || true`), and a failing step while `set -e` is on
     (`set -e; pytest; lint || true`). Only the first word of a part counts, so
     `pytest -k exit || true` is still flagged. `set +e` turns it off again. A step joined
-    to the next by `&&` or `||` does not trigger `set -e`.
+    to the next by `&&` or `||` does not trigger `set -e`. A lone `&` sends the whole
+    `&&` or `||` list before it to the background, where `exit`, `return` and `set` cannot
+    reach the command: in such a part only the words after its last lone `&` count. A step
+    the shell skips, `||` after a `set` or a command that cannot fail, cannot stop it.
     """
-    errexit = False
-    for index, (_, text, _) in enumerate(parts[:-1]):
-        tokens = _tokens(text)
+    errexit = outside = False  # outside: `set -e` as the current `&&` / `||` list began
+    stops = False  # an `exit` or `return` in the current list
+    succeeded = False  # the step before is known to have exited 0
+    for index, (separator, text, opaque) in enumerate(parts[:-1]):
+        if separator not in {"&&", "||"}:
+            if stops:
+                return True
+            outside = errexit
+        # `_split` does not cut at a lone `&`, so one part can hold several commands.
+        marks = list(_BACKGROUND.finditer(text)) if opaque else []
+        # An escaped `&` starts nothing. Nor does one whose rest does not parse (it sits in
+        # quotes) or closes more than it opens (it sits in `(...)` or backticks).
+        starts = [text[m.end() :] for m in marks if text[: m.start()][-1:] != "\\"]
+        foreground = next(
+            (
+                rest
+                for rest in reversed(starts)
+                if _tokens(rest) and rest.count(")") <= rest.count("(") and not rest.count("`") % 2
+            ),
+            text,
+        )
+        if foreground != text:
+            errexit, stops = outside, False
+        tokens = _tokens(foreground)
         word = tokens[0] if tokens else ""
+        skipped = separator == "||" and succeeded
+        succeeded = skipped or word == "set" or (not opaque and _is_trivial(text))
         if word == "set":
             errexit = _errexit_after_set(tokens[1:], errexit)
         elif word in {"exit", "return"}:
-            if tokens[1:] != ["0"]:
+            stops = stops or tokens[1:] != ["0"]
+        elif errexit and not skipped and parts[index + 1][0] in {";", "\n"}:
+            if not _is_trivial(foreground):
                 return True
-        elif errexit and parts[index + 1][0] in {";", "\n"} and not _is_trivial(text):
-            return True
-    return False
+    return stops
 
 
 def _errexit_after_set(args: list[str], errexit: bool) -> bool:
@@ -148,13 +220,6 @@ def _errexit_after_set(args: list[str], errexit: bool) -> bool:
             if option == "errexit":
                 errexit = arg[0] == "-"
     return errexit
-
-
-def _exits_zero(text: str) -> bool:
-    tokens = _tokens(text)
-    if not tokens:
-        return False
-    return tokens[0] in _ALWAYS_ZERO or tokens[0] in _PRINTERS or tokens == ["exit", "0"]
 
 
 def _is_trivial(text: str) -> bool:

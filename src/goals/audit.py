@@ -251,6 +251,8 @@ def _legacy_event_warnings(events_path: Path) -> list[str]:
             data = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(data, dict):
+            continue
         event_type = data.get("event_type")
         if isinstance(event_type, str) and event_type not in known:
             continue

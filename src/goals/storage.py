@@ -11,7 +11,7 @@ from typing import Iterator, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
-from goals.checkpoints import phase_checkpoint_blockers
+from goals.checkpoints import asked_time, checkpoint_is_asked, phase_checkpoint_blockers
 
 from goals.models import (
     Assumption,
@@ -59,6 +59,8 @@ def _is_retired_event(line: str) -> bool:
     try:
         data = json.loads(line)
     except json.JSONDecodeError:
+        return False
+    if not isinstance(data, dict):
         return False
     event_type = data.get("event_type")
     return isinstance(event_type, str) and event_type not in _KNOWN_EVENT_TYPES
@@ -149,6 +151,7 @@ def atomic_write_text(path: Path, text: str) -> None:
 @contextmanager
 def lock_file(path: Path, timeout_seconds: float = 5.0) -> Iterator[None]:
     lock_path = path.with_suffix(path.suffix + ".lock")
+    guard_path = lock_path.with_suffix(lock_path.suffix + ".takeover")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     while True:
@@ -158,18 +161,52 @@ def lock_file(path: Path, timeout_seconds: float = 5.0) -> Iterator[None]:
             os.close(fd)
             break
         except FileExistsError:
-            if _lock_is_stale(lock_path):
+            pid = _lock_pid(lock_path)
+            if _lock_is_stale(lock_path) and _remove_stale_lock(lock_path, guard_path, pid):
                 # The holder died without releasing it (killed hook, crash):
                 # break it rather than wedging every later write to this goal.
-                lock_path.unlink(missing_ok=True)
                 continue
             if time.monotonic() - start > timeout_seconds:
-                raise GoalsError(f"Timed out waiting for lock: {lock_path}") from None
+                message = f"Timed out waiting for lock: {lock_path}"
+                if guard_path.exists():
+                    message += (
+                        ". A process may have stopped while taking this lock over. If no Goals "
+                        f"command is running, remove {guard_path} by hand and try again."
+                    )
+                raise GoalsError(message) from None
             time.sleep(0.05)
     try:
         yield
     finally:
         lock_path.unlink(missing_ok=True)
+
+
+def _remove_stale_lock(lock_path: Path, guard_path: Path, dead_pid: int | None) -> bool:
+    """Remove the lock if it still names ``dead_pid``; True when it did.
+
+    Every removal of a stale lock holds the guard file and reads the lock again
+    under it. Otherwise a process that judged the lock stale a moment ago could
+    remove the live lock of another that has taken it over since. A guard left by
+    a process that died here is never broken automatically.
+    """
+    try:
+        os.close(os.open(guard_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return False
+    try:
+        if _lock_pid(lock_path) != dead_pid or not _lock_is_stale(lock_path):
+            return False
+        lock_path.unlink(missing_ok=True)
+        return True
+    finally:
+        guard_path.unlink(missing_ok=True)
+
+
+def _lock_pid(lock_path: Path) -> int | None:
+    try:
+        return int(lock_path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
 
 
 def _lock_is_stale(lock_path: Path) -> bool:
@@ -181,11 +218,8 @@ def _lock_is_stale(lock_path: Path) -> bool:
     """
     if os.name != "posix":
         return False
-    try:
-        pid = int(lock_path.read_text().strip())
-    except (OSError, ValueError):
-        return False
-    if pid <= 0 or pid == os.getpid():
+    pid = _lock_pid(lock_path)
+    if pid is None or pid <= 0 or pid == os.getpid():
         return False
     try:
         os.kill(pid, 0)
@@ -208,7 +242,8 @@ class EventStore:
         events: list[Event] = []
         # Split on "\n" only: str.splitlines() also splits on U+2028/U+2029/U+0085, which the
         # writer leaves unescaped inside a JSON string, and would cut one event in two.
-        for line_number, line in enumerate(self.events_path.read_text().split("\n"), start=1):
+        text = self.events_path.read_text(encoding="utf-8")
+        for line_number, line in enumerate(text.split("\n"), start=1):
             if not line.strip():
                 continue
             try:
@@ -232,7 +267,9 @@ class EventStore:
             # Keep every existing line byte-for-byte. Re-serializing parsed events
             # would silently delete lines this version can't parse (event types or
             # fields from a newer Goals) and rewrite history on every append.
-            existing = self.events_path.read_text() if self.events_path.exists() else ""
+            existing = (
+                self.events_path.read_text(encoding="utf-8") if self.events_path.exists() else ""
+            )
             if existing and not existing.endswith("\n"):
                 existing += "\n"
             atomic_write_text(self.events_path, existing + event.model_dump_json() + "\n")
@@ -243,6 +280,20 @@ class EventStore:
         if not events:
             raise GoalsError("No events found for this goal.")
         return derive_snapshot(events)
+
+
+def _results_by_id(results: list[dict]) -> dict[str, dict]:
+    """One result per verification id; the first that did not pass wins.
+
+    Older logs can hold several results under one id. Letting the last one win
+    would show a failed check as passed.
+    """
+    by_id: dict[str, dict] = {}
+    for item in results:
+        kept = by_id.get(item["verification_id"])
+        if kept is None or (kept.get("ran") and kept.get("passed")):
+            by_id[item["verification_id"]] = item
+    return by_id
 
 
 def derive_snapshot(events: list[Event]) -> GoalSnapshot:
@@ -256,6 +307,8 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
     )
     snapshot.event_count = len(events)
     seen_messages = {m.message_id for m in snapshot.user_messages}
+    # (phase id, checkpoint id) -> user messages in the log when it was last asked.
+    messages_before_ask: dict[tuple[str, str], int] = {}
     # Phases a Discovery revision reset that haven't passed review since. An
     # accept for one of them (e.g. from an older Goals that skipped the revision
     # and accepted on stale reviews) is ignored, as the accept command would
@@ -296,9 +349,7 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
         elif event.event_type == EventType.PHASE_VERIFIED:
             phase = _phase(snapshot, payload["phase_id"])
             if phase.evidence is not None:
-                executed = {
-                    item["verification_id"]: item for item in payload.get("verifications", [])
-                }
+                executed = _results_by_id(payload.get("verifications", []))
                 for verification in phase.evidence.verifications:
                     result = executed.get(verification.verification_id)
                     if result is not None:
@@ -339,13 +390,21 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             phase = _phase(snapshot, payload["phase_id"])
             raw = payload["checkpoint"]
             checkpoint = PhaseCheckpoint.model_validate(_drop_unknown_fields(raw, PhaseCheckpoint))
+            prior = next(
+                (c for c in phase.checkpoints if c.checkpoint_id == checkpoint.checkpoint_id),
+                None,
+            )
+            if (
+                prior is None
+                or not checkpoint_is_asked(prior)
+                or asked_time(prior) != asked_time(checkpoint)
+            ):  # not just an edit of a question already put to the user
+                messages_before_ask[phase.phase_id, checkpoint.checkpoint_id] = len(
+                    snapshot.user_messages
+                )
             if isinstance(raw, dict) and "user_owned" not in raw:
                 # Written by an older Goals that doesn't know ownership (and
                 # defaulted --kind to custom): a user checkpoint stays the user's.
-                prior = next(
-                    (c for c in phase.checkpoints if c.checkpoint_id == checkpoint.checkpoint_id),
-                    None,
-                )
                 if prior is not None and prior.user_owned:
                     checkpoint.user_owned = True
                     if checkpoint.kind == CheckpointKind.CUSTOM:
@@ -435,7 +494,13 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 ToolHealthCheck.model_validate(item)
                 for item in payload.get("checks", [])
             ]
-    return GoalSnapshot.model_validate(snapshot.model_dump())
+    result = GoalSnapshot.model_validate(snapshot.model_dump())
+    for phase in result.phases:  # after the copy above, which drops what is never saved
+        for checkpoint in phase.checkpoints:
+            checkpoint.messages_before_ask = messages_before_ask.get(
+                (phase.phase_id, checkpoint.checkpoint_id), 0
+            )
+    return result
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

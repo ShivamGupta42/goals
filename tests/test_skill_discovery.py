@@ -1,4 +1,8 @@
+import os
 from pathlib import Path
+import shutil
+
+import pytest
 
 from goals.skill_discovery import (
     DiscoveredSkill,
@@ -284,3 +288,102 @@ def test_render_marks_uninstalled_bundled_and_truncates(tmp_path: Path) -> None:
 
     assert "not installed (bundled)" in out
     assert "…" in out and len(out) < 200
+
+
+def _bundled_demo(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
+    bundled = tmp_path / "bundled"
+    _write_skill(bundled, "demo", description="Bundled skill.")
+    return bundled, {"claude": tmp_path / "claude"}
+
+
+@pytest.mark.parametrize("already_installed", [False, True], ids=["first", "forced"])
+def test_install_keeps_folders_it_did_not_make(tmp_path: Path, already_installed: bool) -> None:
+    bundled, dirs = _bundled_demo(tmp_path)
+    root = dirs["claude"]
+    if already_installed:
+        _write_skill(root, "demo", description="An older copy.")
+    mine = [root / ".demo.goals-tmp" / "important.txt", root / ".demo.goals-bak" / "old.txt"]
+    for path in mine:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("keep me", encoding="utf-8")
+
+    install_bundled_skills(["claude"], force=True, bundled_dir=bundled, target_dirs=dirs)
+
+    assert [path.read_text(encoding="utf-8") for path in mine] == ["keep me", "keep me"]
+    assert (root / "demo" / "SKILL.md").read_bytes() == (
+        bundled / "demo" / "SKILL.md"
+    ).read_bytes()
+    # Nothing of this call's own is left beside the skill.
+    assert sorted(entry.name for entry in root.iterdir()) == [
+        ".demo.goals-bak",
+        ".demo.goals-tmp",
+        "demo",
+    ]
+
+
+@pytest.mark.parametrize("can_roll_back", [True, False], ids=["rolled-back", "stuck"])
+def test_install_that_fails_to_swap_never_loses_the_old_skill(
+    monkeypatch, tmp_path: Path, can_roll_back: bool
+) -> None:
+    bundled, dirs = _bundled_demo(tmp_path)
+    root = dirs["claude"]
+    old = _write_skill(root, "demo", description="An older copy.") / "SKILL.md"
+    old_text = old.read_text(encoding="utf-8")
+    replace = os.replace
+    moves_into_place: list[object] = []
+
+    def failing(source, target) -> None:
+        if Path(target) == root / "demo":
+            moves_into_place.append(source)
+            if len(moves_into_place) == 1 or not can_roll_back:
+                raise OSError("disk says no")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", failing)
+
+    with pytest.raises(OSError, match="disk says no"):
+        install_bundled_skills(["claude"], force=True, bundled_dir=bundled, target_dirs=dirs)
+
+    kept = [path.read_text(encoding="utf-8") for path in root.rglob("SKILL.md")]
+    assert kept == [old_text]  # in place, or in the backup when it could not go back
+    if can_roll_back:
+        assert [entry.name for entry in root.iterdir()] == ["demo"]
+
+
+def test_install_that_fails_to_copy_leaves_nothing_behind(monkeypatch, tmp_path: Path) -> None:
+    bundled, dirs = _bundled_demo(tmp_path)
+
+    def failing(source, target, *args, **kwargs) -> None:
+        Path(target).mkdir(parents=True)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(shutil, "copytree", failing)
+
+    with pytest.raises(OSError, match="disk full"):
+        install_bundled_skills(["claude"], bundled_dir=bundled, target_dirs=dirs)
+
+    assert list(dirs["claude"].iterdir()) == []
+
+
+def test_install_keeps_the_backup_when_a_partial_swap_cannot_be_rolled_back(
+    monkeypatch, tmp_path: Path
+) -> None:
+    bundled, dirs = _bundled_demo(tmp_path)
+    root = dirs["claude"]
+    old = _write_skill(root, "demo", description="An older copy.") / "SKILL.md"
+    old_text = old.read_text(encoding="utf-8")
+    replace = os.replace
+
+    def failing(source, target) -> None:
+        if Path(target) == root / "demo":
+            Path(target).mkdir(exist_ok=True)  # something is left at the destination
+            raise OSError("disk says no")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", failing)
+
+    with pytest.raises(OSError, match="disk says no"):
+        install_bundled_skills(["claude"], force=True, bundled_dir=bundled, target_dirs=dirs)
+
+    kept = list(root.glob(".demo.goals-*/old/SKILL.md"))
+    assert [path.read_text(encoding="utf-8") for path in kept] == [old_text]

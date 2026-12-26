@@ -208,7 +208,12 @@ Also:
 - **`--step-share`** is a fraction: `--step-share 0.2` lets one session spend a fifth of
   the cap. One session's share must come to at least one cent.
 - **`--max-tokens`** needs `--max-usd` too: every Claude Code session needs a money
-  budget.
+  budget. The cap is checked while a session runs: about every 2 seconds the run adds up
+  the tokens the session has reported, and stops it once they reach its share. So a
+  session can still go past the token cap, by what it used between two checks, and the
+  count runs a little low while it works (1 to 6 percent in recorded runs). A stopped
+  step is charged its whole share, not what it used past it. This was tested with
+  stand-in sessions, and not yet seen live.
 - **`--model`** picks the model for every session. Without it, Claude Code picks.
 - **Some options are not saved with the run:** `--step-share`, `--model`, `--allow` and
   `--pass-env`. Give them again with `--resume` or `--reply`. The commands the run
@@ -241,6 +246,12 @@ other is refused.
 
 These rules match the command as it is typed. `/bin/rm -rf`, `rm -r -v -f`, or the
 same thing done from a Python script, gets through.
+
+A check command that Goals runs for a session is screened against the same list, more
+strictly than the session's own commands. It is refused, not run and proves nothing when
+it holds a refused command, also behind `time`, `env`, `sh -c`, `uv run`, a redirect or
+a path to the program (`/bin/rm -rf`), inside `$(...)` or in a branch that would not
+run, and when it cannot be read. A script, `python -c` and `eval` still get through.
 
 **Allow more with `--allow`,** once per rule, in Claude Code's rule format:
 
@@ -451,11 +462,24 @@ records. A `--reply` step may record exactly your one reply, and any other step 
 Something else recorded a reply as yours: a session, or you, typing in a normal session
 in the goal's folder while the run worked. The run cannot tell which, so it stops.
 
+What the run undoes by itself: every phase accepted since its last check is reopened, and
+every question closed or answered since then is put to you again. A goal that the step
+completed is active again. The end of the reason says what was undone. The reply stays in
+the goal's records, but it no longer counts. If you typed it yourself, in another window,
+it is set aside too, and you answer once more.
+
+A reply answers a question only if it was recorded after the question was put to you, by
+its place in the goal's records. Its date alone does not decide: a reply that came first,
+even with a later date from a wrong clock, does not count, and you answer once more.
+
 What to do: open `.agent-workflow/goals/<goal id>/events.jsonl` in the goal's folder
-and read its `user_message_recorded` events. If one is not yours, ask the question
-again with `goals checkpoint record <phase> <checkpoint> --status needs_user`. Then
-start a new run: the old one is never started again. The check does not remove the
-reply; that is up to you.
+and read its `user_message_recorded` events, to see what was recorded as yours. Answer the
+question again in a normal session in the goal's folder (`goals check` shows it). Then
+start a new run: the old one is never started again. If the reason says that something
+could not be undone, or a reply that is not yours still counts, put that right first, by
+hand: ask the question again with
+`goals checkpoint record <phase> <checkpoint> --status needs_user`, and reopen the phase
+with `goals phase start <phase>`.
 
 ### A leftover session needs a person
 
@@ -467,7 +491,8 @@ Why: a run that is killed hard (with `kill -9`, say) can leave its session runni
 Every start first looks for such a session and stops it. When the pid record that names
 the session (`session.pid`, in the step's folder under `runs/`) is damaged, or the
 process it names cannot be checked, the run does not guess. It stops and asks you.
-Nothing is charged.
+Nothing is charged. It asks too when you interrupted a run while processes of its
+session could not be stopped, and they still run: that step's pid record was kept.
 
 What to do: the message names the step and says what could not be checked, and the
 process group when it knows one. Look for a Claude Code session from that step that
@@ -527,6 +552,14 @@ Also:
   typed plainly. Before each step the run checks that the goal's folder still has the
   goal's branch checked out, and stops if not. So the work is meant to stay on the
   goal's own branch, for you to review and merge.
+- **Not every process a session starts is stopped.** When a session ends, the run stops
+  the processes still in the session's process group. A process that the session moved
+  into a session of its own (a daemon) is not in that group, so it keeps running. A
+  process the run may not signal also keeps running, and the run's report and `--status`
+  then name its group, for you to look at and stop what belongs to the session. After a
+  run, `lsof -a -d cwd +D <goal folder>` lists the processes still working inside the
+  goal's folder. One that moved elsewhere is not listed, so also look in `ps` for
+  processes started during the run.
 - **A secret file that git ignores is still readable by a session.** The secrets check
   only refuses untracked files with secret-looking names. Adding a file to `.gitignore`
   says you accept the risk. It does not hide the file.
@@ -536,8 +569,10 @@ Also:
   script.** In a live test the rules refused Edit and Write on the event log and the
   run's folder, but `python` is allowed, and the session could still read the event log.
   The reply check catches a reply recorded as yours that the run did not deliver, after
-  the step. It stops the run but does not undo the reply, and it has not yet been seen
-  catching one live.
+  the step. It then stops the run, reopens the phases accepted since its last check, and
+  puts the questions closed or answered since then to you again. It does not undo anything
+  else the session did, such as its changes to your files. It has been tested with stand-in
+  sessions only, and not yet seen catching a reply live.
 - **It has been tested live only on tiny goals,** with one model, and not on Linux.
   Some parts have only been tested with stand-ins (see below).
 

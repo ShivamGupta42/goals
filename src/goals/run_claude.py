@@ -33,8 +33,11 @@ hook records the reply as your words. Its id must be a UUID: `--resume` also tak
 name or a search term. Its session reports running totals since it began, so it is
 charged only what they grew by (`resumed_outcome`).
 
-The step's token allotment is not passed on: the tool has no flag for one. Tokens are
-counted from what the session reports, after it ends.
+The step's token allotment is not passed on: the tool has no flag for one. Instead, each
+time the stop check is asked, the tokens in the session's record so far are counted
+(`runner.claude.tokens_so_far`), and the session is stopped once they reach the
+allotment: the step is `tokens_hit`. The record is this run's own, so a resumed session
+is judged on this run's tokens. The step's charge is still settled after it ends.
 """
 
 from __future__ import annotations
@@ -43,7 +46,7 @@ import math
 import os
 import stat
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from pathlib import Path
@@ -116,6 +119,9 @@ def claude_agent(
         session_env = {**env, **request.env}
         if resume is not None:  # the reply hook must record the reply as the person's words
             session_env.pop(RUNNER_STEP_ENV, None)
+        should_stop, over = request.should_stop, []
+        if request.allotment_tokens is not None:
+            should_stop = _stop_at_allotment(request, over)
         session = claude.SessionRequest(
             prompt=request.prompt, cwd=request.folder, model=model, plugin_dir=plugin,
             add_dir=extra, allowed_tools=allowed, budget_usd=float(_whole_cents(
@@ -123,16 +129,34 @@ def claude_agent(
             log_path=request.log_folder / SESSION_LOG, env=session_env,
             claude_bin=claude_bin, session_id=None if resume else request.session_id,
             resume_id=resume, note=request.note, disallowed_tools=denied,
-            should_stop=request.should_stop, poll_seconds=poll_seconds,
+            should_stop=should_stop, poll_seconds=poll_seconds,
             pid_path=request.log_folder / PID_FILE)
         try:
             ended = claude.run_session(session)
         except OSError as exc:
             ended = _could_not_run(session, exc)
-        outcome = step_outcome(ended, plugin)
+        outcome = step_outcome(ended, plugin, over[0] if over else None)
         return outcome if resume is None else resumed_outcome(outcome, ended, request)
 
     return run_step
+
+
+def _stop_at_allotment(request: StepRequest, over: list[str]) -> Callable[[], bool]:
+    """The step's stop check: your stop first, then the step's token allotment. When the
+    allotment is what stops it, the reason is added to `over`."""
+    log, allotment = request.log_folder / SESSION_LOG, request.allotment_tokens
+
+    def should_stop() -> bool:
+        if request.should_stop():
+            return True
+        used = claude.tokens_so_far(log)
+        if used < max(allotment, 1):  # nothing counted never stops a session
+            return False
+        over.append(f"stopped at its token allotment: the session had used {used} tokens, "
+                    f"and the step's allotment was {allotment}")
+        return True
+
+    return should_stop
 
 
 def stop_leftover_session(log_folder: Path, session_id: str) -> str | None:
@@ -257,10 +281,12 @@ def _check_pid_file(pid_file: Path) -> bool:
                      "whether a session from that step still runs, then remove it")
 
 
-def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
+def step_outcome(ended: claude.SessionResult, plugin_dir: Path,
+                 over_allotment: str | None = None) -> StepOutcome:
     """The step's outcome from how its session ended. The first rule that matches wins:
 
-    1. Stopped at your request: `stopped`.
+    1. Stopped, and not at the token allotment (`over_allotment` is None): `stopped`,
+       at your request.
     2. Never started (no `system/init` record, the clock ran out first included):
        `did_not_start`.
     3. A start record does not list the goals plugin from `plugin_dir` (or lists no
@@ -269,7 +295,8 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
     4. No `SessionStart` hook response, or one whose outcome is not a success:
        `hooks_missing`. The records do not say which plugin a hook came from, so every
        start hook must have succeeded.
-    5. Otherwise the session starter's state, by `run_state.step_state`.
+    5. Stopped at the token allotment: `tokens_hit`, with `over_allotment` as the detail.
+    6. Otherwise the session starter's state, by `run_state.step_state`.
 
     Cost and tokens are None (unknown, so the loop charges the step's whole allotment)
     unless the record settles them:
@@ -300,7 +327,7 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
         cost, tokens = ended.cost_usd, _tokens(end)
     else:
         cost, tokens = None, None
-    if ended.state == "stopped":
+    if ended.state == "stopped" and over_allotment is None:
         state, detail = "stopped", ended.detail
     elif not end.get("started"):
         state = "did_not_start"
@@ -310,10 +337,13 @@ def step_outcome(ended: claude.SessionResult, plugin_dir: Path) -> StepOutcome:
         state, detail = "plugin_missing", problem
     elif problem := _hooks_problem(end):
         state, detail = "hooks_missing", problem
+    elif over_allotment is not None:
+        state, detail = "tokens_hit", over_allotment
     else:
         state, detail = step_state(ended.state), ended.detail
     return StepOutcome(state=state, cost_usd=cost, tokens=tokens, seconds=ended.seconds,
-                       session_id=session_id, detail=detail or ended.state)
+                       session_id=session_id, detail=detail or ended.state,
+                       left_running=ended.left_running)
 
 
 def resumed_outcome(outcome: StepOutcome, ended: claude.SessionResult,

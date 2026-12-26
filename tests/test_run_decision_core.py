@@ -651,6 +651,24 @@ def test_save_and_load_round_trip(tmp_path: Path) -> None:
     assert (load_ledger(path).log_start, load_ledger(path).stop_reason) == (7, "stopped by you")
 
 
+def test_a_step_stopped_at_its_token_allotment_is_not_an_error_nor_your_stop() -> None:
+    hit = outcome(state="tokens_hit", cost_usd=None, tokens=None)
+    ledger = one_step(Ledger(caps=Caps(money_usd=5.0, tokens=5000)), state(), state(), hit)
+    assert (ledger.tokens_used, ledger.spent_usd) == (2000, 0.5)  # charged its allotment
+    assert decide(ledger, state(), False, hit).kind == "continue"
+
+
+def test_the_group_a_step_left_running_is_saved_and_read_back() -> None:
+    ledger = one_step(Ledger(caps=FAR), state(), state(), outcome(left_running=4242))
+    assert [record.left_running for record in from_json(to_json(ledger)).records] == [4242]
+
+
+def test_a_step_that_left_nothing_running_writes_no_key_an_older_goals_would_refuse() -> None:
+    text = to_json(a_run())
+    assert ["left_running" in record for record in json.loads(text)["records"]] == [False, False]
+    assert from_json(text) == a_run()  # so is a ledger written before the key: it has none
+
+
 def test_a_new_ledger_begins_at_the_start_of_the_log() -> None:
     assert Ledger(caps=Caps(money_usd=5.0)).log_start == 0
 

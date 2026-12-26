@@ -285,9 +285,10 @@ def _goal_updated_at(goal_dir: Path) -> str:
     try:
         import json
 
-        return str(json.loads(state.read_text(encoding="utf-8")).get("last_updated", ""))
+        data = json.loads(state.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
+    return str(data.get("last_updated", "")) if isinstance(data, dict) else ""
 
 
 def _goal_location_hint(repo: Path) -> str:
@@ -497,6 +498,421 @@ def failed_review_count(events: Sequence[Event], phase_id: str) -> int:
     return count
 
 
+class _CheckRefused(Exception):
+    """The check holds a command an unattended session is refused; nothing was run."""
+
+
+#: What a shell takes before a command, besides ``(``.
+_BEFORE_A_COMMAND = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
+#: Programs that only run the command after them, each with its options that take a value
+#: as a word of their own.
+_WRAPPERS = {
+    "time": {"-f", "-o"},
+    "command": set(),
+    "exec": {"-a"},
+    "nohup": set(),
+    "nice": {"-n", "--adjustment"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-P"},
+}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+#: The same options of ``timeout``, a shell, ``git`` and ``uv run`` (from its help).
+_TIMEOUT_VALUES = {"-s", "--signal", "-k", "--kill-after"}
+_SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+_GIT_VALUES = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+_UV_VALUES = set(
+    "--extra --no-extra --group --no-group --only-group --no-editable-package --env-file -w "
+    "--with --with-editable --with-requirements --package --python-platform --index "
+    "--default-index -i --index-url --extra-index-url -f --find-links --index-strategy "
+    "--keyring-provider -P --upgrade-package --upgrade-group --resolution --prerelease "
+    "--prerelease-package --fork-strategy --exclude-newer --exclude-newer-package "
+    "--no-sources-package --reinstall-package --link-mode -C --config-setting "
+    "--config-settings-package --no-build-isolation-package --no-build-package "
+    "--no-binary-package --cache-dir --refresh-package -p --python --color --tls-ca-store "
+    "--allow-insecure-host --directory --project --config-file".split()
+)
+
+
+class _BodyLine(str):
+    """A line of a here-document: a command only if a shell reads the body."""
+
+
+def _commands_in(
+    text: str, at: int = 0, end: str = "", in_quotes: bool = False
+) -> tuple[list[str], int]:
+    """The commands in a shell text, as typed, and where the reading stopped.
+
+    Cut at ``;``, ``&``, ``|`` and new lines outside quotes. Comments are left out. The
+    body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
+    listed too. A ``${...}`` is part of its word: only quotes and substitutions count in
+    it, and with ``in_quotes`` (it stands in double quotes) a single quote does not.
+    The lines of a here-document are listed as ``_BodyLine`` (see ``_in_here_document``).
+    ValueError for a quote, a substitution, a ``${`` or a here-document never closed.
+    """
+    import re
+    import shlex
+
+    commands: list[str] = []
+    waiting: list[list] = []  # here-documents whose body comes after this line
+    shifts_until = _arithmetic_end(text, at - 1) if end == ")" else 0  # `$((1 << 2))`
+    command, quoted, depth = "", False, 0
+    word_may_start = True
+    while at < len(text):
+        char, two, could_start = text[at], text[at : at + 2], word_may_start
+        word_may_start = False
+        if two == "\\\n":  # the line goes on
+            at += 2
+            word_may_start = could_start
+        elif char == "\\":
+            command += two
+            at += 2
+        elif char == "'" and not quoted and not in_quotes:
+            close = text.index("'", at + 1) + 1
+            command += text[at:close]
+            at = close
+        elif two == "$(":
+            inner, at = _commands_in(text, at + 2, ")")
+            commands += inner
+            command += "$"  # stands for its output
+        elif two == "${":
+            start = at + 2
+            inner, at = _commands_in(text, start, "}", quoted or in_quotes)
+            # After any operator but - = + ? a shell may read a single quote another way.
+            default = r"!?(?:\w+|[@*#?$!-])(?:\[[^]]*\])?:?[-=+?]"
+            if "'" in text[start:at] and not re.match(default, text[start:at]):
+                raise ValueError("a single quote in a ${...}")
+            commands += inner[:-1]  # the last one is the text of the ${...} itself
+            command += "$"
+        elif char == "`":
+            body = re.compile(r"`((?:\\.|[^`\\])*)`", re.DOTALL).match(text, at)
+            if body is None:
+                raise ValueError("a backtick is not closed")
+            escaped = r'\\([\\$`"])' if quoted or in_quotes else r"\\([\\$`])"
+            commands += _commands_in(re.sub(escaped, r"\1", body[1]))[0]
+            command += "$"
+            at = body.end()
+        elif quoted or (char == '"' and end != "<<"):
+            quoted ^= char == '"'
+            command += char
+            at += 1
+        elif end in ("}", "<<") and char != end:
+            command += char
+            at += 1
+        elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
+            # `2>&1` and `>|log` are redirects: no cut
+            command += char
+            at += 1
+        elif two == "((" and at >= shifts_until and set(command.split()) <= _BEFORE_A_COMMAND:
+            shifts_until = _arithmetic_end(text, at)
+            depth += 2
+            command += two
+            at += 2
+            word_may_start = True
+        elif two == "<<" and at >= shifts_until:
+            if text.startswith("<<<", at):  # a here-string: one word, on this line
+                command += "<<<"
+                at += 3
+                continue
+            word = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()'"\\])+"""
+            here = re.compile(rf"<<(-?)[ \t]*({word})", re.DOTALL).match(text, at)
+            # Perhaps a shift, in `((` or in `a[1<<x]`.
+            if here is None or "((" in command or re.search(r"""[\w$]\[[^]'"]*$""", command):
+                raise ValueError("a here-document has no clear delimiter")
+            if re.search(r"""\$['"]""", here[2]):
+                raise ValueError("shells read this delimiter in different ways")
+            literal = bool(re.search(r"""['"\\]""", here[2]))
+            waiting.append(["", here[1], "".join(shlex.split(here[2])), literal])
+            command += "<<_"
+            at = here.end()
+        elif char == "#" and could_start and at >= shifts_until:
+            at = (text + "\n").index("\n", at)
+        elif char in ";&|\n":
+            commands.append(command)
+            for document in waiting:
+                document[0] = document[0] or command  # the command it feeds
+            command, word_may_start = "", True
+            at += 1
+            if char == "\n":
+                for document in waiting:
+                    inner, at = _in_here_document(text, at, *document)
+                    commands += inner
+                waiting = []
+        elif char == end and not depth and not waiting:
+            return [*commands, command], at + 1
+        else:
+            depth += (char == "(") - (char == ")")
+            word_may_start = char in " \t<>()"
+            command += char
+            at += 1
+    if quoted or waiting or end not in ("", "<<"):
+        raise ValueError("a quote, a substitution or a here-document is not closed")
+    return [*commands, command], at
+
+
+def _arithmetic_end(text: str, at: int) -> int:
+    """Where the ``((...))`` that starts at ``at`` ends; 0 when it is not arithmetic.
+
+    As a shell tells it from nested subshells: the second ``(`` closes right before the
+    first one does.
+    """
+    import re
+
+    if not text.startswith("((", at):
+        return 0
+    depth = 0
+    parts = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|[()]""", re.DOTALL)
+    for part in parts.finditer(text, at):
+        depth += (part[0] == "(") - (part[0] == ")")
+        if part[0] == ")" and depth == 1:
+            return part.end() + 1 if text.startswith(")", part.end()) else 0
+    return 0
+
+
+def _in_here_document(
+    text: str, at: int, command: str, dash: str, delimiter: str, literal: bool
+) -> tuple[list[str], int]:
+    """The commands in the here-document whose body starts at ``at``, and where it ends.
+
+    The body is not read as shell text, so an odd quote in it is fine. But a shell in the
+    check may run it (``cat <<EOF | sh``), so its lines are listed as possible commands,
+    cut at ``;``, ``&`` and ``|`` whatever the quotes. A shell without ``-c`` reads the
+    whole body as commands. Unless the delimiter is quoted, the substitutions in it run too.
+    """
+    import re
+
+    lines: list[str] = []
+    while True:
+        if at >= len(text):
+            raise ValueError("a here-document is not closed")
+        stop = (text + "\n").index("\n", at)
+        line, at = text[at:stop], stop + 1
+        if dash:
+            line = line.lstrip("\t")
+        if line == delimiter:
+            break
+        lines.append(line)
+    if not literal and lines and lines[-1].endswith("\\"):
+        raise ValueError("the line before the delimiter goes on")
+    body = "\n".join(lines)
+    joined = body.replace("\\\n", "")  # lines that go on, as a shell joins them
+    if not literal and delimiter in joined.split("\n"):
+        raise ValueError("a joined line ends the here-document")
+    commands: list[str] = []
+    for version in {body, joined}:
+        plain = re.sub(r"""['"\\]""", "_", version)  # no quotes: `"git` is not `git`
+        commands += map(_BodyLine, re.split(r"[;\n]|(?<![<>])[&|]", plain))
+    words = _plain_command(_words(command))
+    if words and words[0] in _SHELLS and _inline_script(words) is None:
+        script = body if literal else re.sub(r"\\([\\$`])", r"\1", body)
+        commands += _commands_in(script)[0]
+    elif not literal:
+        commands += _commands_in(body, 0, "<<", True)[0][:-1]
+    return commands, at
+
+
+def _words(command: str) -> list[str]:
+    import re
+    import shlex
+
+    # Drop the 2 of `2>log`, and keep a redirect apart from a parenthesis before it.
+    command = re.sub(r"(?<![^\s()])\d*(?=[<>])", " ", command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="<>()")  # these end a word
+    lexer.whitespace_split, lexer.commenters = True, ""
+    return list(lexer)
+
+
+def _inline_script(words: list[str]) -> str | None:
+    """The text a shell command gives with ``-c``."""
+    import re
+
+    text = _after_options(words[1:], _SHELL_VALUES)
+    options = words[1 : len(words) - len(text)]
+    if text and any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", o) for o in options):
+        return text[0]
+    return None
+
+
+def _after_options(words: list[str], values: set[str]) -> list[str]:
+    """The words after the leading options; those in ``values`` take the next word too."""
+    at = 0
+    while at < len(words) and words[at].startswith(("-", "+")):
+        if words[at] == "--":
+            return words[at + 1 :]
+        at += 2 if words[at] in values else 1
+    return words[at:]
+
+
+def _plain_command(words: list[str]) -> list[str]:
+    """The command itself: no redirects, nothing before the program, no path to it."""
+    import re
+
+    plain: list[str] = []
+    rest = iter(words)
+    for word in rest:
+        if word and set(word) <= {"<", ">"}:
+            if next(rest, "") in ("&", "|"):  # `>& log`, `>| log`
+                next(rest, "")
+        else:
+            plain.append(word)
+    while plain:
+        first, after = plain[0], plain[1:]
+        name = first.rsplit("/", 1)[-1]
+        if first in _BEFORE_A_COMMAND or not first.strip("("):
+            plain = after
+        elif re.match(r"[A-Za-z_]\w*=", first):
+            plain = [] if after[:1] == ["("] else after  # `tools=(curl wget)` is a list
+        elif name == "command" and after[:1] in (["-v"], ["-V"]):
+            return []  # only asks where a program is
+        elif name in _WRAPPERS:
+            plain = _after_options(after, _WRAPPERS[name])
+            options = after[: len(after) - len(plain)]
+            if name == "env" and any(re.match(r"-(?:[^-uCP]*S|-s)", o) for o in options):
+                raise ValueError("env -S holds a command as text")
+        elif name == "timeout":
+            plain = _after_options(after, _TIMEOUT_VALUES)[1:]  # the duration
+        elif name == "uv" and _after_options(after, _UV_VALUES)[:1] == ["run"]:
+            plain = _after_options(_after_options(after, _UV_VALUES)[1:], _UV_VALUES)
+        elif name == "git":
+            return [name, *_after_options(after, _GIT_VALUES)]
+        else:
+            return [name, *after]
+    return []
+
+
+def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
+    """The refused command (``DENIED_TOOLS``) the check holds, or None.
+
+    It looks through what plainly stands around a command (see ``_plain_command`` and
+    ``sh -c``), not into a script, ``python -c`` or ``eval``. The lines of a here-document
+    count when a command of the check is a shell, or ``shell_around`` says one runs it.
+    ValueError (or RecursionError) when the command cannot be read.
+    """
+    import re
+
+    from goals import run_command  # it imports this module
+
+    rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
+    prefixes = [rule[1] for rule in rules if rule]
+    pieces = _commands_in(command)[0]
+    judged = [_plain_command(_words(p)) for p in pieces if not isinstance(p, _BodyLine)]
+    if shell_around or any(w and w[0] in _SHELLS | {"eval", "source", "."} for w in judged):
+        judged += [_plain_command(_words(p)) for p in pieces if isinstance(p, _BodyLine)]
+    for words in judged:
+        script = _inline_script(words) if words and words[0] in _SHELLS else None
+        refused = _refused_prefix(script, shell_around=True) if script else None
+        if refused:
+            return refused
+        for prefix in prefixes:
+            if words[: len(prefix.split())] == prefix.split():
+                return prefix
+    return None
+
+
+def _run_check(command: str, cwd: Path, timeout: int):
+    """``subprocess.run`` for one check, but a timeout or an interrupt stops its whole tree.
+
+    Killing the shell alone would leave what it started running. The check stays in
+    the caller's process group, because an unattended run stops a session by its group.
+    POSIX only; elsewhere just the one process is killed.
+    """
+    import subprocess
+
+    try:
+        refused = _refused_prefix(command) if unattended_run() else None
+    except (ValueError, RecursionError):
+        raise _CheckRefused(
+            "refused: the command cannot be read, so it cannot be held to the refused list "
+            "in an unattended run"
+        ) from None
+    if refused:
+        raise _CheckRefused(f"refused: {refused} is not allowed in an unattended run")
+    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace"}
+    if os.name != "posix":
+        return subprocess.run(command, capture_output=True, timeout=timeout, **options)
+    pipe = subprocess.PIPE
+    with subprocess.Popen(command, stdout=pipe, stderr=pipe, **options) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # The output is not read any more: a process that left the tree may hold the pipe.
+            _stop_tree(proc)
+            raise
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def _stop_tree(proc) -> None:
+    """Kill the process and all its descendants, and wait up to 2 seconds for them to go.
+
+    They are frozen first, until a listing shows no new one, so the tree cannot grow
+    meanwhile. A process that left the tree before (its parent ended, so it now belongs
+    to pid 1) is not found; it is still in the caller's group, which ends with the session.
+    """
+    import signal
+    import subprocess
+    import time
+
+    if proc.returncode is not None:
+        return  # already reaped: its pid may be another process by now
+    found: list[int] = []
+    try:
+        for _ in range(5):
+            new = [pid for pid in _process_tree(proc.pid) if pid not in found]
+            if not new:
+                break
+            found += new
+            for pid in new:
+                _signal(pid, signal.SIGSTOP)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # no listing: kill the process itself and what is known so far
+    finally:
+        for pid in found:
+            _signal(pid, signal.SIGKILL)
+        proc.kill()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        proc.poll()  # reaps it
+        if proc.returncode is not None and not any(_signal(pid, 0) for pid in found):
+            break
+        time.sleep(0.02)
+
+
+def _signal(pid: int, number: int) -> bool:
+    """Send a signal; False when the process has ended. One that may not be signalled is
+    still there."""
+    try:
+        os.kill(pid, number)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _process_tree(root: int) -> list[int]:
+    """The pid and all its descendants in one ``ps`` listing, parents first."""
+    import subprocess
+
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/bin:/usr/bin"},
+        timeout=10,
+        check=True,
+    ).stdout
+    parents: dict[int, int] = {}
+    for line in listing.splitlines():
+        pid, parent = line.split()
+        parents[int(pid)] = int(parent)
+    tree = [root] if parents.get(root) == os.getpid() else []
+    for known in tree:  # grows while it is read
+        tree += [
+            pid
+            for pid, parent in parents.items()
+            if parent == known and pid > 1 and pid != os.getpid() and pid not in tree
+        ]
+    return tree
+
+
 def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     """Run the phase's automated verifications and record the real results.
 
@@ -514,6 +930,7 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
         raise GoalsError(
             f"No evidence recorded for {phase_id}. Record evidence with verifications first."
         )
+    refuse_repeated_verification_ids(phase.evidence)
     worktree = Path(snapshot.topology.worktree_path)
     auto = [
         v
@@ -528,20 +945,17 @@ def verify_phase(cwd: Path, phase_id: str, *, timeout: int = 120) -> list[dict]:
     results: list[dict] = []
     for v in auto:
         try:
-            proc = subprocess.run(
-                v.command,
-                shell=True,
-                cwd=worktree,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            proc = _run_check(v.command, worktree, timeout)
             ran, passed = True, proc.returncode == 0
             full_output = proc.stdout + proc.stderr
             output = full_output.strip()[-600:]
             exit_code = proc.returncode
         except subprocess.TimeoutExpired:
             ran, passed, output = True, False, f"timed out after {timeout}s"
+            full_output = output
+            exit_code = None
+        except _CheckRefused as exc:
+            ran, passed, output = False, False, str(exc)
             full_output = output
             exit_code = None
         except OSError as exc:
@@ -670,6 +1084,20 @@ def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:
         stderr=subprocess.PIPE,
     )
     return new_project.resolve()
+
+
+def refuse_repeated_verification_ids(evidence: Evidence) -> None:
+    """Raise when two checks share an id: results are matched to checks by id.
+
+    Not a model validator, because older logs that repeat an id must still load.
+    """
+    ids = [v.verification_id for v in evidence.verifications]
+    repeated = sorted({i for i in ids if ids.count(i) > 1})
+    if repeated:
+        raise GoalsError(
+            f"The evidence repeats these verification ids: {', '.join(repeated)}. "
+            "Give each check its own verification_id, then record the evidence again."
+        )
 
 
 def _find_phase(snapshot: GoalSnapshot, phase_id: str) -> Phase:

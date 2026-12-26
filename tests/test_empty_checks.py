@@ -175,7 +175,8 @@ def test_judging_a_command_never_runs_it(tmp_path: Path) -> None:
     marker = tmp_path / "ran"
     assert is_empty_check(f"touch {marker}; true") is True  # ends in `true`; still not run
     assert is_empty_check(f"echo ok > {marker}") is False
-    assert is_empty_check(f"true || touch {marker}") is False
+    # The shell skips the `touch`, so this always exits 0; it is still not run.
+    assert is_empty_check(f"true || touch {marker}") is True
     assert not marker.exists()
 
 
@@ -648,3 +649,130 @@ def test_unattended_goal_check_says_an_accepted_property_was_not_proven(
         f"accepted without proving desired property {target}" in i.summary
         for i in analyze_goal_issues(snapshot).issues
     )
+
+
+# --------------------------------------------------------------------------- #
+# A `||` or `&&` chain that an earlier part already decided
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "command",
+    [
+        "true || false",
+        "echo ok || false",
+        "false || true || false",
+        "pytest; true || false",
+        # A quoted or escaped `&` is only text, not a background operator.
+        'true || echo "a & b"',
+        "true || echo a \\& b",
+    ],
+)
+def test_flags_a_chain_an_earlier_part_decides(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "false || false",
+        "true && false",
+        "pytest || false",
+        "true || false; pytest",
+        "true && pytest",
+        "true || false && pytest",
+        # A lone `&` ends the list, so the check after it still runs.
+        "true || false & pytest",
+    ],
+)
+def test_does_not_flag_a_chain_that_can_still_fail(command: str) -> None:
+    assert not is_empty_check(command)
+
+
+@pytest.mark.parametrize("command", ["true & exit 1; true", "true & set -e; pytest; true"])
+def test_an_exit_behind_a_lone_ampersand_is_seen(command: str) -> None:
+    assert not is_empty_check(command)
+
+
+def test_a_background_process_alone_does_not_hide_a_trailing_true() -> None:
+    assert is_empty_check("server & pytest; true")
+
+
+def test_under_set_e_the_step_after_a_lone_ampersand_is_judged() -> None:
+    assert not is_empty_check("set -e; true & pytest; true")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # The foreground piece cannot fail.
+        "set -e; pytest & true; true",
+        # A backgrounded `set -e` does not reach the shell that runs the rest.
+        "set -e & pytest; true",
+        # `&` sends the whole `&&` or `||` list before it to the background.
+        "set -e && true & false; true",
+        # A quoted or escaped `&` starts nothing.
+        'set -e; echo "a & b" > out; true',
+        "set -e; echo a \\& b > out; true",
+    ],
+)
+def test_under_set_e_only_a_foreground_step_stops_the_command(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    # A backgrounded `exit`, alone or in an `&&` list, ends only its own subshell.
+    ["exit 1 & true; true", "set -e & pytest; true", "exit 1 && true & true; true"],
+)
+def test_a_backgrounded_piece_cannot_stop_the_command(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "true & exit 1; true",
+        "true & set -e; pytest; true",
+        # This `&` is inside `$(...)`, so the `exit` around it is in the foreground.
+        "exit 1 $(true & echo x); true",
+    ],
+)
+def test_a_foreground_piece_can_stop_the_command(command: str) -> None:
+    assert not is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "exit 0 ; false & exit 1 ; true",
+        "exit 0 ; pytest",
+        "pytest; exit 0; exit 1",
+        # The `|| false` is skipped because the `set -e` before it succeeds.
+        "true & set -e || false ; true",
+        "set -e; false || true || false; true",
+    ],
+)
+def test_nothing_after_an_exit_0_or_in_a_skipped_part_can_fail(command: str) -> None:
+    assert is_empty_check(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest || exit 1; exit 0; true",
+        "set -e; pytest; exit 0",
+        # Here the `exit 0` may never run: a block, a subshell, a pipe or a heredoc holds it.
+        "false && {\nexit 0\n}; pytest",
+        "if true; then :; else\nexit 0\nfi; pytest",
+        "(\nexit 0\n)\npytest",
+        "true |\nexit 0; pytest",
+        "cat <<EOF\nexit 0\nEOF\npytest",
+        "exit 0 > /nonexistent/out; pytest",
+        "exit 0 & pytest",
+        # A `&` later in the list sends the `exit 0` to the background.
+        "exit 0 && true & pytest",
+        "exit 0 || true & pytest; true && pytest",
+        "exit 0 && { true; } & pytest",
+    ],
+)
+def test_an_exit_0_that_may_not_run_cuts_nothing(command: str) -> None:
+    assert not is_empty_check(command)

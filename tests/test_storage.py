@@ -1,5 +1,11 @@
 import json
+import os
+import subprocess
+import sys
+import threading
 from pathlib import Path
+
+import pytest
 
 from goals.models import (
     CheckpointStatus,
@@ -23,7 +29,7 @@ from goals.models import (
     PhaseStatus,
     WorktreeLease,
 )
-from goals.storage import EventStore
+from goals.storage import EventStore, GoalsError, lock_file
 
 
 def test_load_tolerates_legacy_state(tmp_path: Path) -> None:
@@ -798,3 +804,165 @@ def test_a_raw_line_separator_in_a_reply_does_not_break_the_log(tmp_path: Path) 
     assert loaded.event_count == 2
     store.append(Event(goal_id="sep", event_type=EventType.PHASE_STARTED, payload={"phase_id": "P1"}))
     assert store.snapshot().event_count == 3
+
+
+def _new_store(goal_dir: Path, objective: str = "Demo") -> EventStore:
+    snapshot = GoalSnapshot(
+        goal_id="demo",
+        objective=objective,
+        topology=WorktreeLease(
+            base_repo="/repo", base_branch="main", worktree_path="/wt", branch="goal/demo"
+        ),
+        phases=default_phases(objective),
+        current_phase="P1",
+    )
+    store = EventStore(goal_dir)
+    store.append(
+        Event(
+            goal_id="demo",
+            event_type=EventType.GOAL_CREATED,
+            payload={"snapshot": snapshot.model_dump()},
+        )
+    )
+    return store
+
+
+def test_a_json_line_that_is_not_an_object_raises_goals_error(tmp_path: Path) -> None:
+    store = _new_store(tmp_path / "goal")
+    with store.events_path.open("a", encoding="utf-8") as handle:
+        handle.write("[]\n")
+
+    with pytest.raises(GoalsError, match=r"Invalid event at .*events\.jsonl:2"):
+        store.read_events()
+
+
+# --------------------------------------------------------------------------- #
+# The log is UTF-8 whatever the locale says
+# --------------------------------------------------------------------------- #
+def _run_in_c_locale(script: str, *args: str) -> subprocess.CompletedProcess[bytes]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LC_") and k != "LANG"}
+    env |= {
+        "PYTHONUTF8": "0",
+        "PYTHONCOERCECLOCALE": "0",
+        "LC_ALL": "C",
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+    }
+    return subprocess.run([sys.executable, "-c", script, *args], env=env, capture_output=True)
+
+
+def test_the_log_is_read_and_appended_as_utf8_in_a_c_locale(tmp_path: Path) -> None:
+    store = _new_store(tmp_path / "goal", objective="Open the caf\u00e9")
+    before = store.events_path.read_bytes()
+    assert "caf\u00e9".encode() in before
+    script = """
+import sys
+from pathlib import Path
+from goals.models import Event, EventType
+from goals.storage import EventStore
+store = EventStore(Path(sys.argv[1]))
+print(ascii(store.snapshot().objective))
+store.append(Event(goal_id="demo", event_type=EventType.PHASE_STARTED, payload={"phase_id": "P1"}))
+"""
+
+    ran = _run_in_c_locale(script, str(store.goal_dir))
+
+    assert ran.returncode == 0, ran.stderr.decode()
+    assert ran.stdout.decode().strip() == ascii("Open the caf\u00e9")
+    after = store.events_path.read_bytes()
+    assert after.startswith(before) and len(after) > len(before)
+
+
+def test_a_registry_is_read_as_utf8_in_a_c_locale(tmp_path: Path) -> None:
+    path = tmp_path / "registry.yaml"
+    path.write_text("kind: caf\u00e9\n", encoding="utf-8")
+    script = """
+import sys
+from pathlib import Path
+from goals.registry import validate_registry_file
+try:
+    validate_registry_file(Path(sys.argv[1]))
+except Exception as exc:
+    print(type(exc).__name__, ascii(str(exc)))
+"""
+
+    ran = _run_in_c_locale(script, str(path))
+
+    shown = ran.stdout.decode()
+    assert shown.startswith("GoalsError") and "unknown registry kind: caf\\xe9" in shown
+
+
+# --------------------------------------------------------------------------- #
+# Taking over a lock whose owner died
+# --------------------------------------------------------------------------- #
+def _dead_pid() -> int:
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    return dead.pid
+
+
+def test_two_takers_of_a_stale_lock_never_hold_it_together(tmp_path: Path, monkeypatch) -> None:
+    """A judges the lock stale, B takes it over, and only then does A act on what it saw."""
+    target = tmp_path / "events.jsonl"
+    dead_pid = _dead_pid()
+    (tmp_path / "events.jsonl.lock").write_text(str(dead_pid))
+    real_kill = os.kill
+    a_judged, b_inside, a_inside = threading.Event(), threading.Event(), threading.Event()
+    overlap: list[bool] = []
+
+    def slow_kill(pid: int, sig: int) -> None:
+        try:
+            real_kill(pid, sig)
+        except ProcessLookupError:
+            if threading.current_thread().name == "A" and not a_judged.is_set():
+                a_judged.set()
+                b_inside.wait(5)
+            raise
+
+    def take_a() -> None:
+        with lock_file(target):
+            a_inside.set()
+
+    def take_b() -> None:
+        with lock_file(target):
+            b_inside.set()
+            overlap.append(a_inside.wait(0.5))
+
+    monkeypatch.setattr("goals.storage.os.kill", slow_kill)
+    a = threading.Thread(target=take_a, name="A")
+    b = threading.Thread(target=take_b, name="B")
+    a.start()
+    assert a_judged.wait(5)
+    b.start()
+    a.join(10)
+    b.join(10)
+
+    assert overlap == [False]
+    assert a_inside.is_set()  # A got its turn after B
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_stale_lock_is_taken_over_and_leaves_no_guard(tmp_path: Path) -> None:
+    target = tmp_path / "events.jsonl"
+    lock = tmp_path / "events.jsonl.lock"
+    lock.write_text(str(_dead_pid()))
+
+    with lock_file(target, timeout_seconds=0.2):
+        assert lock.read_text() == str(os.getpid())
+        assert list(tmp_path.iterdir()) == [lock]
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_leftover_takeover_guard_is_named_when_the_wait_times_out(tmp_path: Path) -> None:
+    target = tmp_path / "events.jsonl"
+    lock = tmp_path / "events.jsonl.lock"
+    guard = tmp_path / "events.jsonl.lock.takeover"
+    lock.write_text(str(_dead_pid()))
+    guard.touch()
+
+    with pytest.raises(GoalsError, match="remove .*by hand") as error:
+        with lock_file(target, timeout_seconds=0.2):
+            pass
+
+    assert str(guard) in str(error.value)
+    assert lock.exists() and guard.exists()  # neither is broken automatically

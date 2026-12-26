@@ -28,7 +28,7 @@ flowchart TB
             evidence["evidence-p3.json<br/>written by the agent"]
         end
         subgraph portable[".goals/ (meant to be committed)"]
-            goalmd["GOAL.md, goal-state.json<br/>derived, paths removed"]
+            goalmd["GOAL.md, goal-state.json<br/>derived, raw check output left out"]
             loopfiles["loop-design.json and preview<br/>when a loop design is used"]
         end
         selfevo[".agent-workflow/self-evolution/memory.json<br/>project friction notes"]
@@ -65,7 +65,11 @@ flowchart TB
   the name. Goals only reads it when you run `goals phase evidence`, and from
   then on the copy in the log is what counts.
 - **`.goals/GOAL.md` and `.goals/goal-state.json`** are the portable spec:
-  sanitized of local paths so they can be committed and read by any agent.
+  meant to be committed and read by any agent. Raw check output is left out, and
+  the goal's folder, the base repo and the home folder are replaced in check
+  commands, rationales, checks run, artifact paths and errors, and tool details
+  and fallbacks. Check commands, notes and other text are otherwise written as
+  recorded, so a secret typed into one would be exported.
   `goals loop build` and `goals loop import` also write their loop design files
   into `.goals/` by default.
 - **Self-evolution memory** (`.agent-workflow/self-evolution/memory.json`)
@@ -101,7 +105,11 @@ sequenceDiagram
 
 - **The lock** is a file created with "fail if it exists"
   (`lock_file` in `src/goals/storage.py`). On macOS and Linux a lock left by a
-  process that died is removed; a live one is waited on for up to 5 seconds.
+  process that died is removed; a live one is waited on for up to 5 seconds. The
+  removal happens under a second file, `events.jsonl.lock.takeover`, which you
+  remove by hand if a process died while holding it. An older Goals does not
+  use that second file, so two versions that write one goal at the same time
+  can still both take the lock after a process died.
 - **Writes are atomic**: each file is written to a temporary file and moved into
   place (`atomic_write_text`), so a crash never leaves half a file.
 - **Cause links**: `_with_causality` fills `caused_by` with the event that most
@@ -125,7 +133,7 @@ older Goals can still open a newer goal.
 | `goal_created` | `runtime.create_goal` | Holds the starting snapshot; must be the first line |
 | `phase_started` | `runtime.transition_phase` (start) | Phase becomes in progress and current |
 | `phase_evidence` | `phase_workflows.record_phase_evidence` | Stores evidence, wipes any agent-set check results, status becomes needs review, reviews cleared |
-| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code and output hash onto each check; hashes changed files; reviews cleared |
+| `phase_verified` | `runtime.verify_phase` | Writes real `ran`, `passed`, exit code and output hash onto each check; hashes changed files; reviews cleared. If an older log holds several results under one id, one that did not pass wins |
 | `phase_reviewed` | `runtime.run_gate` | Appends the gate result to the phase's reviews |
 | `phase_accepted` | `runtime.transition_phase` (accept) | Phase accepted; current phase moves on; goal complete when none is left |
 | `phase_checkpoint_recorded` | `checkpoint_workflows.record_checkpoint`, `waive_checkpoint` | Adds or replaces a checkpoint; notes which reply it cites |

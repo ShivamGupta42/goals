@@ -203,7 +203,7 @@ def to_snapshot(
 
     Termination conditions and attached skill references stay as structured
     protocol metadata. The topology is a synthetic placeholder: the portable spec
-    is path-sanitized and only reads ``topology.branch``.
+    shows only ``topology.branch``, and its "." paths replace nothing.
     """
     projected = with_validation_profiles(design, root=profile_root) if expand_profiles else design
     slug = slugify(projected.objective) if projected.objective else "loop"
@@ -762,8 +762,7 @@ def _install_hint(skill: DiscoveredSkill) -> str:
     """Suggest installing into ~/.agents/skills when a skill is Claude-only.
 
     Keeps the loop runnable under both Claude and Codex. Uses the ``~``-relative
-    form (not the expanded absolute home path) so the hint is safe to embed in
-    the committable, path-free ``.goals/loop.html`` export.
+    form, so the hint puts no home path into the committable ``.goals/loop.html``.
     """
     if not skill.agents:
         return (
