@@ -174,3 +174,12 @@ def test_no_suggested_check_is_one_that_proves_nothing(tmp_path: Path) -> None:
 
     assert "uv run pytest -q" in suggested
     assert [check for check in suggested if reads_goal_state(check)] == []
+
+
+def test_mode_a_prompt_names_the_exported_files_where_they_are(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GOALS_HOME", str(tmp_path / "home"))
+
+    prompt = build_mode_a_plan(snapshot_for(tmp_path), "auto").prompt
+
+    assert f"`{tmp_path}/.goals/GOAL.md` and `{tmp_path}/.goals/goal-state.json`" in prompt
+    assert "refresh `.goals/GOAL.md` and `.goals/goal-state.json`" in prompt

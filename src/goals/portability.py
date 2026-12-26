@@ -11,7 +11,11 @@ evolve their own native loops. It turns the internal goal snapshot into:
    ready to paste into Claude Code's `/goal` or Codex's task definition.
 
 Unlike `.agent-workflow/` (local run state, git-ignored, may contain machine
-paths), everything here is sanitized of local paths and meant to be committed.
+paths), everything here is meant to be committed. Raw check output is left out (its
+``output_sha256`` stays). The goal's folder, the base repo and the home folder are
+replaced in check commands, rationales, ``checks_run``, artifact paths and errors,
+and tool-health details and fallbacks. All other text, commands included, is
+exported as recorded, so a secret typed into a command or a note is exported.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ from goals.models import (
     NativeGoalEmission,
     Phase,
     PortableExport,
+    Verification,
+    WorktreeLease,
 )
 from goals.storage import atomic_write_text
 
@@ -53,7 +59,7 @@ CONTEXT_TARGETS: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")
 # 1. Portable goal-state spec
 # --------------------------------------------------------------------------- #
 def build_portable_state(snapshot: GoalSnapshot) -> dict:
-    """Build the vendor-neutral, path-free goal-state dict."""
+    """Build the vendor-neutral goal-state dict (see the module docstring)."""
     return {
         "spec_version": PORTABLE_SPEC_VERSION,
         "goal_id": snapshot.goal_id,
@@ -64,7 +70,7 @@ def build_portable_state(snapshot: GoalSnapshot) -> dict:
         "branch": snapshot.topology.branch,
         "current_phase": snapshot.current_phase,
         "definition_of_done": list(snapshot.definition_of_done),
-        "phases": [_portable_phase(phase) for phase in snapshot.phases],
+        "phases": [_portable_phase(phase, snapshot.topology) for phase in snapshot.phases],
         "open_decisions": [
             {
                 "id": decision.decision_id,
@@ -80,7 +86,12 @@ def build_portable_state(snapshot: GoalSnapshot) -> dict:
         "risks": list(snapshot.risks),
         "learnings": list(snapshot.learnings),
         "tool_health": [
-            check.model_dump(mode="json") for check in snapshot.tool_health
+            {
+                **check.model_dump(mode="json"),
+                "detail": _without_local_paths(check.detail, snapshot.topology),
+                "fallback": _without_local_paths(check.fallback, snapshot.topology),
+            }
+            for check in snapshot.tool_health
         ],
         "assumptions": [
             {
@@ -118,15 +129,17 @@ def build_portable_state(snapshot: GoalSnapshot) -> dict:
     }
 
 
-def _portable_phase(phase: Phase) -> dict:
+def _portable_phase(phase: Phase, topology: WorktreeLease) -> dict:
     evidence = None
     if phase.evidence is not None:
         evidence = {
             "acceptance_met": list(phase.evidence.acceptance_met),
             "acceptance_not_met": list(phase.evidence.acceptance_not_met),
-            "checks_run": list(phase.evidence.checks_run),
+            "checks_run": [
+                _without_local_paths(check, topology) for check in phase.evidence.checks_run
+            ],
             "verifications": [
-                verification.model_dump(mode="json")
+                _portable_verification(verification, topology)
                 for verification in phase.evidence.verifications
             ],
             "known_gaps": list(phase.evidence.known_gaps),
@@ -135,11 +148,11 @@ def _portable_phase(phase: Phase) -> dict:
         if phase.evidence.artifacts:
             evidence["artifacts"] = [
                 {
-                    "path": artifact.path,
+                    "path": _without_local_paths(artifact.path, topology),
                     "sha256": artifact.sha256,
                     "size_bytes": artifact.size_bytes,
                     "missing": artifact.missing,
-                    "error": artifact.error,
+                    "error": _without_local_paths(artifact.error, topology),
                 }
                 for artifact in phase.evidence.artifacts
             ]
@@ -157,16 +170,43 @@ def _portable_phase(phase: Phase) -> dict:
     }
 
 
+def _portable_verification(verification: Verification, topology: WorktreeLease) -> dict:
+    # Raw output can hold tokens or private file contents; it stays in `.agent-workflow/`.
+    data = verification.model_dump(mode="json", exclude={"output_excerpt"})
+    for field in ("command", "rationale"):
+        data[field] = _without_local_paths(data[field], topology)
+    return data
+
+
+def _without_local_paths(text: str, topology: WorktreeLease) -> str:
+    """Replace the goal's worktree, its base repo and the home folder with stand-ins."""
+    stand_ins = [
+        (topology.worktree_path, "."),
+        (topology.base_repo, "<base-repo>"),
+        (str(Path.home()), "~"),
+    ]
+    # Longest first, so a folder inside another one is matched whole.
+    for path, stand_in in sorted(stand_ins, key=lambda pair: len(pair[0]), reverse=True):
+        # "/" and the "." a loop design uses as a placeholder are not local paths.
+        if not Path(path).is_absolute() or Path(path).parent == Path(path):
+            continue
+        # The lookahead keeps a sibling such as `<path>-old` from matching.
+        text = re.sub(re.escape(path) + r"(?![\w-]|\.\w)", lambda _: stand_in, text)
+    return text
+
+
 def render_goal_markdown(snapshot: GoalSnapshot) -> str:
     """Render the human- and agent-readable GOAL.md."""
     lines = [
         f"# Goal: {snapshot.objective}",
         "",
         "> Portable goal state generated by Goals "
-        f"(spec v{PORTABLE_SPEC_VERSION}). Safe to commit. Any agent — Claude",
+        f"(spec v{PORTABLE_SPEC_VERSION}), meant to be committed. Any agent — Claude",
         "> Code, Codex, Cursor, Aider — can read this file (and "
         "`.goals/goal-state.json`)",
         "> to resume the task without losing the thread.",
+        "> Raw check output is left out and the goal, base repo and home folders are replaced in",
+        "> check and tool fields. Other text is as written, so a typed secret would be exported.",
         "",
         f"- **Status:** {snapshot.status}",
         f"- **Current phase:** {snapshot.current_phase or 'none'}",
@@ -505,8 +545,10 @@ def render_export(export: PortableExport) -> str:
             f"State: `{export.state_path}`",
             f"Markdown: `{export.markdown_path}`",
             "",
-            "These files are sanitized of local paths and safe to commit so any "
-            "agent can resume the goal.",
+            "Commit these files so any agent can resume the goal. Raw check output is "
+            "left out and the goal, base repo and home folders are replaced in check and "
+            "tool fields; commands, notes and other text are written as recorded, so a "
+            "secret typed into one would be exported.",
         ]
     ) + "\n"
 

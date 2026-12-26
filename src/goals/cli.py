@@ -1054,7 +1054,7 @@ def run(
     ),
     max_tokens: Optional[int] = typer.Option(
         None, "--max-tokens", rich_help_panel=_UNATTENDED_PANEL,
-        help="An extra cap on tokens (needs --max-usd too).",
+        help="An extra cap on tokens, checked while a session runs (needs --max-usd too).",
     ),
     max_hours: Optional[float] = typer.Option(
         None, "--max-hours", rich_help_panel=_UNATTENDED_PANEL,
@@ -2647,7 +2647,8 @@ def phase_verify(
         report = verify_phase_workflow(Path.cwd(), phase_id, inputs or [])
         for r in report.results:
             mark = "PASS" if r["passed"] else "FAIL"
-            typer.echo(f"  [{mark}] {r['verification_id']}")
+            why = "" if r["ran"] else f" ({r['output_excerpt']})"  # refused, or could not start
+            typer.echo(f"  [{mark}] {r['verification_id']}{why}")
         typer.echo(
             f"Verified {phase_id}: {report.passed_count}/{len(report.results)} automated check(s) passed."
         )

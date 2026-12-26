@@ -16,8 +16,10 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, record_user_prompt
+from goals.audit import build_audit_report
+from goals.agent_hooks import MAX_USER_MESSAGE_CHARS, _might_be_waiting, record_user_prompt
 from goals.checkpoint_workflows import record_checkpoint, waive_checkpoint
+from goals.checkpoints import replies_since_asked
 from goals.cli import app
 from goals.models import CheckpointKind, CheckpointStatus, Event, EventType, GoalStatus, UserMessage
 from goals.runtime import append_event, create_goal, load_active_snapshot
@@ -448,6 +450,29 @@ def test_dashboard_shows_the_reply_escaped(repo: Path) -> None:
 # --------------------------------------------------------------------------- #
 # Reliability: locks and the hook wrapper
 # --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "state",
+    [
+        [],
+        {"status": []},
+        {"status": "active", "phases": None},
+        {"status": "active", "phases": ["P1"]},
+        {"status": "active", "phases": [{"checkpoints": None}]},
+        {"status": "active", "phases": [{"checkpoints": [[]]}]},
+        {"status": "active", "phases": [{"checkpoints": [{"status": []}]}]},
+    ],
+)
+def test_a_goal_json_of_the_wrong_shape_is_replayed_to_be_safe(tmp_path: Path, state) -> None:
+    (tmp_path / "goal.json").write_text(json.dumps(state))
+    assert _might_be_waiting(tmp_path) is True
+
+
+def test_a_goal_that_waits_on_nothing_is_still_skipped(tmp_path: Path) -> None:
+    for state in ({"status": "active", "phases": [{"checkpoints": []}]}, {"status": "complete"}):
+        (tmp_path / "goal.json").write_text(json.dumps(state))
+        assert _might_be_waiting(tmp_path) is False
+
+
 def test_a_lock_left_by_a_dead_process_is_broken(repo: Path) -> None:
     dead = subprocess.Popen(["true"])
     dead.wait()
@@ -624,6 +649,113 @@ def test_a_reply_used_once_never_answers_another_question(repo: Path) -> None:
     _ask(repo, "alignment")  # reopened: its old citation is gone from current state
     with pytest.raises(GoalsError):
         record_checkpoint(repo, "P1", "scope", status=CheckpointStatus.PASSED)
+
+
+# --------------------------------------------------------------------------- #
+# The order of the log decides too: a writer can choose a reply's timestamp
+# --------------------------------------------------------------------------- #
+def _forge(cwd: Path, text: str = "yes, I approve") -> str:
+    """A reply written straight into the log, dated far in the future; its id."""
+    message = UserMessage(text=text, recorded_at="2999-01-01T00:00:00+00:00")
+    append_event(cwd, Event(goal_id="ship-it", event_type=EventType.USER_MESSAGE_RECORDED,
+                            payload={"message": message.model_dump()}))
+    return message.message_id
+
+
+@pytest.mark.parametrize("asked_before", [False, True], ids=["first ask", "re-ask"])
+def test_a_future_dated_reply_from_before_the_question_never_answers_it(
+        repo: Path, asked_before: bool) -> None:
+    if asked_before:
+        _ask(repo)
+    forged = _forge(repo)
+    _ask(repo)
+    for cited in (None, forged):
+        with pytest.raises(GoalsError):
+            record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED,
+                              user_message_id=cited)
+        with pytest.raises(GoalsError):
+            waive_checkpoint(repo, "P1", "alignment", "they said yes", user_message_id=cited)
+    record_checkpoint(repo, "P1", "alignment", summary="an edit does not let it in")
+    assert replies_since_asked(load_active_snapshot(repo), _checkpoint(repo)) == []
+
+    _say(repo, "yes, really")  # an honest reply after the ask still answers it
+    record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED)
+    snapshot = load_active_snapshot(repo)
+    assert _checkpoint(repo).user_message_id == snapshot.user_messages[-1].message_id != forged
+
+
+def test_a_future_dated_reply_from_after_the_question_counts_as_before(repo: Path) -> None:
+    _ask(repo)
+    later = _forge(repo)
+    record_checkpoint(repo, "P1", "alignment", summary="an edit keeps the reply")
+    closed = record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED)
+    assert closed.user_message_id == later
+
+
+def _re_asked(repo: Path) -> None:
+    """The log of test_a_reply_from_before_the_question_does_not_count."""
+    _ask(repo)
+    _say(repo, "sure")
+    _ask(repo, summary="revised")
+    _say(repo, "yes, the revised one")
+
+
+def _two_questions(repo: Path) -> None:
+    """The log of test_a_reply_used_once_never_answers_another_question, with an edit."""
+    _ask(repo, "alignment")
+    _ask(repo, "scope", kind=CheckpointKind.APPROVAL)
+    _say(repo, "yes to the plan, but NOT the scope yet")
+    record_checkpoint(repo, "P1", "alignment", status=CheckpointStatus.PASSED)
+    _ask(repo, "alignment")
+    _say(repo, "yes to the scope too")
+    record_checkpoint(repo, "P1", "scope", evidence_refs=["notes.md"])
+
+
+@pytest.mark.parametrize("older", [False, True], ids=["today's log", "without asked_at"])
+@pytest.mark.parametrize("record, answers", [
+    (_re_asked, {"alignment": ["yes, the revised one"]}),
+    (_two_questions, {"alignment": ["yes to the scope too"], "scope": ["yes to the scope too"]}),
+], ids=["re-asked", "two questions"])
+def test_a_log_with_honest_times_replays_to_the_same_answers(repo: Path, record, answers,
+                                                             older: bool) -> None:
+    record(repo)
+    log = repo / ".agent-workflow" / "goals" / "ship-it" / "events.jsonl"
+    if older:  # as a Goals from before asked_at wrote it: an edit then moved the time too
+        events = [json.loads(line) for line in log.read_text().splitlines()]
+        for event in events:
+            event["payload"].get("checkpoint", {}).pop("asked_at", None)
+        log.write_text("".join(json.dumps(event) + "\n" for event in events))
+        if record is _two_questions:
+            answers = {**answers, "scope": []}
+    snapshot = load_active_snapshot(repo)
+    found = {c.checkpoint_id: replies_since_asked(snapshot, c)
+             for c in snapshot.phases[0].checkpoints}
+    assert {name: [m.text for m in replies] for name, replies in found.items()} == answers
+    for checkpoint in snapshot.phases[0].checkpoints:  # the times alone say the same
+        checkpoint.messages_before_ask = 0
+        assert replies_since_asked(snapshot, checkpoint) == found[checkpoint.checkpoint_id]
+
+
+def test_the_order_is_read_from_the_log_and_never_saved(repo: Path) -> None:
+    # An older Goals refuses a goal.json with a key it does not know (`goals validate`), and
+    # one it wrote must still match the log here.
+    _re_asked(repo)
+    goal_dir = repo / ".agent-workflow" / "goals" / "ship-it"
+    assert _checkpoint(repo).messages_before_ask == 1
+    for name in ("goal.json", "events.jsonl"):
+        assert "messages_before_ask" not in (goal_dir / name).read_text()
+    assert build_audit_report(goal_dir, worktree=repo).snapshot_matches
+    assert _might_be_waiting(goal_dir)
+
+
+def test_an_event_cannot_set_the_order_itself(repo: Path) -> None:
+    _ask(repo)
+    _forge(repo)
+    asked = _checkpoint(repo).model_dump() | {"asked_at": "2026-01-01T00:00:00+00:00",
+                                              "messages_before_ask": -1}
+    append_event(repo, Event(goal_id="ship-it", event_type=EventType.PHASE_CHECKPOINT_RECORDED,
+                             payload={"phase_id": "P1", "checkpoint": asked}))
+    assert _checkpoint(repo).messages_before_ask == 1
 
 
 def test_a_reply_in_a_new_session_gets_a_clear_re_ask_hint(repo: Path, monkeypatch) -> None:

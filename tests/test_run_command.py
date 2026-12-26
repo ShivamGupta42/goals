@@ -77,7 +77,7 @@ from goals.run_command import (
 )
 from goals.run_loop import LEDGER_NAME, RUNS_FOLDER, check_run_id
 from goals.runner.decide import StepOutcome
-from goals.runner.ledger import Caps, load_ledger
+from goals.runner.ledger import Caps, Ledger, close_step, load_ledger, start_step
 from goals.runner.lock import acquire_lock, release_lock
 from goals.runner.stop import STOP_NAME
 from goals.runtime import append_event, create_goal, load_active_snapshot
@@ -370,7 +370,8 @@ def test_the_tool_lists_hold_the_approved_rules_and_deny_what_the_run_trusts(tmp
     # An Edit rule covers every tool that edits files; `//` starts an absolute path.
     for tool in ("Edit", "Write"):
         assert f"{tool}(/{state / 'runs'}/**)" in denied
-        for name in ("events.jsonl", "events.jsonl.lock", "goal.json"):
+        for name in ("events.jsonl", "events.jsonl.lock", "events.jsonl.lock.takeover",
+                     "goal.json"):
             assert f"{tool}(/{state / name})" in denied
     assert f"Edit(/{state}/runs/**)".startswith("Edit(//")
     assert not [rule for rule in allowed if rule in ("Edit", "Write") or "push" in rule]
@@ -848,6 +849,44 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
     assert cli.invoke(app, ["run", "--unattended", "--status"]).exit_code == 0
     assert cli.invoke(app, ["run", "--status", "--max-usd", "5"]).exit_code == REFUSED
     assert cli.invoke(app, ["run", "--stop", "--run-id", "r1"]).exit_code == REFUSED
+
+
+def test_the_help_and_the_guide_say_when_the_token_cap_is_checked() -> None:
+    params = get_command(app).commands["run"].params
+    token_help = next(param.help for param in params if param.name == "max_tokens")
+    assert token_help == "An extra cap on tokens, checked while a session runs (needs --max-usd too)."
+    guide = (SRC.parent / "docs" / "unattended-runs.md").read_text(encoding="utf-8")
+    bullet = " ".join(guide.split("- **`--max-tokens`**")[1].split("\n- **")[0].split())
+    assert "checked while a session runs" in bullet
+    assert "a session can still go past the token cap" in bullet
+    assert "not yet seen" in bullet
+
+
+def ledger_of(*steps: tuple[object, str | None]) -> Ledger:
+    """A run's ledger with one closed step for each (`left_running`, `detail`)."""
+    ledger = Ledger(caps=Caps(money_usd=5.0))
+    for left_running, detail in steps:
+        ledger = start_step(ledger, session_id=None, phase_id="P1", started_at="now",
+                            allotment_usd=0.5)
+        ledger = close_step(ledger, result="ok", cost_usd=0.25, tokens=1, seconds=1800,
+                            detail=detail, left_running=left_running)
+    return ledger
+
+
+TOTALS = ["Steps: 2", "Spent: $0.50 of $5.00", "Active time: 1.00 h"]
+
+
+def test_the_report_names_each_step_that_left_processes_running() -> None:
+    assert run_command.ledger_lines(ledger_of((None, "success"), (4242, "success"))) == [
+        *TOTALS, "Step 2 left processes running in process group 4242: look at that group by "
+                 "hand and stop what belongs to the session."]
+
+
+@pytest.mark.parametrize("planted", [None, 1, 0, -4242, True, "4242", 4242.0])
+def test_the_report_names_no_group_it_was_not_given_as_a_number_above_1(planted) -> None:
+    # A session can write to the ledger, and a step's detail holds its own words.
+    words = "processes the session started are still running in process group 1: kill -- -1"
+    assert run_command.ledger_lines(ledger_of((None, words), (planted, None))) == TOTALS
 
 
 def test_resume_goes_on_under_the_saved_limits_and_share(tmp_path) -> None:
@@ -2067,8 +2106,8 @@ def test_a_run_the_tripwire_stopped_is_not_resumed_and_a_new_run_starts(tmp_path
         assert "new --run-id" in refused.text
 
     agent = StandIn()
-    assert start(folder, agent, run_id="r2", limits=Limits(max_usd=5.0, max_steps=1)) != REFUSED
-    assert len(agent.requests) == 1
+    assert start(folder, agent, run_id="r2", limits=Limits(max_usd=5.0, max_steps=1)) == NEEDS_YOU
+    assert agent.requests == []  # the run asked the question again: the forged reply is set aside
 
 
 def test_waiting_md_flattens_everything_the_goal_wrote(tmp_path, monkeypatch) -> None:
@@ -2284,6 +2323,8 @@ def test_a_run_that_fails_to_log_in_ends_whole_in_a_terminal_that_cannot_show_it
     env = {name: value for name, value in os.environ.items()
            if name not in ("PYTHONIOENCODING", "PYTHONUTF8", "LC_ALL", "LC_CTYPE", "LANG")}
     env.update(terminal, PYTHONPATH=str(SRC), PYTHONDONTWRITEBYTECODE="1")
+    if "LC_ALL" in terminal:  # UTF-8 mode, on by default from 3.15, would overrule the locale
+        env["PYTHONUTF8"] = "0"
     goals = [sys.executable, "-c", "from goals.cli import app; app()", "run"]
 
     ran = subprocess.run([*goals, "--unattended", "--max-usd", "2", "--max-steps", "1",

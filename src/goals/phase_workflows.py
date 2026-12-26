@@ -11,6 +11,7 @@ from goals.runtime import (
     append_event,
     last_state_checks,
     load_active_snapshot,
+    refuse_repeated_verification_ids,
     run_gate,
     state_checks_note,
     transition_phase,
@@ -59,6 +60,7 @@ def start_phase(cwd: Path, phase_id: str) -> GoalSnapshot:
 
 
 def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalSnapshot:
+    refuse_repeated_verification_ids(evidence)
     untracked = [v.verification_id for v in evidence.verifications if v.inputs and v.kind != "auto"]
     if untracked:
         raise GoalsError(

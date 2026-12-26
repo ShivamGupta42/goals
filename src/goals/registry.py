@@ -39,7 +39,7 @@ ENTRY_KEYS = {
 
 
 def validate_registry_file(path: Path) -> dict[str, Any]:
-    data = yaml.safe_load(path.read_text()) or {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(data, dict):
         raise GoalsError(f"{path} must contain a mapping.")
     kind = data.get("kind")

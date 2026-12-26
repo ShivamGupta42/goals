@@ -20,6 +20,8 @@ def load_permission_policies(worktree: Path) -> list[PermissionPolicy]:
     if not path.exists():
         return []
     data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict):
+        return []
     entries = data.get("permissions", {})
     if not isinstance(entries, dict):
         return []
@@ -124,10 +126,20 @@ def render_permission_report(report: PermissionPolicyReport) -> str:
 
 
 def _registry_path(worktree: Path) -> Path:
+    """Locate the permission policies: the project's own file, else goals' defaults.
+
+    The defaults come from the packaged location (``goals/bundled_registries`` inside
+    the installed package, placed there by the hatch ``force-include`` mapping), with
+    the repo-root ``registries/`` file as the fallback for editable/dev installs.
+    """
     local = worktree / "registries" / "permissions.yml"
     if local.exists():
         return local
-    return Path(__file__).resolve().parents[2] / "registries" / "permissions.yml"
+    package_dir = Path(__file__).resolve().parent  # .../goals
+    packaged = package_dir / "bundled_registries" / "permissions.yml"
+    if packaged.is_file():
+        return packaged
+    return package_dir.parents[1] / "registries" / "permissions.yml"  # repo root
 
 
 def _best_policy(policies: list[PermissionPolicy], text: str) -> PermissionPolicy | None:

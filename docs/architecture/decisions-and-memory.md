@@ -92,9 +92,10 @@ The policies in this repo's `registries/permissions.yml`:
 | `destructive-or-costly` | delete, production, paid, force, irreversible | `deny` |
 
 The file is read from `registries/` in the folder the command runs in. When
-that folder has none, the code falls back to `registries/permissions.yml` two folders above the
-module (`_registry_path`), which is this repo's copy when Goals runs from a
-source checkout. With no file at all, every request gets the no-match answer.
+that folder has none, the code reads the copy packaged in an installed Goals
+(`goals/bundled_registries/permissions.yml`), and when there is no such copy, as
+in a source checkout, `registries/permissions.yml` two folders above the module
+(`_registry_path`). With no file at all, every request gets the no-match answer.
 
 ## 3. Your private memory
 

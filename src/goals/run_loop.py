@@ -49,9 +49,10 @@ The order of work:
    is read, so a read that fails cannot lose what it spent; read the goal; update the
    stall count and failed reviews and save; `decide` with the step's outcome. Between the
    two saves, and also when the agent raised or was interrupted, the tripwire: a reply the
-   step added that the run did not deliver ends the run with exit 5 (`_Run._tripwire`). Any
-   error while reading the goal (a log the engine cannot replay raises `KeyError`,
-   say) ends the run with exit 5 and a reason.
+   step added that the run did not deliver ends the run with exit 5 (`_Run._tripwire`),
+   once the run has undone what was closed and accepted since its last check
+   (`_Run._undo`). Any error while reading the goal (a log the engine cannot replay raises
+   `KeyError`, say) ends the run with exit 5 and a reason.
 5. At the end: save the ledger with `stop_reason`; when that save worked, write
    `waiting.md` if the goal waits on you (with the text `waiting` gives, through a temp
    file and a rename, private to you), or remove it if the goal does not, and when the
@@ -162,14 +163,25 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
+from functools import partial
 from pathlib import Path
 
-from goals.checkpoints import MAX_USER_MESSAGE_CHARS, is_automatic_notice, reply_as_recorded
+from goals.checkpoint_workflows import record_checkpoint
+from goals.checkpoints import (
+    COMPLETE_CHECKPOINT_STATUSES,
+    MAX_USER_MESSAGE_CHARS,
+    is_automatic_notice,
+    is_user_checkpoint,
+    reply_as_recorded,
+)
 from goals.gates import IN_RUN_ENV, UNATTENDED_ENV, unattended_run
+from goals.models import CheckpointStatus, Event, EventType, GoalSnapshot, PhaseStatus
+from goals.phase_workflows import start_phase
 from goals.run_state import (
     AnsweredQuestion,
     RecordedReply,
     answered_in,
+    answered_questions,
     event_offset,
     find_goal,
     one_line,
@@ -209,7 +221,7 @@ from goals.runner.lock import (
 )
 from goals.runner.stop import STOP_NAME, clear_stop, stop_requested
 from goals.runtime import claim_worktree
-from goals.storage import GoalsError
+from goals.storage import EventStore, GoalsError, derive_snapshot
 
 #: The prompt of every step, unless the caller gives the first step of a start another.
 NEXT_PROMPT = "/goals:next"
@@ -229,10 +241,11 @@ WAITING_NAME = "waiting.md"
 #: never started again (see `_Run._tripwire`).
 TRIPPED = "Stopped by the reply check: "
 #: How to go on after the tripwire, for its reason and the refusals that follow it.
-AFTER_A_TRIP = ("If a recorded reply is not the person's, put the question to them again "
-                "(`goals checkpoint record <phase> <checkpoint> --status needs_user`: replies "
-                "recorded before that stop counting). Then start a new run id: it counts the "
-                "replies recorded before it starts as already there")
+AFTER_A_TRIP = ("The run has asked the questions again and reopened the phases itself, as far as "
+                "its reason says. If a reply that is not the person's still counts, put the "
+                "question to them again by hand (`goals checkpoint record <phase> <checkpoint> "
+                "--status needs_user`: replies recorded before that stop counting). Then start "
+                "a new run id: it counts the replies recorded before it starts as already there")
 #: Added to the system prompt of the fresh session that gets your reply when no session
 #: asked (what the goal waits on is a decision or another item that `goals brief` lists). That session
 #: carries GOALS_RUNNER_STEP, so the reply hook records nothing: the agent records it.
@@ -416,6 +429,8 @@ class _Run:
     # The replies in the goal's log the run has accounted for: those there when this call
     # started, then what the tripwire saw after each step. See `_tripwire`.
     seen: list[RecordedReply] = field(default_factory=list)
+    # What the goal had closed and accepted at that same point. See `_undo`.
+    settled: _Settled | None = None
     went_on: bool = False  # a step began, so an old waiting.md was removed
 
     @property
@@ -435,6 +450,7 @@ class _Run:
             self._recover(opened)
             ledger = replace(self._charge(opened), stop_reason=None)
             self._save(ledger)
+            self.settled = self._settled()  # before the replies, as in `_read`
             self.seen = self._replies()  # replies from before this call are not the run's
         except (*_FAILURES, _LockLost) as exc:
             return RunResult(_with_notes(_not_started(exc), self.notes), None, self.path)
@@ -538,10 +554,11 @@ class _Run:
                 return _STOPPED
             self.where = f"checking the goal before step {number}"
             self._check_goal()
-            before, replies = self._read()
+            before, replies, settled = self._read()
             wrong = _unexpected_replies(self.seen, replies, None)
             if wrong is not None:
                 return self._tripped(f"before step {number}", wrong)
+            self.settled = settled
             decision = decide(self.ledger, before, False)
             self.waits_on_you = decision.kind == "needs_you"
             plan = None
@@ -578,10 +595,12 @@ class _Run:
             self.ledger = close_with_outcome(self.ledger, outcome)
             self._save(self.ledger)
             self.where = f"reading the goal after step {number}"
-            after, replies = self._read()  # one read: the tripwire and the state agree
+            # The state and the replies are from one read: the tripwire and the state agree.
+            after, replies, settled = self._read()
             tripped = self._tripwire(number, replies, request)
             if tripped is not None:
                 return tripped
+            self.settled = settled
             self.where = f"saving step {number}"
             self.ledger = count_progress(self.ledger, before, after, outcome)
             self._save(self.ledger)
@@ -637,10 +656,65 @@ class _Run:
         reason = (f"{TRIPPED}a reply was recorded {when} that the run did not deliver "
                   f"({wrong}), so it may not be the person's, and this run is not started "
                   f"again. Check the replies in {self.goal_dir / 'events.jsonl'} (its "
-                  f"user_message_recorded events). {AFTER_A_TRIP}")
+                  f"user_message_recorded events). {AFTER_A_TRIP}. {self._undo()}")
         if otherwise is not None:
             reason += f"; also, {otherwise.reason}"
         return _error(reason)
+
+    def _undo(self) -> str:
+        """Undo what was settled since the last point the run trusts, once the tripwire
+        tripped, and say in a sentence what was undone. Never raises on a failure: the
+        sentence then says what to do by hand.
+
+        That point is the last read the tripwire passed (`settled`), or the start of this
+        call. Each phase accepted since is started again, and each question closed or
+        answered since is put to the person again, both with the engine's own commands, so
+        the log only grows and the replies in it stop counting. The latest phase comes
+        first: the goal is then left at the earliest one, and a question of a reopened phase
+        is asked while the goal is at that phase, as the engine wants for some. One that
+        fails does not keep the rest from being undone."""
+        try:
+            self._check_lock()
+            with _reading_the_goal():
+                self._find_again()  # the engine's commands act on the goal `folder` leads to
+                events = EventStore(self.goal_dir).read_events()
+                snapshot = derive_snapshot(events)
+                now = _settled_in(events, snapshot)
+        except (*_FAILURES, _LockLost) as exc:
+            return (f"The run could not undo what was closed and accepted since its last check "
+                    f"({exc}): by hand, also reopen each phase accepted since then "
+                    "(`goals phase start <phase>`)")
+        accepted = _changed(self.settled.accepted, now.accepted)
+        questions = _changed(self.settled.questions, now.questions)
+        todo: list[tuple[str, str, Callable[[], object]]] = []  # command, what it does, call
+        for phase in reversed(snapshot.phases):
+            name = one_line(phase.phase_id)
+            if phase.phase_id in accepted:
+                todo.append((f"goals phase start {name}", f"reopened {name}",
+                             partial(start_phase, self.folder, phase.phase_id)))
+            for item in phase.checkpoints:
+                if (phase.phase_id, item.checkpoint_id) not in questions:
+                    continue
+                asked = one_line(item.checkpoint_id)
+                todo.append((f"goals checkpoint record {name} {asked} --status needs_user",
+                             f"asked checkpoint {asked} of {name} again",
+                             partial(record_checkpoint, self.folder, phase.phase_id,
+                                     item.checkpoint_id, status=CheckpointStatus.NEEDS_USER,
+                                     summary=item.asked_summary)))  # not a waiver's words
+        done, left = [], []
+        for command, what, call in todo:
+            try:
+                with _reading_the_goal():
+                    call()
+                done.insert(0, what)  # said in the order of the phases
+            except _FAILURES as exc:
+                left.append(f"`{command}` ({exc})")
+        if not todo:
+            return "Nothing was closed or accepted since the run's last check"
+        said = (f"The run undid what was closed and accepted since its last check: "
+                f"{', '.join(done)}" if done else
+                "The run could not undo what was closed and accepted since its last check")
+        return said + (f". Not undone, so do it by hand: {', '.join(left)}" if left else "")
 
     def _reply_plan(self, decision: Decision, reply: str) -> _Reply | Decision:
         """How your reply is sent, or the decision that refuses it (nothing is sent)."""
@@ -674,19 +748,29 @@ class _Run:
     def _check_goal(self) -> None:
         """Find the goal again and check its workspace, as before the first step."""
         with _reading_the_goal():
-            found = find_goal(self.folder, self.goal_dir.name)
-            if found != self.goal_dir:
-                raise GoalsError(f"{self.folder} now leads to the goal folder {found}, not to "
-                                 f"{self.goal_dir}")
+            self._find_again()
             claim_worktree(self.folder)
 
-    def _read(self) -> tuple[RunState, list[RecordedReply]]:
-        """The goal's state and the replies its log holds, from one read."""
+    def _find_again(self) -> None:
+        found = find_goal(self.folder, self.goal_dir.name)
+        if found != self.goal_dir:
+            raise GoalsError(f"{self.folder} now leads to the goal folder {found}, not to "
+                             f"{self.goal_dir}")
+
+    def _settled(self) -> _Settled:
+        with _reading_the_goal():
+            events = EventStore(self.goal_dir).read_events()
+            return _settled_in(events, derive_snapshot(events))
+
+    def _read(self) -> tuple[RunState, list[RecordedReply], _Settled]:
+        """The goal's state and the replies its log holds, from one read, and what it had
+        settled just before: so nothing got by a reply this read misses counts as settled."""
         if not self.goal_dir.is_dir():
             raise GoalsError(f"the goal's folder {self.goal_dir} is gone: it was moved or "
                              "removed")
+        settled = self._settled()
         with _reading_the_goal():
-            return read_goal(self.goal_dir, since_event=self.ledger.log_start)
+            return (*read_goal(self.goal_dir, since_event=self.ledger.log_start), settled)
 
     def _start(self, number: int, before: RunState, prompt: str,
                plan: _Reply | None) -> StepRequest:
@@ -826,6 +910,36 @@ class _Reply:
     note: str | None
 
 
+@dataclass(frozen=True)
+class _Settled:
+    """What a goal's log holds as settled, to tell later what was settled since."""
+
+    #: (phase id, checkpoint id) of each question to the person that is closed, or open with
+    #: a reply that answers it -> whether it is closed, and the reply. A question closed
+    #: again on another reply so differs from before.
+    questions: dict[tuple[str, str], tuple[bool, str]]
+    #: Each accepted phase -> how often the log accepts it, so one accepted again differs.
+    accepted: dict[str, int]
+
+
+def _settled_in(events: list[Event], snapshot: GoalSnapshot) -> _Settled:
+    questions = {(item.phase_id, item.checkpoint_id): (False, item.reply_id)
+                 for item in answered_questions(snapshot)}
+    questions |= {(phase.phase_id, item.checkpoint_id): (True, item.user_message_id)
+                  for phase in snapshot.phases for item in phase.checkpoints
+                  if is_user_checkpoint(item) and item.status in COMPLETE_CHECKPOINT_STATUSES}
+    accepts = [event.payload.get("phase_id") for event in events
+               if event.event_type == EventType.PHASE_ACCEPTED]
+    return _Settled(questions, {phase.phase_id: accepts.count(phase.phase_id)
+                                for phase in snapshot.phases
+                                if phase.status == PhaseStatus.ACCEPTED})
+
+
+def _changed(before: dict, now: dict) -> set:
+    """What `now` holds that `before` does not, or holds otherwise."""
+    return {key for key, value in now.items() if before.get(key) != value}
+
+
 def _unexpected_replies(before: list[RecordedReply], after: list[RecordedReply],
                         request: StepRequest | None) -> str | None:
     """What is wrong with the replies added since `before`, or None (see `_Run._tripwire`).
@@ -963,10 +1077,11 @@ def _outcome_problem(outcome: object) -> str | None:
         value = getattr(outcome, name)
         if value is not None and not isinstance(value, str):
             return f"its outcome's {name} {_short(value)} is not text"
-    tokens = outcome.tokens
-    if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)
-                               or not _fits_a_float(tokens)):
-        return f"its outcome's tokens {_short(tokens)} is not a whole number of a usable size"
+    for name in ("tokens", "left_running"):
+        value = getattr(outcome, name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                  or not _fits_a_float(value)):
+            return f"its outcome's {name} {_short(value)} is not a whole number of a usable size"
     for name in ("cost_usd", "seconds"):
         value = getattr(outcome, name)
         if isinstance(value, int) and not _fits_a_float(value):

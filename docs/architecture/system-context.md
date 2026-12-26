@@ -59,8 +59,9 @@ What each part is:
   `goals = "goals.cli:app"` in `pyproject.toml`.
 - **The goal folder** `.agent-workflow/goals/<goal-id>/` is local run state.
   Goals adds it to `.git/info/exclude`, so it is never committed.
-- **`.goals/`** is the portable copy of the goal, with machine paths removed,
-  meant to be committed so another agent or session can pick the goal up.
+- **`.goals/`** is the portable copy of the goal, with local paths in check
+  commands replaced, meant to be committed so another agent or session can pick
+  the goal up.
 - **Registries** are YAML files under `registries/`. Only two change behaviour:
   `permissions.yml` (who decides a tool or action) and `profiles.yml` (reusable
   proof rules for loop designs). `adapters.yml`, `agents.yml` and `gates.yml`

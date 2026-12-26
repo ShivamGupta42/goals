@@ -484,6 +484,16 @@ def test_legacy_json_store_is_migrated_not_lost(monkeypatch, tmp_path) -> None:
     assert len(load_preferences()) == 1
 
 
+def test_legacy_json_store_that_is_not_an_object_is_set_aside(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("GOALS_HOME", str(tmp_path / "home"))
+    user_dir = goals_home() / "user"
+    user_dir.mkdir(parents=True, exist_ok=True)
+    (user_dir / "memory.json").write_text("[]", encoding="utf-8")
+
+    assert load_preferences() == []
+    assert (user_dir / "memory.json.bak").read_text(encoding="utf-8") == "[]"
+
+
 def test_legacy_migration_via_add_preference_does_not_drop_data(monkeypatch, tmp_path) -> None:
     # Regression: migration runs by calling add_preference recursively. If it ran
     # while add_preference already held the (non-reentrant) file lock, every

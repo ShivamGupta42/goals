@@ -15,7 +15,8 @@ SCHEMA_VERSION = 3
 # Version of the portable, vendor-neutral goal-state spec written to `.goals/`.
 # Bumped independently of the internal SCHEMA_VERSION because this is the
 # external contract other agents (Claude Code, Codex, Cursor, ...) read.
-PORTABLE_SPEC_VERSION = 2
+# v3 leaves out raw check output and replaces local paths.
+PORTABLE_SPEC_VERSION = 3
 
 
 def utc_now() -> str:
@@ -190,6 +191,10 @@ class PhaseCheckpoint(BaseModel):
     # What was put to the user when last asked (its summary then), kept after it
     # closes: a later closing summary is the agent's account, this is the question.
     asked_summary: str = ""
+    # How many user messages the log held when it was last put to the user: those can't
+    # answer it, whatever time they carry. Set on replay from the order of the log, never
+    # saved, so goal.json and the events are unchanged for an older Goals.
+    messages_before_ask: int = Field(default=0, exclude=True)
 
 
 class PhaseProtocol(BaseModel):

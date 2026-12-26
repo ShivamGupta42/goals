@@ -235,6 +235,186 @@ def test_timeout_kills_the_whole_process_group(tmp_path: Path) -> None:
         pytest.fail("a child of the timed-out session is still running")
 
 
+#: A session that starts a helper in its group, then ends by itself and leaves it running.
+LEAVING = '''#!{python}
+import json, subprocess, sys, time
+from pathlib import Path
+
+helper = subprocess.Popen([sys.executable, "-c", {helper!r}, {folder!r}, {deaf!r}])
+Path({folder!r}, "helper.pid").write_text(str(helper.pid))
+while not Path({folder!r}, "ready").exists():
+    time.sleep(0.02)
+for line in {lines!r}:
+    print(json.dumps(line), flush=True)
+time.sleep({stays!r})
+'''
+
+#: The helper. A deaf one notes SIGTERM and goes on, so only SIGKILL ends it.
+HELPER = """
+import signal, sys, time
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+
+
+def note(signum, frame):
+    with (folder / "noted").open("a") as out:
+        out.write("SIGTERM\\n")
+
+
+if sys.argv[2] == "deaf":
+    signal.signal(signal.SIGTERM, note)
+(folder / "ready").write_text("ready")
+time.sleep(60)
+"""
+
+
+def leaving_claude(tmp_path: Path, *, deaf: bool = False, end: dict | None = None,
+                   stays: float = 0) -> Path:
+    script = tmp_path / "bin" / "claude"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(LEAVING.format(python=sys.executable, helper=HELPER, folder=str(tmp_path),
+                                     deaf="deaf" if deaf else "",
+                                     lines=[INIT, end or result_record()], stays=stays))
+    script.chmod(0o755)
+    return script
+
+
+def kill_helper(tmp_path: Path) -> None:
+    """So that a failing test leaves no process behind."""
+    path = tmp_path / "helper.pid"
+    if path.exists():
+        try:
+            os.kill(int(path.read_text()), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@pytest.mark.parametrize("deaf", [False, True], ids=["stops-on-sigterm", "needs-sigkill"])
+def test_a_process_left_behind_by_a_session_that_ended_is_stopped(tmp_path: Path,
+                                                                  deaf: bool) -> None:
+    claude = leaving_claude(tmp_path, deaf=deaf)
+    pid_file = tmp_path / "session.pid"
+    try:
+        result = run_session(request(tmp_path, claude, pid_path=pid_file))
+
+        assert gone(int((tmp_path / "helper.pid").read_text()), seconds=1)
+        assert (result.state, result.exit_code, result.cost_usd, result.detail) == (
+            "finished", 0, 0.02, "success")  # as if it had left nothing behind
+        assert not pid_file.exists()
+        assert result.left_running is None
+        assert noted(tmp_path) == (["SIGTERM"] if deaf else [])  # SIGTERM came first
+        assert (result.seconds >= 3) is deaf  # no wait once the group is empty
+    finally:
+        kill_helper(tmp_path)
+
+
+def test_a_session_that_leaves_nothing_behind_is_sent_no_signal_and_ends_at_once(
+        tmp_path: Path, monkeypatch) -> None:
+    claude = fake_claude(tmp_path, [INIT, result_record()])
+    real, sent = os.killpg, []
+
+    def killpg(pgid: int, signum: int) -> None:
+        sent.append(int(signum))
+        real(pgid, signum)
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    started = time.monotonic()
+    result = run_session(request(tmp_path, claude, pid_path=tmp_path / "session.pid"))
+    assert time.monotonic() - started < 3
+    assert result.state == "finished"
+    assert [signum for signum in sent if signum != 0] == []  # signal 0 only looks
+    assert not (tmp_path / "session.pid").exists()
+
+
+def cannot_be_signalled(monkeypatch) -> None:
+    """Signal 0 still looks; every real signal is refused, as for another user's process."""
+    real = os.killpg
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum != 0:
+            raise PermissionError
+        real(pgid, signum)
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+
+
+@pytest.mark.parametrize("end, state, detail", [
+    (result_record(), "finished", "success"),
+    (result_record(subtype="error_max_budget_usd", is_error=True), "budget_hit",
+     "error_max_budget_usd"),
+], ids=["finished", "budget-hit"])
+def test_a_process_left_behind_that_cannot_be_stopped_is_named_in_the_result(
+        tmp_path: Path, monkeypatch, end: dict, state: str, detail: str) -> None:
+    claude = leaving_claude(tmp_path, end=end)
+    pid_file = tmp_path / "session.pid"
+    cannot_be_signalled(monkeypatch)
+    try:
+        result = run_session(request(tmp_path, claude, pid_path=pid_file))
+        group = os.getpgid(int((tmp_path / "helper.pid").read_text()))
+        assert (result.state, result.detail) == (state, detail)  # the session's own
+        assert result.left_running == group
+        assert not pid_file.exists()  # nothing would read it: the step is closed
+    finally:
+        kill_helper(tmp_path)
+
+
+@pytest.mark.usefixtures("sigint_raises_keyboard_interrupt")
+@pytest.mark.parametrize("when", ["during-the-wait", "during-the-stopping"])
+def test_an_interrupted_runner_keeps_the_pid_file_while_processes_are_left(
+        tmp_path: Path, monkeypatch, when: str) -> None:
+    # The step stays open in the ledger, so the next start reads the file and names the group.
+    waiting = when == "during-the-wait"
+    claude = leaving_claude(tmp_path, stays=1 if waiting else 0)
+    pid_file = tmp_path / "session.pid"
+    real, interrupted = os.killpg, []
+
+    def killpg(pgid: int, signum: int) -> None:
+        if signum == 0:
+            return real(pgid, signum)
+        if not waiting and not interrupted:
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+        raise PermissionError
+
+    def should_stop() -> bool:
+        if waiting and (tmp_path / "helper.pid").exists():
+            raise KeyboardInterrupt
+        return False
+
+    monkeypatch.setattr(starter.os, "killpg", killpg)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file, session_id=LEFT,
+                                should_stop=should_stop, poll_seconds=0.05))
+        assert pid_file.exists()
+        with pytest.raises(RuntimeError, match="still has processes"):
+            stop_leftover(pid_file, LEFT)
+    finally:
+        kill_helper(tmp_path)
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_an_interrupt_while_the_record_is_read_keeps_the_pid_file_of_what_is_left(
+        tmp_path: Path, monkeypatch, interrupt: type[BaseException]) -> None:
+    claude = leaving_claude(tmp_path)
+    pid_file = tmp_path / "session.pid"
+    cannot_be_signalled(monkeypatch)
+
+    def read(path: Path) -> list[dict]:
+        raise interrupt
+
+    monkeypatch.setattr(starter, "read_jsonl", read)
+    try:
+        with pytest.raises(interrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file, session_id=LEFT))
+        assert pid_file.exists()
+        with pytest.raises(RuntimeError, match="still has processes"):
+            stop_leftover(pid_file, LEFT)
+    finally:
+        kill_helper(tmp_path)
+
+
 def test_runs_in_cwd_with_the_given_env(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
@@ -277,6 +457,42 @@ def test_session_ending_of_an_empty_record() -> None:
         "usage_tokens": None, "model_usage_tokens": None, "plugins": [], "hooks": {},
         "result_last": False, "session_records": 0,
     }
+
+
+def response(message_id: object, usage: object, kind: str = "assistant") -> dict:
+    return {"type": kind, "message": {"id": message_id, "usage": usage}}
+
+
+def test_tokens_so_far_counts_each_response_once_over_the_four_counters(tmp_path: Path) -> None:
+    usage = {"input_tokens": 2, "output_tokens": 5, "cache_creation_input_tokens": 100,
+             "cache_read_input_tokens": 1000, "cache_creation": {"ephemeral_5m_input_tokens": 100}}
+    records = [INIT, response("a", usage), response("a", usage), response("b", usage),
+               result_record(usage=usage)]
+    log = tmp_path / "session.jsonl"
+    log.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert starter.tokens_so_far(log) == 2 * 1107
+
+
+@pytest.mark.parametrize("text", [
+    "", "not json\n", '{"type": "assistant", "message": {"id": "a", "usage": {"input_tokens": 5',
+    "[1, 2]\n", "[" * 100_000 + "\n",
+    *(json.dumps(record) + "\n" for record in [
+        {"type": "assistant"}, {"type": "assistant", "message": "text"},
+        response("a", None), response("a", "lots"), response("a", {}),
+        response("a", {"input_tokens": -5}), response("a", {"input_tokens": "5"}),
+        response("a", {"input_tokens": True}), response(None, {"input_tokens": 5}),
+        response(["a"], {"input_tokens": 5}), response("a", {"input_tokens": 5}, "user"),
+    ]),
+])
+def test_tokens_so_far_counts_nothing_from_data_it_cannot_use(tmp_path: Path, text: str) -> None:
+    log = tmp_path / "session.jsonl"
+    log.write_text(text)
+    assert starter.tokens_so_far(log) == 0
+
+
+def test_tokens_so_far_of_a_record_that_is_not_there_is_nothing(tmp_path: Path) -> None:
+    assert starter.tokens_so_far(tmp_path / "session.jsonl") == 0
+    assert starter.tokens_so_far(tmp_path) == 0
 
 
 # ---------------------------------------------------------------- the adapter's fields
@@ -1225,6 +1441,22 @@ def test_a_signal_after_the_clock_ran_out_does_not_leave_the_session(tmp_path: P
         pytest.fail("the session was left running")
     assert not pid_file.exists()
     assert time.monotonic() - started < 15  # the clock, one 3 s wait, SIGKILL: no longer
+
+
+@pytest.mark.usefixtures("sigint_raises_keyboard_interrupt")
+def test_an_interrupt_while_what_a_session_left_is_stopped_waits_until_it_is_gone(
+        tmp_path: Path) -> None:
+    claude = leaving_claude(tmp_path, deaf=True)
+    pid_file = tmp_path / "session.pid"
+    try:
+        watcher = interrupt_once_noted(tmp_path, "SIGTERM", signal.SIGINT)
+        with pytest.raises(KeyboardInterrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file))
+        watcher.join(5)
+        assert gone(int((tmp_path / "helper.pid").read_text()), seconds=1)
+        assert not pid_file.exists()
+    finally:
+        kill_helper(tmp_path)
 
 
 class Interrupted:

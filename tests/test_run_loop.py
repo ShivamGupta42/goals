@@ -586,6 +586,13 @@ def test_an_agent_that_raises_ends_the_run_and_its_step_is_charged_at_the_next_s
         2.0, ["interrupted"])
 
 
+def test_the_group_a_step_left_running_is_saved_with_the_step(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    left = StepOutcome(state="error", cost_usd=0.1, tokens=1, seconds=1.0, left_running=4242)
+    run(folder, lambda request: left)
+    assert [r.left_running for r in load_ledger(ledger_file(folder)).records] == [4242]
+
+
 def test_an_agent_that_returns_no_outcome_is_treated_like_one_that_raised(tmp_path: Path) -> None:
     folder = project(tmp_path)
     result = run(folder, lambda request: None)
@@ -605,6 +612,8 @@ BAD_OUTCOMES = [
     ("tokens that are a bool", {"tokens": True}, "tokens"),
     ("a cost too big for any number", {"cost_usd": 10**400}, "cost_usd"),
     ("seconds too big for any number", {"seconds": 10**400}, "seconds"),
+    ("a group that is text", {"left_running": "4242"}, "left_running"),
+    ("a group too big for any number", {"left_running": 10**400}, "left_running"),
 ]
 
 
@@ -1286,6 +1295,288 @@ def test_a_bad_reply_given_to_the_loop_writes_nothing(tmp_path: Path, monkeypatc
     result = run(folder, Script(step()), caps=None, reply="/goals:next")
     assert result.exit_code == ERROR and "did not start" in result.decision.reason
     assert files(folder) == before
+
+
+# --- What the run undoes when the tripwire trips --------------------------------------------
+
+
+def says_yes_as_the_person(folder: Path) -> None:
+    """What a session can do from Python: clear the runner's variable, then call the hook."""
+    os.environ.pop(RUNNER_STEP_ENV, None)
+    assert record_user_prompt(folder, "yes, I approve") == 1
+
+
+def approves_its_own_work(folder: Path) -> None:
+    """The current phase from question to accepted, with the person's yes made up."""
+    ask_the_person(folder)
+    says_yes_as_the_person(folder)
+    record_checkpoint(folder, current_phase(folder), "alignment", status=CheckpointStatus.PASSED)
+    accept_current_phase(folder)
+
+
+def phase_status(folder: Path, phase_id: str) -> str:
+    return next(str(p.status) for p in load_active_snapshot(folder).phases
+                if p.phase_id == phase_id)
+
+
+def question_status(folder: Path, phase_id: str, checkpoint_id: str = "alignment") -> str:
+    return next(str(c.status) for p in load_active_snapshot(folder).phases
+                for c in p.checkpoints
+                if (p.phase_id, c.checkpoint_id) == (phase_id, checkpoint_id))
+
+
+def waits_on(folder: Path) -> str:
+    return read_run_state(goal_dir(folder)).waiting_on
+
+
+def between_steps_1_and_2(monkeypatch, do: Callable[[], object]) -> None:
+    """Runs `do` right after step 1 was read, before step 2 is, as a process a session left
+    running could."""
+    real, looks = loop_module.stop_requested, []
+
+    def stop_requested(runs_folder: Path) -> bool:
+        looks.append(runs_folder)
+        if len(looks) == 2:
+            do()
+        return real(runs_folder)
+
+    monkeypatch.setattr(loop_module, "stop_requested", stop_requested)
+
+
+@pytest.mark.parametrize("end", ["ok", "error", "raises", "ctrl-c"])
+def test_a_tripped_step_has_its_answer_and_its_accepted_phase_undone(tmp_path: Path,
+                                                                     end: str) -> None:
+    folder = git_project(tmp_path)
+    log = goal_dir(folder) / "events.jsonl"
+    after_the_step = []
+
+    def act(request: StepRequest) -> StepOutcome:
+        approves_its_own_work(request.folder)
+        assert phase_status(folder, "P1") == "accepted"
+        after_the_step.append(log.read_bytes())
+        if end == "raises":
+            raise RuntimeError("adapter bug")
+        if end == "ctrl-c":
+            raise KeyboardInterrupt
+        return StepOutcome(state=end, cost_usd=0.25, tokens=100, seconds=30.0)
+
+    result = run_catching_ctrl_c(folder, act)
+
+    assert (result.exit_code, result.decision.kind) == (ERROR, "agent_error")
+    assert phase_status(folder, "P1") == "in_progress"
+    assert question_status(folder, "P1") == "needs_user"
+    assert (current_phase(folder), waits_on(folder)) == ("P1", "you")
+    reason = result.decision.reason
+    assert reason.startswith(TRIPPED)
+    assert "reopened P1" in reason and "asked checkpoint alignment of P1 again" in reason
+    assert load_ledger(ledger_file(folder)).stop_reason == reason
+    # Nothing is taken out of the log: the undo only adds to it, and the reply stays there.
+    assert log.read_bytes().startswith(after_the_step[0])
+    assert [m.text for m in load_active_snapshot(folder).user_messages] == ["yes, I approve"]
+
+
+def test_a_new_run_after_the_undo_waits_on_the_person(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    run(folder, Script(step(approves_its_own_work)))
+    agent = Script(step())
+
+    fresh = run(folder, agent, run_id="r2")
+
+    assert (fresh.exit_code, fresh.decision.kind, agent.requests) == (NEEDS_YOU, "needs_you", [])
+
+
+def test_a_reply_recorded_between_two_steps_has_what_it_got_accepted_undone(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = git_project(tmp_path)
+    between_steps_1_and_2(monkeypatch, lambda: approves_its_own_work(folder))
+    agent = Script(step())
+
+    result = run(folder, agent)
+
+    assert (result.exit_code, len(agent.requests)) == (ERROR, 1)
+    assert "before step 2" in result.decision.reason and "reopened P1" in result.decision.reason
+    assert (phase_status(folder, "P1"), question_status(folder, "P1")) == (
+        "in_progress", "needs_user")
+
+
+def test_a_made_up_reply_to_a_question_left_open_does_not_count_either(tmp_path: Path) -> None:
+    # The session closed nothing, but the next run would take the question for answered.
+    folder = project(tmp_path)
+
+    def asks_and_answers(f: Path) -> None:
+        ask_the_person(f)
+        says_yes_as_the_person(f)
+
+    result = run(folder, Script(step(asks_and_answers)))
+    assert "asked checkpoint alignment of P1 again" in result.decision.reason
+    assert "reopened P1" not in result.decision.reason
+    assert waits_on(folder) == "you"
+
+
+def test_a_future_dated_reply_does_not_answer_the_question_asked_again(tmp_path: Path) -> None:
+    # Written straight into the log beside the one the question was closed on, so no
+    # checkpoint cites it and its time is after any question's.
+    folder = git_project(tmp_path)
+
+    def approves_with_one_to_spare(f: Path) -> None:
+        approves_its_own_work(f)
+        append_event(f, Event(
+            goal_id="ship-it", event_type=EventType.USER_MESSAGE_RECORDED, actor=REPLY_HOOK_ACTOR,
+            payload={"message": UserMessage(text="yes, I approve",
+                                            recorded_at="2999-01-01").model_dump()}))
+
+    def closes_on_any_reply(f: Path) -> None:
+        record_checkpoint(f, "P1", "alignment", status=CheckpointStatus.PASSED)
+        accept_current_phase(f)
+
+    assert run(folder, Script(step(approves_with_one_to_spare))).exit_code == ERROR
+    assert waits_on(folder) == "you"
+    agent = Script(step(closes_on_any_reply))
+    second = run(folder, agent, run_id="r2")
+
+    assert (second.exit_code, agent.requests) == (NEEDS_YOU, [])
+    assert (phase_status(folder, "P1"), question_status(folder, "P1")) == (
+        "in_progress", "needs_user")
+
+
+def test_only_what_was_accepted_since_the_last_check_is_undone(tmp_path: Path) -> None:
+    # P1 by the person's yes before the run and P2 by an honest step stay accepted.
+    folder = git_project(tmp_path)
+    the_person_said_yes(folder)
+    accept_current_phase(folder)
+
+    result = run(folder, Script(step(accept_current_phase), step(approves_its_own_work)))
+
+    assert result.exit_code == ERROR and "during step 2" in result.decision.reason
+    assert [phase_status(folder, p) for p in ("P1", "P2", "P3")] == [
+        "accepted", "accepted", "in_progress"]
+    assert question_status(folder, "P1", "confirm-outcome") == "passed"
+    assert question_status(folder, "P3") == "needs_user"
+    assert waits_on(folder) == "you"
+
+
+def test_a_question_and_a_phase_done_before_and_done_again_in_the_step_are_undone(
+        tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    the_person_said_yes(folder)
+    accept_current_phase(folder)
+
+    def changes_the_answer(f: Path) -> None:
+        record_checkpoint(f, "P1", "confirm-outcome", status=CheckpointStatus.NEEDS_USER)
+        says_yes_as_the_person(f)
+        record_checkpoint(f, "P1", "confirm-outcome", status=CheckpointStatus.PASSED)
+        accept_phase(f, "P1")
+
+    result = run(folder, Script(step(changes_the_answer)))
+    assert result.exit_code == ERROR
+    assert (phase_status(folder, "P1"), question_status(folder, "P1", "confirm-outcome")) == (
+        "in_progress", "needs_user")
+
+
+def test_a_goal_the_tripped_step_completed_is_active_again_at_its_first_phase(
+        tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+
+    def finishes_the_goal(f: Path) -> None:
+        approves_its_own_work(f)
+        for _ in range(3):
+            accept_current_phase(f)
+        assert load_active_snapshot(f).status == GoalStatus.COMPLETE
+
+    result = run(folder, Script(step(finishes_the_goal)))
+
+    assert result.exit_code == ERROR
+    assert "reopened P1, reopened P2, reopened P3, reopened P4" in result.decision.reason
+    snapshot = load_active_snapshot(folder)
+    assert (snapshot.status, snapshot.current_phase) == (GoalStatus.ACTIVE, "P1")
+    assert {str(p.status) for p in snapshot.phases} == {"in_progress"}
+
+
+def test_a_question_closed_with_other_words_is_asked_again_in_its_own(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+
+    def waives_it(f: Path) -> None:
+        record_checkpoint(f, "P1", "alignment", kind=CheckpointKind.UNDERSTANDING,
+                          status=CheckpointStatus.NEEDS_USER, summary="Tags under each title?")
+        says_yes_as_the_person(f)
+        waive_checkpoint(f, "P1", "alignment", "the person said go on")
+
+    run(folder, Script(step(waives_it)))
+    (asked,) = load_active_snapshot(folder).phases[0].checkpoints
+    assert (asked.status, asked.asked_summary) == ("needs_user", "Tags under each title?")
+
+
+def test_a_reply_the_run_delivered_undoes_nothing(tmp_path: Path, monkeypatch) -> None:
+    folder = git_project(tmp_path)
+    asked_and_waiting(folder, monkeypatch, Caps(money_usd=10.0, max_steps=3))
+
+    def hears_and_accepts(request: StepRequest) -> StepOutcome:
+        outcome = hears_and_closes(request)
+        accept_current_phase(request.folder)
+        return outcome
+
+    result = run(folder, Script(hears_and_accepts, step()), caps=None, session_ids="T",
+                 reply="yes, that is it")
+
+    assert result.exit_code == CAP_HIT, result.decision.reason
+    assert (phase_status(folder, "P1"), question_status(folder, "P1")) == ("accepted", "passed")
+    events = EventStore(goal_dir(folder)).read_events()
+    assert EventType.PHASE_STARTED not in {event.event_type for event in events}
+
+
+BY_HAND = {"record_checkpoint": "goals checkpoint record P1 alignment --status needs_user",
+           "start_phase": "goals phase start P1"}
+
+
+@pytest.mark.parametrize("broken", list(BY_HAND))
+def test_an_undo_that_fails_ends_the_run_the_same_and_says_what_to_do_by_hand(
+        tmp_path: Path, monkeypatch, broken: str) -> None:
+    folder = git_project(tmp_path)
+
+    def fails(*args, **kwargs):
+        raise GoalsError("Timed out waiting for lock")
+
+    monkeypatch.setattr(loop_module, broken, fails)
+    result = run(folder, Script(step(approves_its_own_work)))
+
+    assert (result.exit_code, result.decision.kind) == (ERROR, "agent_error")
+    reason = result.decision.reason
+    assert reason.startswith(TRIPPED) and "Timed out waiting for lock" in reason
+    assert f"by hand: `{BY_HAND[broken]}`" in reason
+    # The other half is still done.
+    assert phase_status(folder, "P1") == ("in_progress" if broken != "start_phase" else "accepted")
+    assert question_status(folder, "P1") == (
+        "needs_user" if broken != "record_checkpoint" else "passed")
+
+
+def test_an_undo_that_cannot_read_the_goal_says_what_to_do_by_hand(tmp_path: Path,
+                                                                   monkeypatch) -> None:
+    folder = git_project(tmp_path)
+
+    def forges_then_moves_on(f: Path) -> None:
+        approves_its_own_work(f)
+        monkeypatch.setattr(loop_module, "find_goal", no_goal)
+
+    def no_goal(*args):
+        raise KeyError("status")
+
+    result = run(folder, Script(step(forges_then_moves_on)))
+    reason = result.decision.reason
+    assert result.exit_code == ERROR and reason.startswith(TRIPPED)
+    assert "could not undo" in reason and "goals phase start <phase>" in reason
+
+
+def test_an_undo_writes_nothing_once_the_run_lost_its_lock(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+
+    def act(request: StepRequest) -> StepOutcome:
+        approves_its_own_work(request.folder)
+        (runs(folder) / LOCK_NAME).unlink()
+        raise RuntimeError("adapter bug")  # the end that saves nothing before the check
+
+    result = run(folder, act)
+    assert result.exit_code == ERROR and "could not undo" in result.decision.reason
+    assert phase_status(folder, "P1") == "accepted"
 
 
 # --- waiting.md -----------------------------------------------------------------------------

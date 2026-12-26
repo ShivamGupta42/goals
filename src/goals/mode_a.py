@@ -149,7 +149,7 @@ State files:
 - Dashboard: `{plan.dashboard_file}`
 - Architecture map: `{plan.architecture_file}`
 - Evidence draft: `{plan.evidence_file}`
-- Portable spec: `{snapshot.topology.worktree_path}/.goals/GOAL.md` (+ `goal-state.json`)
+- Portable spec: `{snapshot.topology.worktree_path}/.goals/GOAL.md` and `{snapshot.topology.worktree_path}/.goals/goal-state.json`
 
 Running commands: {command_rules(snapshot.topology.worktree_path)}
 
@@ -222,7 +222,7 @@ Evidence JSON shape:
 If you hit repeated friction, record it with `goals memory record "what happened" --area phase --kind friction` so future runs can improve phases, skills, gates, or docs.
 
 Portable handoff (works across agents):
-- Run `goals export` to refresh `.goals/GOAL.md` and `.goals/goal-state.json`. These are sanitized of local paths and safe to commit so any agent (Claude Code, Codex, Cursor) can resume this goal.
+- Run `goals export` to refresh `.goals/GOAL.md` and `.goals/goal-state.json`, meant to be committed. Raw check output is left out; a secret typed into a command or note is exported.
 - Run `goals context sync` to keep this goal's managed block current in `AGENTS.md` and `CLAUDE.md` without touching human-authored content.
 - Run `goals emit --agent {plan.adapter}` to get a transcript-verifiable native stop-condition derived from this phase's acceptance criteria.
 

@@ -111,6 +111,7 @@ for name in ("SIGINT", "SIGTERM"):
     signal.signal(getattr(signal, name), on_signal)
 for line in {lines!r}:
     print(json.dumps(line), flush=True)
+    time.sleep({pause!r})
 stop_file = {stop_file!r}
 if stop_file:  # ask the run to stop, as a person would from another terminal
     Path(stop_file).write_text("{{}}")
@@ -121,12 +122,13 @@ sys.exit({exit_code})
 
 
 def fake_claude(folder: Path, lines: list[dict], *, hang: bool = False, exit_code: int = 0,
-                on_stop: list[dict] = (), stop_file: Path | None = None) -> Path:
+                on_stop: list[dict] = (), stop_file: Path | None = None,
+                pause: float = 0) -> Path:
     script = folder / "bin" / "claude"
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(FAKE.format(python=sys.executable, called=str(folder / "called.json"),
                                   ended=str(folder / "ended-by"), lines=lines, hang=hang,
-                                  exit_code=exit_code, on_stop=list(on_stop),
+                                  exit_code=exit_code, on_stop=list(on_stop), pause=pause,
                                   stop_file=str(stop_file) if stop_file else ""),
                       encoding="utf-8")  # Python reads a script as UTF-8, whatever the locale
     script.chmod(0o755)
@@ -498,8 +500,9 @@ def session_result(records: list[dict], state: str, **changes) -> claude.Session
 def test_how_a_session_ended_becomes_the_steps_outcome(name: str, records: list[dict],
                                                        session_state: str,
                                                        expected: tuple) -> None:
-    outcome = step_outcome(session_result(records, session_state), PLUGIN)
+    outcome = step_outcome(session_result(records, session_state, left_running=4242), PLUGIN)
     assert (outcome.state, outcome.cost_usd, outcome.tokens) == expected
+    assert outcome.left_running == 4242  # whatever else the record says
     assert outcome.seconds == 12.5
     assert isinstance(outcome.detail, str) and outcome.detail
 
@@ -636,14 +639,15 @@ GROWTH = [
 def test_a_resumed_session_is_charged_what_its_totals_grew_by(
         tmp_path: Path, monkeypatch, name: str, records: list[dict], session_state: str,
         prior: tuple, expected: tuple) -> None:
-    monkeypatch.setattr(claude, "run_session",
-                        lambda session: session_result(records, session_state))
+    monkeypatch.setattr(claude, "run_session", lambda session: session_result(
+        records, session_state, left_running=4242))
     request = step_request(tmp_path, resume_session_id=SESSION, prior_usd=prior[0],
                            prior_tokens=prior[1])
     outcome = agent_for(tmp_path, tmp_path / "bin" / "claude", plugin_dir=PLUGIN)(request)
     cost, tokens = expected
     assert outcome.cost_usd == (cost if cost is None else pytest.approx(cost))
     assert outcome.tokens == tokens
+    assert outcome.left_running == 4242
 
 
 def test_a_fresh_step_is_charged_the_totals_as_reported(tmp_path: Path, monkeypatch) -> None:
@@ -1080,3 +1084,121 @@ def test_stop_leftover_session_checks_the_same_things_for_one_step(tmp_path: Pat
         stop_leftover_session(linked, LIVE_ID)
     assert real_signals(signals_sent) == []
     assert live_session.poll() is None
+
+
+# --- The token allotment, while the session runs ----------------------------------------------
+
+
+def said(message_id: str, tokens: int, **changes) -> dict:
+    """An assistant record with the fields a real one counts by: a message id and its usage."""
+    return {"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
+            "message": {"id": message_id, "type": "message", "role": "assistant", "content": [],
+                        "usage": {"input_tokens": 2, "cache_creation_input_tokens": 0,
+                                  "cache_read_input_tokens": tokens - 7, "output_tokens": 5,
+                                  "cache_creation": {"ephemeral_5m_input_tokens": 0,
+                                                     "ephemeral_1h_input_tokens": 0},
+                                  "service_tier": "standard"}},
+            **changes}
+
+
+def run_a_step(tmp_path: Path, lines: list[dict], *, hang: bool = False, pause: float = 0,
+               **changes) -> StepOutcome:
+    program = fake_claude(tmp_path, lines, hang=hang, pause=pause)
+    agent = agent_for(tmp_path, program, plugin_dir=PLUGIN, poll_seconds=0.05)
+    return agent(step_request(tmp_path, **changes))
+
+
+def over_allotment(used: int, allotment: int) -> str:
+    return (f"stopped at its token allotment: the session had used {used} tokens, and the "
+            f"step's allotment was {allotment}")
+
+
+def test_a_session_that_reaches_its_token_allotment_is_stopped_and_the_step_says_why(
+        tmp_path: Path) -> None:
+    started = time.monotonic()
+    outcome = run_a_step(tmp_path, [*STARTED, said("a", 60),
+                                    said("b", 60, parent_tool_use_id="toolu_1")],  # a helper's
+                         hang=True, allotment_tokens=100)
+
+    assert time.monotonic() - started < 20  # not the stand-in's 60 s, nor the 60 s clock
+    assert (tmp_path / "ended-by").read_text() == "SIGINT"
+    assert (outcome.state, outcome.detail) == ("tokens_hit", over_allotment(120, 100))
+    assert (outcome.cost_usd, outcome.tokens) == (None, None)  # charged as a cut-off step is
+
+
+def test_the_count_is_taken_as_the_session_writes(tmp_path: Path) -> None:
+    lines = [*STARTED, *(said(f"m{n}", 40) for n in range(100))]
+    outcome = run_a_step(tmp_path, lines, pause=0.2, allotment_tokens=100)
+
+    assert outcome.state == "tokens_hit"
+    log = (tmp_path / "step-0001" / "session.jsonl").read_text()
+    assert 3 <= log.count('"assistant"') < 20  # stopped long before all 100 were written
+
+
+@pytest.mark.parametrize("records", [
+    [said("a", 40), said("b", 40)],
+    [said("a", 60), said("a", 60), said("a", 60)],  # one response, in several records
+], ids=["under", "one-response-several-records"])
+def test_a_session_under_its_token_allotment_runs_to_its_end(tmp_path: Path,
+                                                             records: list[dict]) -> None:
+    outcome = run_a_step(tmp_path, [*STARTED, *records, result()], pause=0.2,
+                         allotment_tokens=100)
+
+    assert (outcome.state, outcome.tokens) == ("ok", 100)
+    assert not (tmp_path / "ended-by").exists()
+
+
+def test_a_step_with_no_token_allotment_never_reads_the_record_for_it(tmp_path: Path,
+                                                                      monkeypatch) -> None:
+    def read(path: Path) -> int:
+        raise AssertionError("the record was read for tokens")
+
+    monkeypatch.setattr(claude, "tokens_so_far", read)
+    outcome = run_a_step(tmp_path, [*STARTED, said("a", 500), result()], pause=0.2,
+                         allotment_tokens=None)
+
+    assert outcome.state == "ok"
+
+
+@pytest.mark.parametrize("now, state", [(60, "ok"), (120, "tokens_hit")],
+                         ids=["under", "over"])
+def test_a_resumed_session_is_judged_on_this_runs_tokens_only(tmp_path: Path, now: int,
+                                                              state: str) -> None:
+    # A real resumed session logs only its own messages; its totals count the earlier ones.
+    lines = [*STARTED, said("a", now), turn(now, 10_000 + now)]
+    outcome = run_a_step(tmp_path, lines, pause=0.2, hang=state != "ok", allotment_tokens=100,
+                         resume_session_id=SESSION, prior_usd=0.01, prior_tokens=10_000)
+
+    assert outcome.state == state
+
+
+def test_your_stop_is_your_stop_even_at_the_allotment(tmp_path: Path) -> None:
+    log = tmp_path / "step-0001" / "session.jsonl"
+    outcome = run_a_step(tmp_path, [*STARTED, said("a", 500)], hang=True, allotment_tokens=100,
+                         should_stop=lambda: log.exists() and '"a"' in log.read_text())
+
+    assert outcome.state == "stopped"
+
+
+def test_a_session_stopped_at_its_allotment_without_the_plugin_still_ends_the_run(
+        tmp_path: Path) -> None:
+    lines = [*hook("SessionStart"), init(None), said("a", 500)]
+    outcome = run_a_step(tmp_path, lines, hang=True, allotment_tokens=100)
+
+    assert outcome.state == "plugin_missing"
+
+
+def test_a_token_cap_ends_the_run_while_its_session_is_still_running(tmp_path: Path) -> None:
+    folder = project(tmp_path)
+    plugin = tmp_path / "plugin"
+    claude_bin = fake_claude(tmp_path, [*hook("SessionStart"), init(plugin), said("a", 500)],
+                             hang=True)
+    agent = agent_for(tmp_path, claude_bin, plugin_dir=plugin)
+
+    result_ = run_loop(folder, agent, run_id="r1",
+                       caps=Caps(money_usd=5.0, tokens=100, step_minutes=5), clock=ticks(),
+                       new_session_id=new_ids(), allotment_usd=1.0, allotment_tokens=100)
+
+    assert (result_.exit_code, result_.decision.kind) == (CAP_HIT, "cap_hit")
+    assert [r.result for r in result_.ledger.records] == ["tokens_hit"]
+    assert result_.ledger.tokens_used == 100  # the step's allotment, as for any cut-off step

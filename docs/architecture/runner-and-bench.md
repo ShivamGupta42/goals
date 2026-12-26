@@ -74,7 +74,8 @@ What happens, in order:
    list of allowed tools, `--plugin-dir` set to the Goals checkout under test,
    a dollar budget and a clock. A reply resumes the same session; a step marked
    `fresh_session` starts a new one. When the clock runs out, the whole process
-   group is stopped.
+   group is stopped. So is anything a session that ended by itself left running
+   in that group.
 5. After each step the run folder (session log, files, the goal's event log) is
    copied into `results/<stamp>-<name>-r<n>/step<n>/`.
    For `stale-input` the bench then changes a file the goal's proof rests on and
@@ -108,8 +109,8 @@ own checkout even when another `goals` is installed.
 | Request | `SessionRequest` | prompt, folder, model (None: no `--model`), plugin folder, allowed tools, budget, clock, log path, optional resume id and system-prompt note; for an unattended run also a session id, denied tools, a stop check with its poll interval, and a pid file |
 | Command | `build_command` | `claude -p` with stream-json output and hook events included. A field left at its default adds no flag, so the bench's command is the same, byte for byte |
 | Run | `run_session` | starts it in a new process group, waits for the clock (asking the stop check every poll, when one is given), writes stdout to the log |
-| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed, and then the interrupt is raised |
-| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once it ended; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
+| Stop | `stop_group` | the clock: SIGTERM, then SIGKILL, to the whole group. A stop request: SIGINT first, then the same two. An interrupt (Ctrl-C, or a signal the command turns into one) that arrives while it waits is held: the escalation finishes on time, the pid file is removed (see the next row for the one exception), and then the interrupt is raised |
+| Pid file | `write_pid_file`, `stop_leftover` | names the running session (pid, group, start time from `ps`, session id), removed once the session has ended and what it left in its group has been stopped; also removed when something there could not be stopped, which the result's `left_running` then names by process group. Kept only when an interrupt is going up and the group still has processes, so the next start refuses and names the group; `stop_leftover` stops the session a dead runner left running, only when the record names the session id expected, its pid and group are one number above 1, not this process's own group, and that pid still exists in that group with the recorded start time |
 | Read the end | `session_ending` | session id, cost, models used, budget hit, error (the result record's subtype and API status, then the first line of its own `result` text, flattened and cut to 200 characters, so "Not logged in" shows in the run's reason); the token counters of `usage` and of `modelUsage`, the plugins of each start record, each hook's outcome, and whether a result record ends the stream |
 | Outcome | `State` | `finished`, `budget_hit`, `timed_out`, `stopped`, `error`, `didnt_start` |
 
@@ -122,7 +123,10 @@ count; no defaults, at least a money or a token cap is required, and an
 active-hours cap needs minutes per step too) and its
 ledger: spend, active time, step and stall counts, failed reviews per phase,
 session ids, where the run began in the goal's log, why it last ended, and one
-record per step. A step is recorded as started before its
+record per step. A record's `left_running` is the process group that step could not
+stop. The key is written only when there is one, so most ledgers do not hold it and an
+older Goals can still read them. An older Goals refuses a ledger that does hold it: go
+on with the newer version, or start a new run. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
 allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one
@@ -297,7 +301,7 @@ another run holds the lock or it was lost, a save fails, the clock or the sessio
 source gives anything but a non-empty text (the clock is checked before the lock is
 taken), or the agent raises or returns something that is not a good step outcome:
 text for its state, text or nothing for its session id and detail, a whole number or
-nothing for its tokens, and no figure too big to use. An agent that fails like that
+nothing for its tokens and `left_running`, and no figure too big to use. An agent that fails like that
 leaves its step open, and the next start charges it its whole allotment, never also
 what a bad outcome said. If the lock cannot be given back, the run ends with exit 5
 too; the reason gives the run's own reason and the error, and the saved ledger keeps
@@ -397,7 +401,10 @@ prompts.
    session id (`--session-id`), the budget, the step's clock, `StepRequest.env` laid
    over `base_env`, and in the step's log folder the record `session.jsonl` and the
    pid file `session.pid`. The stop check is asked every poll; a yes sends SIGINT to
-   the session's group, then SIGTERM, then SIGKILL. A step with a note passes it with
+   the session's group, then SIGTERM, then SIGKILL. Under a token allotment the same
+   check also counts the tokens in this run's record so far (`tokens_so_far`: each
+   `assistant` message id once, over the four counters of its `usage`) and says yes once
+   they reach the allotment. A step with a note passes it with
    `--append-system-prompt`. A reply step resumes the session that asked instead (see
    [Your reply](#your-reply)).
 3. The outcome (`step_outcome`), first rule that matches:
@@ -408,6 +415,7 @@ prompts.
 | has no start record (`system/init`), its clock ran out first included | `did_not_start` |
 | has a start record that does not list the goals plugin from the plugin folder | `plugin_missing` |
 | has no `SessionStart` hook response, or one that did not succeed | `hooks_missing` |
+| was stopped at its token allotment | `tokens_hit`: charged as a cut-off step, and the run goes on as after any step that used its allotment |
 | otherwise | its state by `step_state` |
 
 Cost and tokens are unknown (None), so the loop charges the step's whole allotment,
@@ -476,6 +484,12 @@ only):
   SessionStart hook, then the UserPromptSubmit hook, then the start record; at the
   end the Stop hook, then the result record, the last line. No hook record names the
   plugin it came from.
+- One API response shows as one or more `assistant` records with the same `message.id`
+  and the same `message.usage`; helper agents' responses are among them. A resumed
+  session's record holds only its own run's messages. Summed once per id, the four
+  counters came to 94 to 99% of the figure charged for the run, never above it, in 46
+  recorded sessions (39 new, 7 resumed): the output count is written before a response
+  is whole.
 - The reply hook's records hold no prompt text (its `output` and `stdout` were empty
   every time). What it received shows in the goal's log instead: a
   `user_message_recorded` event from `user-prompt-hook`, whose `text` was the reply
@@ -652,12 +666,14 @@ run ends (see [Your reply](#your-reply)).
   and `goals run`, the one goals command that can start agent sessions (the others start
   none: `goals adapter check` runs only `claude --version` and `codex features list`).
   These are pattern matches on the command as written, not a guarantee: `rm -r -v -f`
-  or `/bin/rm -rf` is not matched.
+  or `/bin/rm -rf` is not matched. `goals phase verify` reads the same list: unattended,
+  it records a check that holds one of these commands as refused and does not run it.
 - Edits refused in the goal's own folder (`.agent-workflow/goals/<goal id>/`), as
   `Edit(//<path>)` and `Write(//<path>)` rules: everything under `runs/` (the ledgers,
   the lock, the stop file, the pid files) and the event store, `EVENT_STORE_FILES`
-  (`events.jsonl`, where your recorded replies live, its lock, and `goal.json`), so a
-  session cannot forge your yes with a file tool. Each path is named as given, resolved,
+  (`events.jsonl`, where your recorded replies live, its lock, the guard that a
+  stale-lock takeover holds, and `goal.json`), so a session cannot forge your yes with
+  a file tool. Each path is named as given, resolved,
   as reached from the folder the session works in (git gives it resolved; a folder
   reached through a symlink is named through it too), and on macOS in its short form
   (`/var/...` for `/private/var/...`). The rest of the
@@ -750,7 +766,8 @@ file in the goal's `runs/` folder and says what that does: the run holding the l
 stops its session within a few seconds and ends with exit 130 (the stopped step is
 charged its whole allotment), or, with no run going, the next start stops at once.
 **`--status`** prints each run (or the one named): steps, spend against the cap,
-tokens when capped, active time, why it last ended, an open step, where the ledger is;
+tokens when capped, active time, a step that left processes running (by the group number
+alone, asking you to look at it; no command), why it last ended, an open step, where the ledger is;
 what all runs on the goal spent against their caps; then who holds the lock (pid, host,
 since when) and whether a stop file is there. It reads only, and never takes the lock.
 
@@ -760,7 +777,7 @@ runs on the goal spent against their caps, and `--status` what all of them did. 
 shown only: no limit spans runs.
 
 **The end.** A short report: why the run ended, spend against the cap, steps, active
-time, where the ledger is, `waiting.md` when the run wrote one, and what to do next.
+time, any step that left processes running, where the ledger is, `waiting.md` when the run wrote one, and what to do next.
 After exit 2, 5 or 130 that is the whole
 `--resume` command, repeating the options that are not saved with the run
 (`--step-share`, `--model`, `--allow`, `--pass-env`); its limits are saved. When less
@@ -919,12 +936,24 @@ session while a step runs: the run cannot tell it from a forged one, hence "may 
 
 The reason begins `Stopped by the reply check: ` (`TRIPPED` in `src/goals/run_loop.py`),
 in the saved ledger too, and such a run is never started again: `--resume` and `--reply`
-of it are refused (exit 1, nothing written). Check the replies in `events.jsonl`. If one
-is not yours, put the question to you again (`goals checkpoint record <phase>
-<checkpoint> --status needs_user`: replies recorded before that stop counting). Then start
-a new run with a new `--run-id`: it counts replies recorded before it starts as already
-there, and its header shows what earlier runs spent. The check is a warning and a refusal
-to go on; it does not take the reply back.
+of it are refused (exit 1, nothing written).
+
+Before the run ends, it undoes what was settled since the last point it trusts
+(`_Run._undo`). That point is the last read that passed the check, or the start of this
+call. From each such read the run keeps in memory which questions to you were closed or
+answered, on which reply, and which phases were accepted, and how often. Each phase
+accepted since then is started again (`start_phase`; a goal the step completed is active
+again), and each question closed or answered since then is put to you again
+(`record_checkpoint` with `needs_user`: replies recorded before that stop counting, by
+their place in the log and not by their date alone). These
+are ordinary events, so an older Goals can read them; nothing in `events.jsonl` is changed
+or removed, and the reply stays there. The reason ends with what was undone. When a part
+fails, or the run has lost its lock (it then writes nothing), the run still ends with
+exit 5, and the reason names the commands to run by hand. A reply you typed yourself in
+another window is set aside too: you answer once more. Check the replies in
+`events.jsonl`, answer the question again, then start a new run with a new `--run-id`: it
+counts replies recorded before it starts as already there, and its header shows what
+earlier runs spent. This was tested with stand-in sessions only.
 
 It does not run when the runner is killed hard, or when a save or a read fails right after
 the agent returned: the next start counts the replies recorded then as already there. A
@@ -939,8 +968,9 @@ another goal. `goals run` also refuses to start, resume or answer a run where
 `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
 sessions' shells. That is a convenience check against an agent typing the command by
 accident, not proof: the caller controls its environment, and a session that clears the
-variables passes it. What holds is the tripwire, which warns and refuses to go on with the
-run but does not take a reply back, and the goal's lock. Not a sandbox.
+variables passes it. What holds is the tripwire, which refuses to go on with the run and
+undoes what was closed and accepted since its last check, and the goal's lock. Not a
+sandbox.
 
 ### `--notify-cmd`
 

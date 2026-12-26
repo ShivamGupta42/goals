@@ -612,16 +612,16 @@ def _might_be_waiting(goal_dir: Path) -> bool:
     """
     try:
         state = json.loads((goal_dir / "goal.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if state.get("status") not in {status.value for status in _RECORDING_STATUSES}:
+            return False
+        for phase in state.get("phases", []):
+            for checkpoint in phase.get("checkpoints", []):
+                if checkpoint.get("status") in {"passed", "waived"}:
+                    continue
+                if checkpoint.get("needs_user") or checkpoint.get("status") == "needs_user":
+                    return True
+    except (OSError, ValueError, AttributeError, TypeError):  # the last two: not the shape above
         return True
-    if state.get("status") not in {status.value for status in _RECORDING_STATUSES}:
-        return False
-    for phase in state.get("phases", []):
-        for checkpoint in phase.get("checkpoints", []):
-            if checkpoint.get("status") in {"passed", "waived"}:
-                continue
-            if checkpoint.get("needs_user") or checkpoint.get("status") == "needs_user":
-                return True
     return False
 
 
