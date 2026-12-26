@@ -493,9 +493,8 @@ def _confirm_at_terminal(
     It is an accident guard, not proof of a person: a process can fake a terminal. So it is
     refused on any goal an agent session has touched, and recorded as not verified.
     """
-    label = (
-        f"{phase_id} checkpoint {asked.checkpoint_id} lifts a rule of this goal, so --unverified"
-    )
+    name = f"{_shown(phase_id)} checkpoint {_shown(asked.checkpoint_id)}"
+    label = f"{name} lifts a rule of this goal, so --unverified"
 
     def refuse_under_an_agent(events: list[Event]) -> None:
         marks = [name for name in AGENT_SHELL_ENV if os.environ.get(name)]
@@ -512,8 +511,8 @@ def _confirm_at_terminal(
         now = _checkpoint_or_none(phase, asked.checkpoint_id)
         if now is None or not checkpoint_is_asked(now) or now != asked:
             raise GoalsError(
-                f"{phase_id} checkpoint {asked.checkpoint_id} changed while you were being "
-                "asked, so your yes was not recorded. Read it again and answer."
+                f"{name} changed while you were being asked, so your yes was not recorded. "
+                "Read it again and answer."
             )
 
     events = EventStore(active_goal_dir(cwd)).read_events()
@@ -523,11 +522,21 @@ def _confirm_at_terminal(
     return still_as_asked
 
 
+def _shown(value: str) -> str:
+    """A recorded value as one line of the prompt a person answers. What can't be printed is
+    shown as its escape (``\\x1b``, ``\\r``), not sent to the terminal, where it could repaint
+    what they are approving."""
+    visible = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in value
+    )
+    return " ".join(visible.split())
+
+
 def _question(events: list[Event], phase_id: str, asked: PhaseCheckpoint) -> str:
     """What the person is shown: the question as it was put, and exactly what it lifts."""
     lines = [
-        f"{phase_id} checkpoint {asked.checkpoint_id}: {asked.title}",
-        *([f"Asked: {asked.asked_summary}"] if asked.asked_summary else []),
+        f"{_shown(phase_id)} checkpoint {_shown(asked.checkpoint_id)}: {_shown(asked.title)}",
+        *([f"Asked: {_shown(asked.asked_summary)}"] if asked.asked_summary else []),
     ]
     if asked.checkpoint_id == NOT_RECHECKED_CHECKPOINT:
         commands = {
@@ -542,9 +551,8 @@ def _question(events: list[Event], phase_id: str, asked: PhaseCheckpoint) -> str
             command = commands.get((check.phase_id, check.verification_id), "")
             if text_sha256(command) != check.command_sha256:
                 command = "(its command has changed since)"
-            lines.append(
-                f"  {check.phase_id}/{check.verification_id}: {' '.join(command.split())}"
-            )
+            where = f"{_shown(check.phase_id)}/{_shown(check.verification_id)}"
+            lines.append(f"  {where}: {_shown(command)}")
         if not skipped:
             lines.append("  none on record")
     else:

@@ -1096,3 +1096,36 @@ def test_the_messages_say_what_a_terminal_yes_is_worth(repo: Path, monkeypatch) 
     monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
 
     assert LABEL in _fails("phase", "review", "P4")
+
+
+def test_the_prompt_shows_control_characters_as_visible_escapes(repo: Path, monkeypatch) -> None:
+    # ESC[2K and a carriage return wipe the line a terminal has just drawn.
+    hidden, shown = "\x1b[2K\r", r"\x1b[2K\r"
+    command = f"{PLAIN} # {hidden}"
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": [
+        {"covers": f"P1.C{n}", "kind": "auto", "command": command,
+         "verification_id": f"V{hidden}-{n}"}
+        for n in range(1, CRITERIA["P1"] + 1)
+    ]}))
+    _ok("phase", "evidence", "P1", "--file", str(path))
+    for step in ("verify", "review", "accept"):
+        _ok("phase", step, "P1")
+    for phase_id in ("P2", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+        "needs_user", "--title", f"Skip{hidden}checks", "--summary", f"Finish?{hidden}All ran.")
+    prompts: list[str] = []
+    monkeypatch.setattr(cli, "_person_confirms", lambda prompt: prompts.append(prompt) or False)
+
+    _close_unverified("P4", "not-rechecked")
+
+    (prompt,) = prompts
+    assert f"not-rechecked: Skip{shown}checks" in prompt
+    assert f"Asked: Finish?{shown}All ran." in prompt
+    assert f"P1/V{shown}-1: {command.replace(hidden, shown)}" in prompt
+    assert "\x1b" not in prompt and "\r" not in prompt
