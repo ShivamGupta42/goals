@@ -877,6 +877,35 @@ def test_a_later_question_supersedes_an_unused_yes_on_another_phase(repo: Path) 
     assert "change-kind" in _fails("assess", "kind", "build")
 
 
+def test_an_edit_of_a_superseded_question_does_not_revive_it(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P1", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "yes, just build it")
+    first = load_active_snapshot(repo).user_messages[-1].message_id
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "no, keep it research")
+    _ok("checkpoint", "record", "P1", "change-kind", "--summary", "reworded")  # an edit
+
+    runner.invoke(app, ["checkpoint", "record", "P1", "change-kind", "--status", "passed",
+                        "--user-message", first])  # fmt: skip
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
+def test_a_waived_question_cannot_be_closed_as_a_yes_afterwards(repo: Path) -> None:
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P1", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "hmm")
+    _ok("checkpoint", "waive", "P1", "change-kind", "--reason", "the user did not say yes")
+
+    runner.invoke(app, ["checkpoint", "record", "P1", "change-kind", "--status", "passed"])
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+
+
 def test_a_reply_recorded_before_the_question_does_not_count(repo: Path) -> None:
     _ok("assess", "kind", "research")
     _say(repo, "yes")

@@ -227,12 +227,12 @@ def test_a_yes_from_the_user_accepts_the_checks_that_were_not_rechecked(
     assert load_active_snapshot(repo).status == "complete"
 
 
-@pytest.mark.parametrize("then", ["asked again", "waived"])
+@pytest.mark.parametrize("then", ["asked again", "asked again, no, waived"])
 def test_a_yes_to_skip_checks_ends_when_the_question_is_reopened_or_waived(
     repo: Path, monkeypatch, then: str
 ) -> None:
-    # M3: the run's undo asks the question again; a no can end in a waiver. Neither may leave
-    # the earlier yes counting.
+    # M3: the run's undo asks the question again, and the person's no to it can end in a
+    # waiver. Neither may leave the earlier yes counting.
     _ready_for_final_review(repo)
     monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
@@ -244,10 +244,14 @@ def test_a_yes_to_skip_checks_ends_when_the_question_is_reopened_or_waived(
     _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")
     _ok("phase", "review", "P4")
 
-    if then == "asked again":
-        _ask_to_skip()
-    else:
+    _ask_to_skip()
+    if then != "asked again":
+        append_event(repo, Event(
+            goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.USER_MESSAGE_RECORDED,
+            actor="user-prompt-hook",
+            payload={"message": UserMessage(text="no", session_id="s").model_dump()}))
         _ok("checkpoint", "waive", "P4", "not-rechecked", "--reason", "the user said no")
+        _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")  # changes nothing
 
     assert "can't finish on them" in _fails("phase", "review", "P4")
 

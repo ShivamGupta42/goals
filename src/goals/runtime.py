@@ -1485,13 +1485,92 @@ def _run_within(command: str, worktree: Path, seconds_left: float) -> dict | Non
     return run
 
 
-def _closed_on_the_users_word(checkpoint: dict) -> bool:
-    """A recorded checkpoint closed as passed on the user's reply, or (never in an
-    unattended run) with ``--unverified`` on a host that records none."""
-    return checkpoint.get("status") == "passed" and bool(
-        checkpoint.get("user_message_id")
-        or (checkpoint.get("unverified") and not unattended_run())
-    )
+@dataclass(frozen=True)
+class Approval:
+    """Where the latest question of a rule-lifting checkpoint stands (``approval_on_record``)."""
+
+    asked_at: str = ""  # the current question, or "" when there is none to answer
+    answer: str = ""  # "yes", "no", or "" while it waits
+    verified: bool = False  # a yes on the user's recorded reply, not a terminal yes
+    consumed: bool = False  # a change of kind already used this yes
+
+
+_CLOSING_STATUSES = {"passed", "waived", "blocked"}
+
+
+def approval_on_record(
+    events: Sequence[Event], checkpoint_id: str, *, phase_id: str = ""
+) -> Approval:
+    """The one replay of a rule-lifting approval (``change-kind``, ``not-rechecked``).
+
+    In log order. A question is a needs_user record whose (phase, asked_at) was never seen:
+    it becomes the current question with no answer, and every earlier one is superseded
+    for good; for change-kind, so is the current one when the goal becomes research again.
+    A record about a superseded question (an edit, a close, a waiver) is ignored. Passed,
+    waived or blocked is a close, whatever asked_at it carries. Of the current question the
+    first close decides, for good: passed on a user reply recorded after the question first
+    appeared and not used by an earlier yes is yes; passed with ``--unverified`` (never in
+    an unattended run) is a yes that is not verified; any other close is no. Edits change
+    nothing. For change-kind, a relabel to build uses the yes up. ``phase_id`` keeps only
+    that phase's records.
+    """
+    relabels = checkpoint_id == CHANGE_KIND_CHECKPOINT
+    seen: set[tuple[str, str]] = set()
+    current: tuple[str, str, int] | None = None  # (phase, asked_at, log position)
+    answer, verified, consumed = "", False, False
+    used: set[str] = set()  # replies an earlier yes rested on
+    replies: dict[str, int] = {}  # reply id -> its log position
+    for position, event in enumerate(events):
+        payload = event.payload
+        if event.event_type == EventType.USER_MESSAGE_RECORDED:
+            replies.setdefault((payload.get("message") or {}).get("message_id", ""), position)
+            continue
+        if relabels and (
+            event.event_type == EventType.DECISION_AT_STAKE_RECORDED
+            or (event.event_type == EventType.GOAL_KIND_RECORDED and payload.get("kind") == "research")
+        ):
+            current, answer = None, ""  # a yes was about an earlier state of the goal
+            continue
+        if relabels and event.event_type == EventType.GOAL_KIND_RECORDED:
+            consumed = consumed or answer == "yes"
+            continue
+        if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
+            continue
+        checkpoint = payload.get("checkpoint") or {}
+        where = payload.get("phase_id", "")
+        if checkpoint.get("checkpoint_id") != checkpoint_id or (phase_id and where != phase_id):
+            continue
+        status, asked_at = str(checkpoint.get("status", "")), checkpoint.get("asked_at") or ""
+        if status in _CLOSING_STATUSES:
+            if (
+                current is None
+                or answer
+                or where != current[0]
+                or asked_at not in ("", current[1])
+            ):
+                continue  # about a superseded question, or not the first close
+            reply = checkpoint.get("user_message_id") or ""
+            replied = (
+                status == "passed"
+                and bool(reply)
+                and reply not in used
+                and replies.get(reply, -1) > current[2]
+            )
+            terminal = (
+                status == "passed"
+                and not reply
+                and bool(checkpoint.get("unverified"))
+                and not unattended_run()
+            )
+            answer, verified = ("yes" if replied or terminal else "no"), replied
+            if replied:
+                used.add(reply)
+        elif status == "needs_user" and asked_at and (where, asked_at) not in seen:
+            seen.add((where, asked_at))
+            current, answer, verified, consumed = (where, asked_at, position), "", False, False
+    if current is None:
+        return Approval()
+    return Approval(current[1], answer, verified, consumed)
 
 
 def held_to_research(snapshot: GoalSnapshot) -> bool:
@@ -1507,60 +1586,16 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
     the user, or "", and what to say about the yes that allows it, or "".
 
     A research goal must name the decision its answer supports; switching it to build
-    would drop that rule, so only the user's yes allows it. Only the latest change-kind
-    question, on whatever phase, can be answered, and only if it was put since the goal
-    last became research: a new question makes every earlier one stale, and closing a
-    question again changes nothing, so a superseded yes never comes back. The reply must
-    be recorded after the question, and a reply one change of kind used never allows
-    another.
+    would drop that rule, so only the user's yes to the latest change-kind question, put
+    since the goal last became research and not used up, allows it (``approval_on_record``).
     """
     snapshot = load_active_snapshot(cwd)
     if not held_to_research(snapshot):
         return "", ""
-    yes = None
-    question: tuple[str, str, int] | None = None  # (phase, asked_at, log position): latest
-    closed = False  # whether that question was closed already
-    first_asked: dict[str, int] = {}  # asked_at -> log position it was first put at
-    stale: set[str] = set()  # questions put before the goal last became research
-    used: set[str] = set()  # the replies earlier changes of kind rested on
-    replies: dict[str, int] = {}  # reply id -> its log position
-    for position, event in enumerate(EventStore(active_goal_dir(cwd)).read_events()):
-        if event.event_type == EventType.DECISION_AT_STAKE_RECORDED or (
-            event.event_type == EventType.GOAL_KIND_RECORDED
-            and event.payload.get("kind") == "research"
-        ):
-            yes = None  # an earlier yes was about an earlier state
-            stale |= set(first_asked)
-        elif event.event_type == EventType.GOAL_KIND_RECORDED and yes is not None:
-            used.add(yes.get("user_message_id") or "")
-        elif event.event_type == EventType.USER_MESSAGE_RECORDED:
-            message_id = (event.payload.get("message") or {}).get("message_id", "")
-            replies.setdefault(message_id, position)
-        if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
-            continue
-        checkpoint = event.payload.get("checkpoint") or {}
-        if checkpoint.get("checkpoint_id") != CHANGE_KIND_CHECKPOINT:
-            continue
-        phase_id = event.payload.get("phase_id", "")
-        when = checkpoint.get("asked_at") or ""
-        if when:  # put to the user (an edit keeps its asked_at): the latest question now
-            first_asked.setdefault(when, position)
-            if question is None or question[:2] != (phase_id, when):
-                closed = False
-            question, yes = (phase_id, when, first_asked[when]), None
-            continue
-        if question is None or question[0] != phase_id or question[1] in stale or closed:
-            continue  # it answers no open question put since the goal became research
-        closed = True
-        reply = checkpoint.get("user_message_id") or ""
-        valid_reply = not reply or (reply not in used and replies.get(reply, -1) > question[2])
-        yes = checkpoint if valid_reply and _closed_on_the_users_word(checkpoint) else None
-    if yes is not None:
-        note = (
-            ""
-            if yes.get("user_message_id")
-            else f"This change of kind was accepted, {TERMINAL_CONFIRMATION}."
-        )
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    approval = approval_on_record(events, CHANGE_KIND_CHECKPOINT)
+    if approval.answer == "yes" and not approval.consumed:
+        note = "" if approval.verified else f"This change of kind was accepted, {TERMINAL_CONFIRMATION}."
         return "", note
     phase_id = snapshot.current_phase or snapshot.phases[0].phase_id
     record = f"goals checkpoint record {phase_id} {CHANGE_KIND_CHECKPOINT}"
@@ -1671,36 +1706,21 @@ def unrechecked_by_question(
 
 
 def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck, bool]:
-    """The checks the time cap cut that may be finished without, each with True when the
+    """The checks the rerun left out that may be finished without, each with True when the
     user's recorded reply says so and False when that is not verified.
 
-    A yes covers the checks the last rerun had not reached when the question was put to them,
-    as they were then (their command and evidence), and no others. It counts only when
-    closed on their recorded reply, or (never in an unattended run) with ``--unverified``
-    on a host that records none, and only until the question is recorded again: asked
-    again (as the run's undo does) or waived, the earlier yes no longer counts.
+    The user's yes to the latest not-rechecked question of the last phase
+    (``approval_on_record``) covers the checks the last rerun had left out when that
+    question was put to them, as they were then (their command and evidence), and no
+    others. A new question (the run's undo asks again) waits for its own answer.
     """
     last = snapshot.phases[-1].phase_id
     events = EventStore(active_goal_dir(cwd)).read_events()
-    questions = unrechecked_by_question(events, last)
-    asked_at = ""
-    agreed: dict[SkippedCheck, bool] = {}
-    for event in events:
-        if (
-            event.event_type != EventType.PHASE_CHECKPOINT_RECORDED
-            or event.payload.get("phase_id") != last
-        ):
-            continue
-        checkpoint = event.payload.get("checkpoint") or {}
-        if checkpoint.get("checkpoint_id") != NOT_RECHECKED_CHECKPOINT:
-            continue
-        asked_at = checkpoint.get("asked_at") or asked_at
-        agreed = {}  # each record of the question replaces what the one before it allowed
-        if _closed_on_the_users_word(checkpoint):
-            replied = bool(checkpoint.get("user_message_id"))
-            for check in questions.get(asked_at, ()):
-                agreed[check] = replied
-    return agreed
+    approval = approval_on_record(events, NOT_RECHECKED_CHECKPOINT, phase_id=last)
+    if approval.answer != "yes":
+        return {}
+    listed = unrechecked_by_question(events, last).get(approval.asked_at, ())
+    return {check: approval.verified for check in listed}
 
 
 def state_checks_note(checks: Sequence[SkippedCheck]) -> str:

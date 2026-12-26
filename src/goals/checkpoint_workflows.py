@@ -376,6 +376,9 @@ def waive_checkpoint(
             "user_message_id": cited,
             "unverified": unverified,
             "user_owned": user_owned,
+            # A closed question is no longer asked, as record_checkpoint has it on a close.
+            "asked_at": "",
+            "asked_session": "",
         }
     )
     _append_checkpoint(cwd, snapshot.goal_id, phase_id, checkpoint, guard)
