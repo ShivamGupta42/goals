@@ -173,8 +173,10 @@ result; every earlier version that did not pass is listed.
 
 Goals runs every precondition under `bash -o pipefail`, so a pipe fails when any
 part of it fails: `cat missing.csv \| head -1` fails with no such file, where a
-plain shell would take the exit code of `head`. A precondition that names
-`pipefail` is refused, since it could only weaken that. Without `bash` on PATH no
+plain shell would take the exit code of `head`. Exit 141 still passes: it means a
+part was killed by SIGPIPE because a later part stopped reading (`cat big.csv \| head
+-1`), and every part after it passed. A precondition that names `pipefail` is
+refused, since it could only weaken that (an accident guard, not a lock). Without `bash` on PATH no
 precondition runs, and the review, the finishing accept and `goals finish` stop with
 an error. A nested shell, `eval` or a script can still hide a failing part, like any
 command written to always succeed.

@@ -92,6 +92,9 @@ DEFAULT_MAX_PHASE_ATTEMPTS = 3
 #: How long one check or precondition command may run.
 CHECK_TIMEOUT_SECONDS = 120
 
+#: The exit status bash gives a part of a pipe that a SIGPIPE killed (128 + 13).
+SIGPIPE_EXIT = 141
+
 #: Why a precondition can't run where there is no bash.
 NO_BASH = (
     "Goals runs a goal's preconditions under bash with pipefail set, so that a pipe fails "
@@ -1339,11 +1342,16 @@ def _check_preconditions(
     results = []
     for precondition in snapshot.preconditions:
         run = run_check(precondition.command, worktree, pipefail=True)
+        # Under pipefail a pipe's status is that of its rightmost part that did not exit 0.
+        # 141 (128 + SIGPIPE) there means that part was killed for writing to a later part
+        # that had stopped reading (`cat big.csv | head -1`), and every part to its right
+        # passed: the pipe did what it was asked, so it passes.
+        passed = run["passed"] or run["exit_code"] == SIGPIPE_EXIT
         results.append(
             PreconditionResult(
                 precondition_id=precondition.precondition_id,
                 command_sha256=text_sha256(precondition.command),
-                passed=run["passed"],
+                passed=passed,
                 exit_code=run["exit_code"],
                 output_sha256=run["output_sha256"],
             )

@@ -643,6 +643,7 @@ def test_a_precondition_cannot_be_swapped_for_one_that_cannot_fail(
         "cat missing#1.csv | head -1",
         "[ $# -eq 0 ] && cat missing.csv | head -1",
         "ls missing.csv |& cat",
+        "cat missing.csv | grep x | head -1",
     ],
 )
 def test_a_pipe_with_a_failing_part_fails_as_a_precondition(repo: Path, command: str) -> None:
@@ -663,6 +664,22 @@ def test_a_pipe_whose_parts_all_pass_still_passes(repo: Path) -> None:
     _prove(repo, "P2")
 
     _ok("phase", "review", "P2")
+
+
+@pytest.mark.parametrize(
+    "command", ["cat big.csv | head -1", "cat big.csv | grep -m 1 a | head -1"]
+)
+def test_a_pipe_cut_short_by_a_later_part_still_passes(repo: Path, command: str) -> None:
+    # `head` stops reading after one line; `cat`, still writing more than a pipe holds,
+    # dies of SIGPIPE (141). Under pipefail that is the pipe's status, yet no part failed.
+    (repo / "big.csv").write_text("a,b\n" * 500_000)  # 2 MB, far past a pipe's buffer
+    _budget()
+    _ok("assess", "precondition", command, "--for", "are the figures here?")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+    assert [r.passed for r in _phase(repo, "P2").precondition_results] == [True]
 
 
 @pytest.mark.parametrize(
