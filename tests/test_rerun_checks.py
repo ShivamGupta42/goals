@@ -191,7 +191,7 @@ def test_a_rerun_that_times_out_is_a_fail(repo: Path, monkeypatch) -> None:
 
 def test_checks_the_time_cap_cut_are_listed_and_block(repo: Path, monkeypatch) -> None:
     _ready_for_final_review(repo, P2=ON_DATA)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
 
     out = _fails("phase", "review", "P4")
 
@@ -211,7 +211,7 @@ def test_a_yes_from_the_user_accepts_the_checks_that_were_not_rechecked(
     repo: Path, monkeypatch
 ) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask_to_skip()
     append_event(repo, Event(
@@ -229,7 +229,7 @@ def test_a_yes_from_the_user_accepts_the_checks_that_were_not_rechecked(
 
 def test_the_agent_cannot_accept_skipped_checks_on_its_own(repo: Path, monkeypatch) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
 
     _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "custom", "--status", "passed")
@@ -241,14 +241,14 @@ def test_a_yes_covers_only_the_checks_that_were_asked_about(
     repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask_to_skip()
     assert _close_unverified("P4", "not-rechecked").exit_code == 0
     _ok("phase", "review", "P4")
-    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 600.0)
     _accept(repo, "P3")  # new checks, so new ids the user never saw
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
 
     out = _fails("phase", "review", "P4")
 
@@ -261,7 +261,7 @@ def test_an_unverified_yes_does_not_count_in_an_unattended_run(
     repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask_to_skip()
     assert _close_unverified("P4", "not-rechecked").exit_code == 0
@@ -275,12 +275,39 @@ def test_a_check_cut_short_by_the_cap_is_not_rechecked_rather_than_failed(
 ) -> None:
     _ready_for_final_review(repo, P1="test ! -f slow.flag || exec sleep 5")
     (repo / "slow.flag").write_text("x\n")
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "1")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 1.0)
 
     out = _fails("phase", "review", "P4")
 
     assert f"P1/{_ids('P1')[0]}" in out and "not rechecked" in out
     assert _phase("P1").status == "accepted"
+
+
+@pytest.mark.parametrize("value", ["0", "1", "-5", "nan", "soon"])
+def test_the_cap_variable_cannot_lower_the_cap(repo: Path, monkeypatch, value: str) -> None:
+    # A lower cap would choose which checks are skipped; 0 would skip them all (G2).
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", value)
+
+    out = _ok("phase", "review", "P4")
+
+    assert "not rechecked" not in out
+    assert f"GOALS_RERUN_CAP_SECONDS={value} was ignored" in out
+    (event,) = _events(EventType.CHECKS_RERUN)
+    assert event.payload["cap_seconds"] == 600.0 and event.payload["not_rechecked"] == []
+    assert "was ignored" in _ok("check", "--rerun")
+
+
+def test_the_cap_variable_can_raise_the_cap_and_the_event_records_it(
+    repo: Path, monkeypatch
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "900")
+
+    out = _ok("phase", "review", "P4")
+
+    assert "was ignored" not in out
+    assert _events(EventType.CHECKS_RERUN)[-1].payload["cap_seconds"] == 900.0
 
 
 @pytest.fixture
@@ -634,14 +661,14 @@ def test_a_yes_does_not_carry_over_to_new_proof_under_old_ids(
     _accept_as(repo, "P3", PLAIN)
     _record(repo, "P4", PLAIN)
     _ok("phase", "verify", "P4")
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask_to_skip()
     assert _close_unverified("P4", "not-rechecked").exit_code == 0
     _ok("phase", "review", "P4")
-    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 600.0)
     _accept_as(repo, "P3", command)  # the same ids: another command, or the same run again
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
 
     out = _fails("phase", "review", "P4")
 
@@ -668,7 +695,7 @@ def test_check_reruns_only_when_asked(repo: Path) -> None:
 
 def test_check_rerun_lists_what_it_could_not_run(repo: Path, monkeypatch) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
 
     out = _ok("check", "--rerun")
 
@@ -872,7 +899,7 @@ def test_a_session_cannot_approve_the_change_of_kind_itself(repo: Path, monkeypa
 def test_a_session_cannot_approve_the_skipped_checks_itself(repo: Path, monkeypatch) -> None:
     monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-resumed")
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask("P4", "not-rechecked")
 
@@ -898,7 +925,7 @@ def test_an_unverified_approval_of_skipped_checks_is_said_to_be_one(
     repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask("P4", "not-rechecked")
     assert _close_unverified("P4", "not-rechecked").exit_code == 0
@@ -982,7 +1009,7 @@ def test_a_person_at_a_terminal_can_approve(repo: Path, at_a_terminal) -> None:
 
 def test_the_skipped_checks_approval_needs_a_person_too(repo: Path, monkeypatch) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask("P4", "not-rechecked")
 
@@ -1056,7 +1083,7 @@ def test_the_prompt_shows_what_was_asked_and_the_exact_checks(
     repo: Path, monkeypatch, at_a_terminal
 ) -> None:
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
         "needs_user", "--summary", "Finish without running them again?")
@@ -1075,13 +1102,13 @@ def test_the_label_of_a_terminal_yes_stays_in_every_summary(
     recorded = _close_unverified("P1", "change-kind")
     changed = _ok("assess", "kind", "build")
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ask("P4", "not-rechecked")
     _close_unverified("P4", "not-rechecked")
     reviewed = _ok("phase", "review", "P4")
     accepted = _ok("phase", "accept", "P4")
-    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 600.0)
 
     for summary in (recorded.output, changed, reviewed, accepted, _ok("checkpoint", "list"),
                     _ok("check"), _ok("finish", "--no-strict")):
@@ -1093,7 +1120,7 @@ def test_the_messages_say_what_a_terminal_yes_is_worth(repo: Path, monkeypatch) 
     _ok("assess", "decision", "whether to replace module X")
     assert LABEL in _fails("assess", "kind", "build")
     _ready_for_final_review(repo)
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
 
     assert LABEL in _fails("phase", "review", "P4")
 
@@ -1115,7 +1142,7 @@ def test_the_prompt_shows_control_characters_as_visible_escapes(repo: Path, monk
         _accept(repo, phase_id)
     _record(repo, "P4", PLAIN)
     _ok("phase", "verify", "P4")
-    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
     _fails("phase", "review", "P4")
     _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
         "needs_user", "--title", f"Skip{hidden}checks", "--summary", f"Finish?{hidden}All ran.")

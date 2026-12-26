@@ -97,9 +97,13 @@ verify).
   `rerun_failed`: its phase is no longer accepted, its reviews are dropped, and
   the finding names the phase and check. Fix the cause, then verify, review and
   accept that phase again. A pass changes nothing.
-- **Limits.** 120 seconds a check, and 600 seconds for one pass
-  (`GOALS_RERUN_CAP_SECONDS`). A check the pass did not reach is **not
-  rechecked**.
+- **Limits.** 120 seconds a check, and 600 seconds for one pass.
+  `GOALS_RERUN_CAP_SECONDS` can only raise the pass's cap; a lower value, 0 or
+  text is ignored with a warning. The `checks_rerun` event records the cap used
+  (`cap_seconds`). A check the pass did not reach is **not rechecked**.
+- **Refused.** In an unattended run, a recorded check whose command the refused
+  list holds is not run again: it is **not rechecked** (listed under `refused`
+  in the event), never a failure, so its phase stays accepted.
 - **Not rerun.** A check that is exactly one `goals` command whose output comes
   from the goal's records (`READ_ONLY_COMMANDS`: `status`, `next`, `brief`,
   `checkpoint current`/`list`, `context show`, `lineage`, `source list`, `assess

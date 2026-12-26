@@ -201,7 +201,9 @@ def _rerun_section(report: WorkflowCheck) -> list[str]:
         lines.append(f"Failed now, so the proof is stale: {check_names(ran.failed)}.")
     capped = [check for check in ran.not_rechecked if check not in ran.refused]
     if capped:
-        lines.append(f"Time cap reached, not rechecked: {check_names(capped)}.")
+        lines.append(
+            f"Time cap ({ran.cap_seconds:g} s) reached, not rechecked: {check_names(capped)}."
+        )
     if ran.refused:
         lines.append(
             f"Refused in an unattended run, not rechecked: {check_names(ran.refused)}."
@@ -211,6 +213,8 @@ def _rerun_section(report: WorkflowCheck) -> list[str]:
             "Not run again, each only asks Goals about the goal's own state: "
             f"{check_names(ran.state_checks)}."
         )
+    if ran.cap_warning:
+        lines.append(ran.cap_warning)
     lines += [finding.message for finding in report.rerun_open]
     return ["", "## Rerun Of Recorded Checks", _bullets(lines, empty="")]
 

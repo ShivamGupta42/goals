@@ -95,7 +95,8 @@ CHECK_TIMEOUT_SECONDS = 120
 IN_CHECK_ENV = "GOALS_IN_CHECK"
 
 #: How long one rerun of a goal's recorded checks may take in all. A check it does not
-#: reach is "not rechecked", which blocks finishing, so a small value can't skip anything.
+#: reach is "not rechecked", which blocks finishing. The variable may only raise the cap:
+#: a lower value would choose which checks are skipped (0 skips them all), so it is ignored.
 RERUN_CAP_ENV = "GOALS_RERUN_CAP_SECONDS"
 DEFAULT_RERUN_CAP_SECONDS = 600.0
 
@@ -1227,18 +1228,34 @@ class RerunReport:
     # Not run because an unattended run refuses their commands (also in `not_rechecked`):
     # a refusal says nothing about the check, so it is neither a pass nor a failure.
     refused: list[SkippedCheck] = field(default_factory=list)
+    cap_seconds: float = 0.0  # the time cap this pass ran under
+    cap_warning: str = ""  # why GOALS_RERUN_CAP_SECONDS was ignored, if it was
 
     @property
     def failed(self) -> list[tuple[str, str]]:
         return [(r.phase_id, r.verification_id) for r in self.results if not r.passed]
 
 
-def resolve_rerun_cap() -> float:
+def resolve_rerun_cap() -> tuple[float, str]:
+    """The time cap of one rerun, and a warning when ``GOALS_RERUN_CAP_SECONDS`` was ignored.
+
+    The variable may only raise the cap; a lower value, or one that is not a number, is
+    ignored (see ``RERUN_CAP_ENV``).
+    """
+    default = DEFAULT_RERUN_CAP_SECONDS
+    raw = os.environ.get(RERUN_CAP_ENV, "").strip()
+    if not raw:
+        return default, ""
     try:
-        value = float(os.environ.get(RERUN_CAP_ENV, ""))
+        value = float(raw)
     except ValueError:
-        return DEFAULT_RERUN_CAP_SECONDS
-    return value if math.isfinite(value) and value >= 0 else DEFAULT_RERUN_CAP_SECONDS
+        value = math.nan
+    if math.isfinite(value) and value >= default:
+        return value, ""
+    return default, (
+        f"Warning: {RERUN_CAP_ENV}={' '.join(raw.split())[:40]} was ignored: it can only "
+        f"raise the rerun's time cap above {default:g} s, so the rerun used {default:g} s."
+    )
 
 
 def rerun_checks(cwd: Path, *, also: str = "") -> RerunReport:
@@ -1261,9 +1278,9 @@ def rerun_checks(cwd: Path, *, also: str = "") -> RerunReport:
 def _rerun_checks(cwd: Path, also: str) -> RerunReport:
     snapshot = load_active_snapshot(cwd)
     worktree = Path(snapshot.topology.worktree_path)
-    cap, started = resolve_rerun_cap(), time.monotonic()
+    (cap, cap_warning), started = resolve_rerun_cap(), time.monotonic()
     outcomes: dict[str, dict | None] = {}  # each command runs once; None: the cap cut it
-    report = RerunReport([], [], [])
+    report = RerunReport([], [], [], cap_seconds=cap, cap_warning=cap_warning)
     for phase in snapshot.phases:
         if phase.evidence is None or (
             phase.status != PhaseStatus.ACCEPTED and phase.phase_id != also
@@ -1310,6 +1327,7 @@ def _rerun_checks(cwd: Path, also: str) -> RerunReport:
                     "not_rechecked": [check._asdict() for check in report.not_rechecked],
                     "state_checks": [check._asdict() for check in report.state_checks],
                     "refused": [check._asdict() for check in report.refused],
+                    "cap_seconds": cap,
                 },
             ),
         )
@@ -1476,6 +1494,8 @@ def rerun_notes(rerun: RerunReport, agreed: Mapping[SkippedCheck, bool]) -> list
         )
     if rerun.state_checks:
         notes.append(state_checks_note(rerun.state_checks))
+    if rerun.cap_warning:
+        notes.append(rerun.cap_warning)
     return notes
 
 
