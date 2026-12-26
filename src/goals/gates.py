@@ -210,8 +210,18 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
 NOT_RECHECKED_CHECKPOINT = "not-rechecked"
 #: The user checkpoint whose "yes" lets a research goal be called a build goal.
 CHANGE_KIND_CHECKPOINT = "change-kind"
-#: Checkpoints that lift a rule: an agent session can't close them with `--unverified`.
+#: Checkpoints that lift a rule: in full only on a reply the host's hook recorded.
 GATE_APPROVALS = frozenset({NOT_RECHECKED_CHECKPOINT, CHANGE_KIND_CHECKPOINT})
+#: How such an approval closed at a terminal is named, wherever it is shown.
+TERMINAL_CONFIRMATION = (
+    "not verified (terminal confirmation, an accident guard, not proof of a person)"
+)
+#: Said where Goals asks the agent to get one.
+APPROVAL_ROUTE = (
+    "It counts in full only on their reply as the Goals hook records it. On a goal no agent "
+    "session has touched, a yes typed at an interactive terminal (`--unverified`) is also "
+    f"taken, and recorded as {TERMINAL_CONFIRMATION}."
+)
 
 
 class SkippedCheck(NamedTuple):
@@ -306,8 +316,8 @@ def rerun_findings(
                 f"rerun was reached: {check_names(cut)}. The goal can't finish on them unless "
                 f"the user accepts that. Ask them: run `{record} --kind approval --status "
                 f"needs_user`, name these checks to them and end your turn; on their yes run "
-                f"`{record} --status passed`. Or give the rerun more time with "
-                "GOALS_RERUN_CAP_SECONDS."
+                f"`{record} --status passed`. {APPROVAL_ROUTE} Or give the rerun more time "
+                "with GOALS_RERUN_CAP_SECONDS."
             ),
             ref=NOT_RECHECKED_CHECKPOINT,
         )

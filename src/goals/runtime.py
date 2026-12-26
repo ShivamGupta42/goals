@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import math
 import os
@@ -25,9 +25,11 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    APPROVAL_ROUTE,
     CHANGE_KIND_CHECKPOINT,
     IN_RUN_ENV,
     NOT_RECHECKED_CHECKPOINT,
+    TERMINAL_CONFIRMATION,
     SkippedCheck,
     auto_check_proves,
     check_names,
@@ -364,10 +366,12 @@ def load_active_snapshot(cwd: Path) -> GoalSnapshot:
     return EventStore(active_goal_dir(cwd)).snapshot()
 
 
-def append_event(cwd: Path, event: Event) -> GoalSnapshot:
+def append_event(
+    cwd: Path, event: Event, *, guard: Callable[[list[Event]], None] | None = None
+) -> GoalSnapshot:
     goal_dir = active_goal_dir(cwd)
     store = EventStore(goal_dir)
-    store.append(event)
+    store.append(event, guard=guard)
     snapshot = store.snapshot()
     _refresh_portable_export(snapshot)
     _refresh_discovery_notes(snapshot, goal_dir)
@@ -911,8 +915,7 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
         note = (
             ""
             if yes.get("user_message_id")
-            else "Not verified: this change of kind was accepted on a checkpoint closed "
-            "without a recorded reply from the user."
+            else f"This change of kind was accepted, {TERMINAL_CONFIRMATION}."
         )
         return "", note
     phase_id = snapshot.current_phase or snapshot.phases[0].phase_id
@@ -922,7 +925,7 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
         "calling it a build goal would drop the rule that the answer names its decision. Only "
         f"the user can change that: run `{record} --kind approval --status needs_user --title "
         '"Treat this as a build goal?"`, ask them and end your turn; on their yes run '
-        f"`{record} --status passed`, then `goals assess kind build` again.",
+        f"`{record} --status passed`, then `goals assess kind build` again. {APPROVAL_ROUTE}",
         "",
     )
 
@@ -939,6 +942,29 @@ def last_state_checks(cwd: Path) -> list[SkippedCheck]:
     return []
 
 
+def unrechecked_by_question(
+    events: Sequence[Event], phase_id: str
+) -> dict[str, set[SkippedCheck]]:
+    """For each time the user was asked about skipped checks on ``phase_id`` (the question's
+    ``asked_at``), the checks the latest rerun had skipped by then."""
+    listed: set[SkippedCheck] = set()
+    asked: dict[str, set[SkippedCheck]] = {}
+    for event in events:
+        if event.event_type == EventType.CHECKS_RERUN:
+            listed = {_skipped_check(item) for item in event.payload.get("not_rechecked", [])}
+        elif (
+            event.event_type == EventType.PHASE_CHECKPOINT_RECORDED
+            and event.payload.get("phase_id") == phase_id
+        ):
+            checkpoint = event.payload.get("checkpoint") or {}
+            if (
+                checkpoint.get("checkpoint_id") == NOT_RECHECKED_CHECKPOINT
+                and checkpoint.get("asked_at")
+            ):
+                asked.setdefault(checkpoint["asked_at"], listed)
+    return asked
+
+
 def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck, bool]:
     """The checks the time cap cut that may be finished without, each with True when the
     user's recorded reply says so and False when that is not verified.
@@ -949,13 +975,11 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck
     on a host that records none.
     """
     last = snapshot.phases[-1].phase_id
-    listed: set[SkippedCheck] = set()
-    asked: set[SkippedCheck] = set()
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    questions = unrechecked_by_question(events, last)
     asked_at = ""
     agreed: dict[SkippedCheck, bool] = {}
-    for event in EventStore(active_goal_dir(cwd)).read_events():
-        if event.event_type == EventType.CHECKS_RERUN:
-            listed = {_skipped_check(item) for item in event.payload.get("not_rechecked", [])}
+    for event in events:
         if (
             event.event_type != EventType.PHASE_CHECKPOINT_RECORDED
             or event.payload.get("phase_id") != last
@@ -964,11 +988,10 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck
         checkpoint = event.payload.get("checkpoint") or {}
         if checkpoint.get("checkpoint_id") != NOT_RECHECKED_CHECKPOINT:
             continue
-        if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
-            asked, asked_at = listed, checkpoint["asked_at"]
+        asked_at = checkpoint.get("asked_at") or asked_at
         if _closed_on_the_users_word(checkpoint):
             replied = bool(checkpoint.get("user_message_id"))
-            for check in asked:
+            for check in questions.get(asked_at, ()):
                 agreed[check] = agreed.get(check, False) or replied
     return agreed
 
@@ -991,8 +1014,7 @@ def rerun_notes(rerun: RerunReport, agreed: Mapping[SkippedCheck, bool]) -> list
         how = (
             "the user agreed to finish without them"
             if all(agreed[check] for check in skipped)
-            else "finishing without them was accepted, not verified (closed without a recorded "
-            "reply from the user)"
+            else f"finishing without them was accepted, {TERMINAL_CONFIRMATION}"
         )
         notes.append(
             f"Note: {len(skipped)} check(s) were not rechecked, and {how}: "

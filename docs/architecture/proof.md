@@ -116,12 +116,17 @@ verify).
   you accept that. The agent asks with a `not-rechecked` checkpoint on the last
   phase. Your recorded yes covers the checks listed when you were asked, as they
   were then: record the phase's evidence again and you are asked again.
-- **Who can say yes.** This checkpoint and the `change-kind` one lift a rule, so
-  they need your recorded reply. `--unverified` closes them only when no agent
-  marker is set (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`), no host session is on
-  the goal's record, and you type yes at an interactive terminal; the output then
-  says "not verified". In an agent session with no reply hook they cannot be
-  closed at all.
+- **Who can say yes.** This checkpoint and the `change-kind` one lift a rule.
+  They count in full only on your reply as the Goals hook records it.
+  `--unverified` is taken only on a goal no agent session has ever touched: every
+  event is stamped with the session that wrote it (`host_session`), and an agent
+  marker in the shell (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`), a stamped event,
+  a recorded reply or a question asked from a session all refuse it. You are
+  shown the question and the exact checks, and type yes at a terminal. That is
+  recorded and shown as **not verified (terminal confirmation, an accident guard,
+  not proof of a person)**: a process can fake a terminal. The write checks, under
+  the event log's lock, that the question and the sessions on record are still as
+  they were when you were asked.
 - **Whole proof.** An accepted phase holding a check that failed or never ran, or
   with no passing review of its current proof (its checks were run again since),
   blocks the finish too (`unproven_acceptance` in `src/goals/gates.py`).

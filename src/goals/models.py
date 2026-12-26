@@ -138,6 +138,9 @@ class Event(BaseModel):
     caused_by: str | None = None
     trace_id: str = ""
     payload: dict[str, Any] = Field(default_factory=dict)
+    # The agent session that wrote it (set by the event store): its id, "agent" when the
+    # shell is only marked as one, or "" for a shell with neither.
+    host_session: str = ""
 
 
 class CheckpointKind(StrEnum):

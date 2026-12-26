@@ -107,6 +107,11 @@ sequenceDiagram
 - **Cause links**: `_with_causality` fills `caused_by` with the event that most
   likely caused this one (verify is caused by evidence, review by verify, accept
   by review). `goals lineage` walks these links.
+- **Who wrote it**: the store stamps `host_session` with the agent session's id
+  (or `agent` when the shell is only marked as one). A goal any session has
+  touched takes no terminal approval (see [proof](proof.md#run-again-before-the-goal-finishes)).
+- **Guarded writes**: `append(event, guard=...)` checks the log under the same
+  lock as the write, so what the guard saw still holds when the event lands.
 - **`HANDOFF.md` never fails the command.** The event is already saved, so a
   failure while rebuilding `HANDOFF.md` is swallowed. A failure while writing
   `.goals/` or `DISCOVERY.md` does surface as an error.

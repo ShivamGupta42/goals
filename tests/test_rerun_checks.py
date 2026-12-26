@@ -976,7 +976,7 @@ def test_a_person_at_a_terminal_can_approve(repo: Path, at_a_terminal) -> None:
     closed = _close_unverified("P2", "change-kind")
 
     assert closed.exit_code == 0, closed.output
-    assert "do you approve" in closed.output
+    assert "Do you approve" in closed.output
     assert "not verified" in _ok("assess", "kind", "build").lower()
 
 
@@ -990,3 +990,109 @@ def test_the_skipped_checks_approval_needs_a_person_too(repo: Path, monkeypatch)
 
     assert closed.exit_code == 1 and "--unverified" in closed.output
     _fails("phase", "review", "P4")
+
+
+# --- a terminal yes is an accident guard, not a person's word ---------------- #
+LABEL = "terminal confirmation, an accident guard, not proof of a person"
+
+
+def _events_log() -> list[Event]:
+    return EventStore(active_goal_dir(Path.cwd())).read_events()
+
+
+@pytest.mark.parametrize(
+    ("env", "stamp"),
+    [({}, ""), ({"CLAUDE_CODE_SESSION_ID": "s-1"}, "s-1"), ({"CLAUDECODE": "1"}, "agent")],
+)
+def test_every_event_says_which_agent_session_wrote_it(
+    repo: Path, monkeypatch, env: dict, stamp: str
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    _ok("assess", "kind", "research")
+
+    assert _events_log()[-1].host_session == stamp
+
+
+def test_any_agent_activity_on_a_goal_blocks_the_terminal_yes(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-1")
+    _ok("assess", "kind", "research")  # no question, no reply: only that it was there
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    _ask("P2", "change-kind")
+
+    _refused(_close_unverified("P2", "change-kind"))
+
+
+@pytest.mark.parametrize("meanwhile", ["asked-again", "a-session-shows-up"])
+def test_what_changes_while_the_prompt_is_open_voids_the_yes(
+    repo: Path, monkeypatch, meanwhile: str
+) -> None:
+    _research_asked()
+
+    def yes_after_a_change(question: str) -> bool:
+        if meanwhile == "asked-again":
+            _ask("P2", "change-kind")
+        else:
+            monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "s-2")
+            _ok("assess", "decision", "whether to replace module X")
+            monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+        return True
+
+    monkeypatch.setattr(cli, "_person_confirms", yes_after_a_change)
+
+    closed = _close_unverified("P2", "change-kind")
+
+    assert closed.exit_code == 1, closed.output
+    assert "change-kind" in _fails("assess", "kind", "build")
+    assert _events_log()[-1].event_type != EventType.PHASE_CHECKPOINT_RECORDED or (
+        _events_log()[-1].payload["checkpoint"]["status"] == "needs_user"
+    )
+
+
+def test_the_prompt_shows_what_was_asked_and_the_exact_checks(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+        "needs_user", "--summary", "Finish without running them again?")
+
+    closed = _close_unverified("P4", "not-rechecked", typed="n\n")
+
+    assert "Finish without running them again?" in closed.output
+    for phase_id in ("P1", "P2", "P4"):
+        assert f"{phase_id}/{_ids(phase_id)[0]}: {PLAIN}" in closed.output
+
+
+def test_the_label_of_a_terminal_yes_stays_in_every_summary(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    _research_asked("P1")
+    recorded = _close_unverified("P1", "change-kind")
+    changed = _ok("assess", "kind", "build")
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask("P4", "not-rechecked")
+    _close_unverified("P4", "not-rechecked")
+    reviewed = _ok("phase", "review", "P4")
+    accepted = _ok("phase", "accept", "P4")
+    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+
+    for summary in (recorded.output, changed, reviewed, accepted, _ok("checkpoint", "list"),
+                    _ok("check"), _ok("finish", "--no-strict")):
+        assert LABEL in summary, summary
+
+
+def test_the_messages_say_what_a_terminal_yes_is_worth(repo: Path, monkeypatch) -> None:
+    _ok("assess", "kind", "research")
+    _ok("assess", "decision", "whether to replace module X")
+    assert LABEL in _fails("assess", "kind", "build")
+    _ready_for_final_review(repo)
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+
+    assert LABEL in _fails("phase", "review", "P4")

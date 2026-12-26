@@ -912,9 +912,11 @@ def checkpoint_record(
     Passing or waiving a user checkpoint (kind understanding, human_validation,
     or approval, or one ever put to the user) needs the user's reply, recorded
     by Goals after it was asked — or --unverified, which is shown as such.
-    The two approvals that lift a rule (not-rechecked, change-kind) take
-    --unverified only from a person who says yes at a terminal, on a goal no
-    agent session has touched. Options you leave out keep their recorded values.
+    The two approvals that lift a rule (not-rechecked, change-kind) count in full
+    only on a reply the Goals hook recorded. --unverified takes them from a yes
+    typed at a terminal, on a goal no agent session has touched, and records
+    them as not verified: an accident guard, not proof of a person. Options you
+    leave out keep their recorded values.
     """
 
     def run():
@@ -2679,10 +2681,15 @@ def phase_review(phase_id: str) -> None:
 
 
 def _echo_unverified_closes(phase_id: str, snapshot: GoalSnapshot | None = None) -> None:
-    """A passing gate never hides that the user's answer wasn't on record."""
+    """A passing gate never hides that the user's answer wasn't on record, nor, from any
+    phase, that a rule was lifted on a terminal yes."""
     snapshot = snapshot or load_active_snapshot(Path.cwd())
     phase = next((p for p in snapshot.phases if p.phase_id == phase_id), None)
-    for line in unverified_closes(phase) if phase is not None else []:
+    lines = unverified_closes(phase) if phase is not None else []
+    for other in snapshot.phases:
+        if other is not phase:
+            lines += unverified_closes(other, approvals_only=True)
+    for line in lines:
         typer.echo(f"  {line}")
 
 

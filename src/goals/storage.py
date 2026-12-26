@@ -4,6 +4,7 @@ import json
 import os
 import time
 import types
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -47,6 +48,21 @@ from goals.models import (
 
 class GoalsError(RuntimeError):
     """Base error for user-facing Goals failures."""
+
+
+#: Env vars through which a host tells the agent's shell its session id.
+HOST_SESSION_ENV_VARS = ("CLAUDE_CODE_SESSION_ID",)
+#: What Claude Code sets in its sessions' shells: the session's id and `CLAUDECODE`.
+AGENT_SHELL_ENV = (*HOST_SESSION_ENV_VARS, "CLAUDECODE")
+
+
+def host_stamp() -> str:
+    """The agent session this process runs in: its id, "agent" when only marked, or ""."""
+    for name in HOST_SESSION_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return "agent" if any(os.environ.get(name) for name in AGENT_SHELL_ENV) else ""
 
 
 _KNOWN_EVENT_TYPES = {member.value for member in EventType}
@@ -226,11 +242,19 @@ class EventStore:
                 ) from exc
         return events
 
-    def append(self, event: Event) -> None:
+    def append(
+        self, event: Event, *, guard: Callable[[list[Event]], None] | None = None
+    ) -> None:
+        """Add one event. ``guard`` is called with the log as it is, under the same lock as
+        the write, and raises to refuse: what it checked still holds when the event lands."""
         with lock_file(self.events_path):
             events = self.read_events()
             if any(existing.event_id == event.event_id for existing in events):
                 return
+            if guard is not None:
+                guard(events)
+            if not event.host_session:
+                event = event.model_copy(update={"host_session": host_stamp()})
             event = _with_causality(events, event)
             snapshot = derive_snapshot(events + [event])
             # Keep every existing line byte-for-byte. Re-serializing parsed events
