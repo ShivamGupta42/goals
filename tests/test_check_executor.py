@@ -407,6 +407,30 @@ def test_a_form_only_bash_reads_counts_as_unreadable(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
+        # a backslash-newline that joins a sign to what bash then reads as one form
+        "$\\\n'git' push",
+        "cat <\\\n(git push)",
+        "ls &\\\n>/dev/null",
+        # bash forms in a here-document body a shell runs
+        *(f"cat <<'EOF' | bash\n{form}\nEOF" for form in BASH_FORMS),
+        "cat <<EOF | sh\ncoproc git push\nEOF",
+        # command words bash reads otherwise, and a function that hides its body
+        "function f { git push; }; f",
+        "f() { git push; }; f",
+        "f () { git push; }; f",
+        "f() ( git push ); f",
+        "builtin command git push",
+        "select x in a; do git push; done",
+    ],
+)
+def test_more_forms_only_bash_reads_count_as_unreadable(command: str) -> None:
+    with pytest.raises(ValueError):
+        runtime._refused_prefix(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "git rev-parse @{u}",
         "{ ls; }",
         "find . -exec ls {} \\;",
@@ -414,6 +438,8 @@ def test_a_form_only_bash_reads_counts_as_unreadable(command: str) -> None:
         "ls 2>&1 >/dev/null",
         "case x in x) ls ;; esac",
         "test -f a || test -f b",
+        "ls | \\\n  grep x",
+        "cat <<'EOF' | sh\nls && env A=1 true\nEOF",
     ],
 )
 def test_a_form_both_shells_read_alike_is_still_judged(command: str) -> None:

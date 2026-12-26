@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -726,7 +727,21 @@ _UV_VALUES = set(
 
 
 class _BodyLine(str):
-    """A line of a here-document: a command only if a shell reads the body."""
+    """A line of a here-document: a command only if a shell reads the body. ``source`` is
+    the body as written, quotes and all, for ``_BASH_FORM``."""
+
+    source = ""
+
+
+#: What bash reads otherwise than sh, found anywhere in a here-document body a shell runs.
+#: Quotes are not followed there, so this errs toward refusing.
+_BASH_FORM = re.compile(
+    r"""\$['"]|[<>]\(|\|&|&>|;;?&|[$<>&|;]\\\n|\{[^\s{}]*(?:,|\.\.)[^\s{}]*\}"""
+    r"""|(?:^|[;&|(]\s*)(?:coproc|\[\[|function|builtin|select)(?=\s)|\w\s*\(\s*\)""",
+    re.MULTILINE,
+)
+#: Command words bash reads otherwise than sh, or that hide the command they run.
+_BASH_WORDS = {"coproc", "[[", "function", "builtin", "select"}
 
 
 def _commands_in(
@@ -764,6 +779,10 @@ def _commands_in(
             at = close
         elif two in ("$'", '$"') and not quoted and not in_quotes and end != "<<":
             raise ValueError(f"bash reads {two}...' otherwise than sh")
+        elif text.startswith("\\\n", at + 1) and (
+            char == "$" or (char in "<>&|;" and not quoted and not in_quotes and end != "<<")
+        ):
+            raise ValueError(f"a backslash-newline after {char} joins it to what follows")
         elif two == "$(":
             inner, at = _commands_in(text, at + 2, ")")
             commands += inner
@@ -932,7 +951,10 @@ def _in_here_document(
     commands: list[str] = []
     for version in {body, joined}:
         plain = re.sub(r"""['"\\]""", "_", version)  # no quotes: `"git` is not `git`
-        commands += map(_BodyLine, re.split(r"[;\n]|(?<![<>])[&|]", plain))
+        for piece in re.split(r"[;\n]|(?<![<>])[&|]", plain):
+            line = _BodyLine(piece)
+            line.source = version
+            commands.append(line)
     words = _plain_command(_words(command))
     if words and words[0] in _SHELLS and _inline_script(words) is None:
         script = body if literal else re.sub(r"\\([\\$`])", r"\1", body)
@@ -1028,10 +1050,15 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
     pieces = _commands_in(command)[0]
     judged = [_plain_command(_words(p)) for p in pieces if not isinstance(p, _BodyLine)]
     if shell_around or any(w and w[0] in _SHELLS | {"eval", "source", "."} for w in judged):
+        bodies = {p.source for p in pieces if isinstance(p, _BodyLine)}
+        if any(_BASH_FORM.search(body) for body in bodies):
+            raise ValueError("a here-document a shell runs holds what bash reads otherwise")
         judged += [_plain_command(_words(p)) for p in pieces if isinstance(p, _BodyLine)]
     for words in judged:
-        if words[:1] in (["coproc"], ["[["]):
-            raise ValueError(f"{words[0]} is bash's, and this screen reads sh")
+        if words[:1] and words[0] in _BASH_WORDS:
+            raise ValueError(f"{words[0]} is read otherwise by bash than by this screen")
+        if words[1:2] == ["()"] or words[1:3] == ["(", ")"]:
+            raise ValueError("a function definition hides the commands it runs")
         script = _inline_script(words) if words and words[0] in _SHELLS else None
         refused = _refused_prefix(script, shell_around=True) if script else None
         if refused:
