@@ -81,21 +81,28 @@ def checkpoint_is_asked(checkpoint: PhaseCheckpoint) -> bool:
     return checkpoint.needs_user or checkpoint.status == CheckpointStatus.NEEDS_USER
 
 
+def asked_time(checkpoint: PhaseCheckpoint) -> str:
+    """When an asked checkpoint was last put to the user (``updated_at`` for checkpoints
+    recorded before ``asked_at``)."""
+    return checkpoint.asked_at or checkpoint.updated_at
+
+
 def replies_since_asked(
     snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint | None
 ) -> list[UserMessage]:
     """User messages recorded after this checkpoint was last put to the user.
 
     A checkpoint counts as asked only while it is open and put to the user;
-    ``asked_at`` is the moment it was (re)asked (``updated_at`` for checkpoints
-    recorded before that field). If the asking host session is known, only its
+    `asked_time` is the moment it was (re)asked. A reply must be recorded after that
+    moment and also come after the ask in the log (``messages_before_ask``): whoever
+    writes a reply can choose its time. If the asking host session is known, only its
     replies count. A reply already cited by another checkpoint doesn't count:
     one answer closes one question. Neither does an automatic notice an older
     Goals stored as if the user had typed it.
     """
     if checkpoint is None or not checkpoint_is_asked(checkpoint):
         return []
-    asked_at = checkpoint.asked_at or checkpoint.updated_at
+    asked_at = asked_time(checkpoint)
     cited = set(snapshot.cited_message_ids) | {
         other.user_message_id
         for phase in snapshot.phases
@@ -104,7 +111,7 @@ def replies_since_asked(
     }
     return [
         m
-        for m in snapshot.user_messages
+        for m in snapshot.user_messages[checkpoint.messages_before_ask :]
         if m.recorded_at > asked_at
         and m.message_id not in cited
         and not is_automatic_notice(m.text)

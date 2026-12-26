@@ -176,6 +176,10 @@ class PhaseCheckpoint(BaseModel):
     # What was put to the user when last asked (its summary then), kept after it
     # closes: a later closing summary is the agent's account, this is the question.
     asked_summary: str = ""
+    # How many user messages the log held when it was last put to the user: those can't
+    # answer it, whatever time they carry. Set on replay from the order of the log, never
+    # saved, so goal.json and the events are unchanged for an older Goals.
+    messages_before_ask: int = Field(default=0, exclude=True)
 
 
 class PhaseProtocol(BaseModel):

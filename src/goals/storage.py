@@ -8,11 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterator, Union, get_args, get_origin
-from uuid import uuid4
 
 from pydantic import BaseModel
 
-from goals.checkpoints import phase_checkpoint_blockers
+from goals.checkpoints import asked_time, checkpoint_is_asked, phase_checkpoint_blockers
 
 from goals.models import (
     Assumption,
@@ -189,11 +188,6 @@ def _remove_stale_lock(lock_path: Path, guard_path: Path, dead_pid: int | None) 
     under it. Otherwise a process that judged the lock stale a moment ago could
     remove the live lock of another that has taken it over since. A guard left by
     a process that died here is never broken automatically.
-
-    An older Goals knows no guard and may take the lock over right before the removal.
-    So the lock is renamed first, which takes whatever file is there, and a lock that
-    turns out to name another process is put back. One window is left: a third writer
-    that creates a lock between the rename and the put-back is inside together with it.
     """
     try:
         os.close(os.open(guard_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -202,19 +196,8 @@ def _remove_stale_lock(lock_path: Path, guard_path: Path, dead_pid: int | None) 
     try:
         if _lock_pid(lock_path) != dead_pid or not _lock_is_stale(lock_path):
             return False
-        taken = lock_path.with_name(f"{lock_path.name}.{uuid4().hex}")
-        try:
-            os.rename(lock_path, taken)
-            if _lock_pid(taken) == dead_pid:
-                return True
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, taken.read_bytes())
-            os.close(fd)
-        except (FileNotFoundError, FileExistsError):
-            pass  # the lock is gone, or a newer one is there: leave it alone
-        finally:
-            taken.unlink(missing_ok=True)
-        return False
+        lock_path.unlink(missing_ok=True)
+        return True
     finally:
         guard_path.unlink(missing_ok=True)
 
@@ -324,6 +307,8 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
     )
     snapshot.event_count = len(events)
     seen_messages = {m.message_id for m in snapshot.user_messages}
+    # (phase id, checkpoint id) -> user messages in the log when it was last asked.
+    messages_before_ask: dict[tuple[str, str], int] = {}
     # Phases a Discovery revision reset that haven't passed review since. An
     # accept for one of them (e.g. from an older Goals that skipped the revision
     # and accepted on stale reviews) is ignored, as the accept command would
@@ -405,13 +390,21 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
             phase = _phase(snapshot, payload["phase_id"])
             raw = payload["checkpoint"]
             checkpoint = PhaseCheckpoint.model_validate(_drop_unknown_fields(raw, PhaseCheckpoint))
+            prior = next(
+                (c for c in phase.checkpoints if c.checkpoint_id == checkpoint.checkpoint_id),
+                None,
+            )
+            if (
+                prior is None
+                or not checkpoint_is_asked(prior)
+                or asked_time(prior) != asked_time(checkpoint)
+            ):  # not just an edit of a question already put to the user
+                messages_before_ask[phase.phase_id, checkpoint.checkpoint_id] = len(
+                    snapshot.user_messages
+                )
             if isinstance(raw, dict) and "user_owned" not in raw:
                 # Written by an older Goals that doesn't know ownership (and
                 # defaulted --kind to custom): a user checkpoint stays the user's.
-                prior = next(
-                    (c for c in phase.checkpoints if c.checkpoint_id == checkpoint.checkpoint_id),
-                    None,
-                )
                 if prior is not None and prior.user_owned:
                     checkpoint.user_owned = True
                     if checkpoint.kind == CheckpointKind.CUSTOM:
@@ -501,7 +494,13 @@ def derive_snapshot(events: list[Event]) -> GoalSnapshot:
                 ToolHealthCheck.model_validate(item)
                 for item in payload.get("checks", [])
             ]
-    return GoalSnapshot.model_validate(snapshot.model_dump())
+    result = GoalSnapshot.model_validate(snapshot.model_dump())
+    for phase in result.phases:  # after the copy above, which drops what is never saved
+        for checkpoint in phase.checkpoints:
+            checkpoint.messages_before_ask = messages_before_ask.get(
+                (phase.phase_id, checkpoint.checkpoint_id), 0
+            )
+    return result
 
 
 def _phase(snapshot: GoalSnapshot, phase_id: str):

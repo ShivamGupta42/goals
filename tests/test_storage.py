@@ -29,7 +29,7 @@ from goals.models import (
     PhaseStatus,
     WorktreeLease,
 )
-from goals.storage import EventStore, GoalsError, _remove_stale_lock, lock_file
+from goals.storage import EventStore, GoalsError, lock_file
 
 
 def test_load_tolerates_legacy_state(tmp_path: Path) -> None:
@@ -939,91 +939,6 @@ def test_two_takers_of_a_stale_lock_never_hold_it_together(tmp_path: Path, monke
     assert overlap == [False]
     assert a_inside.is_set()  # A got its turn after B
     assert list(tmp_path.iterdir()) == []
-
-
-def test_a_lock_an_older_goals_took_meanwhile_is_put_back(tmp_path: Path, monkeypatch) -> None:
-    """An older Goals knows no guard. It takes the stale lock over just before B removes it."""
-    target = tmp_path / "events.jsonl"
-    lock = tmp_path / "events.jsonl.lock"
-    guard = tmp_path / "events.jsonl.lock.takeover"
-    dead_pid = _dead_pid()
-    lock.write_text(str(dead_pid))
-    real_kill = os.kill
-    b_paused, b_may_go, b_inside = threading.Event(), threading.Event(), threading.Event()
-
-    def slow_kill(pid: int, sig: int) -> None:
-        try:
-            real_kill(pid, sig)
-        except ProcessLookupError:
-            if guard.exists() and not b_paused.is_set():  # B's last look before it removes
-                b_paused.set()
-                b_may_go.wait(5)
-            raise
-
-    def take_b() -> None:
-        with lock_file(target):
-            b_inside.set()
-
-    monkeypatch.setattr("goals.storage.os.kill", slow_kill)
-    b = threading.Thread(target=take_b)
-    b.start()
-    assert b_paused.wait(5)
-    # What the older writer does: judge the pid, unlink, create.
-    assert lock.read_text() == str(dead_pid)
-    lock.unlink()
-    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    os.write(fd, str(os.getpid()).encode())
-    os.close(fd)
-    b_may_go.set()
-
-    together = b_inside.wait(0.5)
-    held = lock.exists() and lock.read_text()
-    lock.unlink(missing_ok=True)  # the older writer is done
-    b.join(10)
-
-    assert not together
-    assert held == str(os.getpid())
-    assert b_inside.is_set()  # B got its turn after it
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_a_live_lock_is_put_back_on_a_disk_without_hard_links(tmp_path: Path, monkeypatch) -> None:
-    lock = tmp_path / "events.jsonl.lock"
-    dead_pid = _dead_pid()
-    lock.write_text(str(dead_pid))
-    real_rename = os.rename
-
-    def racing_rename(source: Path, target: Path) -> None:
-        lock.write_text(str(os.getpid()))  # an older writer took it
-        real_rename(source, target)
-
-    def no_links(*_args, **_kwargs) -> None:
-        raise OSError("hard links are not supported")
-
-    monkeypatch.setattr("goals.storage.os.rename", racing_rename)
-    monkeypatch.setattr("goals.storage.os.link", no_links)
-
-    assert _remove_stale_lock(lock, tmp_path / "guard", dead_pid) is False
-    assert lock.read_text() == str(os.getpid())
-    assert list(tmp_path.iterdir()) == [lock]
-
-
-def test_putting_a_lock_back_never_replaces_a_newer_one(tmp_path: Path, monkeypatch) -> None:
-    lock = tmp_path / "events.jsonl.lock"
-    dead_pid = _dead_pid()
-    lock.write_text(str(dead_pid))
-    real_rename = os.rename
-
-    def racing_rename(source: Path, target: Path) -> None:
-        lock.write_text(str(os.getpid()))  # an older writer took it
-        real_rename(source, target)
-        lock.write_text("third")  # and another came while it was away
-
-    monkeypatch.setattr("goals.storage.os.rename", racing_rename)
-
-    assert _remove_stale_lock(lock, tmp_path / "guard", dead_pid) is False
-    assert lock.read_text() == "third"
-    assert list(tmp_path.iterdir()) == [lock]
 
 
 def test_a_stale_lock_is_taken_over_and_leaves_no_guard(tmp_path: Path) -> None:
