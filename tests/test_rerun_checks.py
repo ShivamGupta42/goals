@@ -555,6 +555,97 @@ def test_every_read_only_goals_command_and_option_exists() -> None:
         assert flags | valued <= options, path
 
 
+# --- an accepted phase whose proof is not whole never finishes a goal ------- #
+def test_an_accepted_check_that_failed_since_blocks_the_finish(repo: Path) -> None:
+    _ready_for_final_review(repo, P2=ON_DATA)
+    (repo / "data.csv").write_text("2\n")
+    _fails("phase", "verify", "P2")  # P2 stays accepted with a failed check
+    assert _phase("P2").status == "accepted"
+
+    out = _fails("phase", "review", "P4")
+
+    assert "P2" in out and _ids("P2")[0] in out and "goals phase verify P2" in out
+
+
+def test_an_accepted_phase_verified_again_needs_its_review(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    _ok("phase", "verify", "P2")  # drops P2's review
+
+    out = _fails("phase", "review", "P4")
+
+    assert "goals phase review P2" in out
+    _ok("phase", "review", "P2")
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+
+
+def test_an_accepted_check_that_never_ran_blocks_the_finish(repo: Path) -> None:
+    checks = [
+        {"covers": f"P2.C{n}", "kind": "auto", "command": PLAIN, "verification_id": f"V-{n}"}
+        for n in (1, 2)
+    ]
+    checks.append({"covers": "extra", "kind": "auto", "command": ON_DATA,
+                   "verification_id": "V-never"})
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", "P2", "--file", str(path))
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.PHASE_VERIFIED,
+        payload={"phase_id": "P2", "verifications": [
+            {"verification_id": f"V-{n}", "ran": True, "passed": True, "exit_code": 0}
+            for n in (1, 2)]}))
+    _ok("phase", "review", "P2")
+    _ok("phase", "accept", "P2")
+    for phase_id in ("P1", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+
+    out = _fails("phase", "review", "P4")
+
+    assert "V-never" in out and "was never run" in out
+
+
+# --- the user's yes is about the proof they were asked about ---------------- #
+def _accept_as(repo: Path, phase_id: str, command: str) -> None:
+    """Accept a phase whose check ids stay the same from one recording to the next."""
+    checks = [
+        {"covers": f"{phase_id}.C{n}", "kind": "auto", "command": command,
+         "verification_id": f"V-{phase_id}-{n}"}
+        for n in range(1, CRITERIA[phase_id] + 1)
+    ]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", phase_id, "--file", str(path))
+    _ok("phase", "verify", phase_id)
+    _ok("phase", "review", phase_id)
+    _ok("phase", "accept", phase_id)
+
+
+@pytest.mark.parametrize("command", [f"{PLAIN} && test -d .", PLAIN])
+def test_a_yes_does_not_carry_over_to_new_proof_under_old_ids(
+    repo: Path, monkeypatch, command: str
+) -> None:
+    for phase_id in ("P1", "P2"):
+        _accept(repo, phase_id)
+    _accept_as(repo, "P3", PLAIN)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+    _fails("phase", "review", "P4")
+    _ask_to_skip()
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed", "--unverified")
+    _ok("phase", "review", "P4")
+    monkeypatch.delenv("GOALS_RERUN_CAP_SECONDS")
+    _accept_as(repo, "P3", command)  # the same ids: another command, or the same run again
+    monkeypatch.setenv("GOALS_RERUN_CAP_SECONDS", "0")
+
+    out = _fails("phase", "review", "P4")
+
+    (finding,) = [line for line in out.splitlines() if "can't finish on them" in line]
+    assert "P3/V-P3-1" in finding and "P2/" not in finding
+
+
 def test_check_reruns_only_when_asked(repo: Path) -> None:
     _ready_for_final_review(repo, P2=f"echo x >> runs.log && {ON_DATA}")
     runs = (repo / "runs.log").read_text()
