@@ -80,6 +80,25 @@ Step by step:
 Recording new evidence or running the checks again both empty the phase's list
 of reviews, so a pass can never ride on older proof.
 
+**One executor.** Every command Goals runs goes through `run_check` and
+`_run_check` in `src/goals/runtime.py`: a phase's checks at verify, the goal's
+preconditions, and the rerun of recorded checks. So all three are held to the same
+rules: in an unattended run the deny screen (`check_refusal`) refuses a command
+before it starts (it counts as not run and not passed; a refused recheck is "not
+rechecked"); a timeout stops the command's whole process tree; output that is not
+valid text is decoded with replacements, never a crash. Preconditions alone run
+under `bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
+
+**No checks inside a check.** Every command the executor starts carries
+`GOALS_IN_CHECK=1` in its environment. While it is set (to anything but empty),
+`goals phase verify`, `goals phase review`, `goals phase accept`, `goals finish` and
+`goals check --rerun` refuse at once with a plain message, so a check or
+precondition that calls one of them cannot start the checks again inside
+themselves. Other `goals` commands, a plain `goals check` among them, still run.
+The mark only stops accidental recursion: a command can clear it. What keeps the
+goal's records right is the locks (one accept and one rerun at a time per goal) and
+the guarded writes, which refuse a result whose evidence changed meanwhile.
+
 ## Run again before the goal finishes
 
 A declared input catches a change only when the agent named the file. So before a

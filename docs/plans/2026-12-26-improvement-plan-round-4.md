@@ -136,6 +136,11 @@ Known gaps after the merge with `main` (PR #93) and the second review of #92:
   until the cap is raised (`GOALS_RERUN_CAP_SECONDS` can only raise it).
 - **Preconditions need bash.** Without `bash` on PATH none runs, and the review, the finishing accept and
   `goals finish` stop with an error.
+- **The budget count starts late.** Since the G7 fix a session's tokens count from the first stop that sees the
+  budget, so what the session spent in its first turn on the goal before that stop never counts. The budget only
+  warns, so this can delay a warning, never block or release anything.
+- **`GOALS_IN_CHECK` is a mark, not a lock.** A check can clear it and call `goals phase verify` or accept; the
+  accept and rerun locks and the guarded writes are what keep the records right.
 - **Review P2 findings not fixed here:** any reply closes a rule-lifting approval, "no" included (P2 1);
   `goals finish` on a complete goal reruns the checks and can reopen phases, which the help does not say
   (P2 2); the budget warning goes to a session that never touched the goal and misses one that did (P2 4);

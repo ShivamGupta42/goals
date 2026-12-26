@@ -138,7 +138,8 @@ def test_an_unattended_precondition_with_curl_is_refused_and_never_runs(
 
     assert not (repo / "ran.flag").exists()
     assert "cannot decide here: is the source online?" in out
-    assert "an unattended run refused it" in out
+    assert "an unattended run refuses it" in out and "in a watched session" in out
+    assert "gave no exit code" not in out
     result = _phase("P2").precondition_results[0]
     assert (result.passed, result.exit_code) == (False, None)
     # The refusal is the output: only its hash is kept, never the text or the command.
@@ -147,6 +148,23 @@ def test_an_unattended_precondition_with_curl_is_refused_and_never_runs(
     assert result.output_sha256 == runtime.text_sha256(
         "refused: curl is not allowed in an unattended run"
     )
+
+
+def test_an_unattended_finish_names_a_refused_precondition(repo: Path, monkeypatch) -> None:
+    _precondition("test -f README.md || curl --version", "is the source online?")
+    for phase_id in ("P1", "P2", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
+    _ok("phase", "review", "P4")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "would finish the goal" in out and "is the source online?" in out
+    assert "an unattended run refuses it" in out
+    assert "Finish the goal in a watched session" in out
+    assert "gave no exit code" not in out
 
 
 def test_an_unattended_rerun_of_a_recorded_git_push_is_refused(repo: Path, monkeypatch) -> None:
@@ -307,8 +325,9 @@ def test_a_rerun_event_holds_no_output_or_command_text(repo: Path) -> None:
         ["phase", "review", "P1"],
         ["phase", "accept", "P1"],
         ["finish"],
+        ["check", "--rerun"],
     ],
-    ids=["verify", "review", "accept", "finish"],
+    ids=["verify", "review", "accept", "finish", "check-rerun"],
 )
 def test_a_command_that_runs_checks_refuses_inside_a_check(
     repo: Path, monkeypatch, args: list[str]
@@ -322,6 +341,13 @@ def test_a_command_that_runs_checks_refuses_inside_a_check(
     assert result.exit_code == 1, result.output
     assert "inside a check or precondition" in result.output
     assert len(EventStore(active_goal_dir(repo)).read_events()) == before
+
+
+def test_a_plain_check_still_runs_inside_a_check(repo: Path, monkeypatch) -> None:
+    # Recorded checks often read the goal with `goals check`: only --rerun runs commands.
+    monkeypatch.setenv(IN_CHECK_ENV, "1")
+
+    _ok("check")
 
 
 def test_every_command_the_executor_starts_carries_the_marker(repo: Path) -> None:
@@ -516,7 +542,7 @@ def test_unattended_a_bash_form_is_refused_as_a_precondition(
 
     out = _fails("phase", "review", "P2")
 
-    assert "cannot decide here" in out and "an unattended run refused it" in out
+    assert "cannot decide here" in out and "an unattended run refuses it" in out
     assert not (repo / "ran.flag").exists()
 
 

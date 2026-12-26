@@ -169,6 +169,8 @@ def check_workflow(
 ) -> WorkflowCheck:
     """``finishing`` (with ``rerun``): the goal's preconditions run again too, as where
     the goal finishes, and one that fails stands against it."""
+    if rerun:
+        refuse_inside_a_check("goals check --rerun")
     claim_worktree(cwd)
     ran = None
     if rerun:

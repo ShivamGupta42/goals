@@ -60,12 +60,15 @@ def goal_findings(
     checked: Sequence[PreconditionResult],
     *,
     in_run: bool = False,
+    finishing: bool = False,
 ) -> list[GateFinding]:
     """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
 
     ``checked`` holds the precondition results to judge: the ones just run for a review,
     or the ones recorded on the phase for an accept. ``in_run`` means a step of a live
     `goals run` (see ``goals.runtime.in_a_run``), whose caps stand in for the budget.
+    ``finishing`` words a precondition the unattended run refused for where the goal
+    finishes.
     """
     if not goal_rules_apply(snapshot, phase_id):
         return []
@@ -113,11 +116,14 @@ def goal_findings(
             why = f"has not passed in {phase_id}"
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
-        else:
+        elif _refused_here(precondition.command):
+            step = "Finish the goal" if finishing else "Run this step"
             why = (
-                "gave no exit code: it timed out or could not start, or an unattended run "
-                "refused it"
+                f"was not run, because an unattended run refuses it. {step} in a watched "
+                "session, where it may run"
             )
+        else:
+            why = "gave no exit code: it timed out or could not start"
         findings.append(
             GateFinding(
                 fact_type=GateFactType.PRECONDITION_FAILED,
@@ -140,9 +146,18 @@ def precondition_findings(snapshot: GoalSnapshot) -> list[GateFinding]:
     last = snapshot.phases[-1]
     return [
         finding
-        for finding in goal_findings(snapshot, last.phase_id, last.precondition_results)
+        for finding in goal_findings(
+            snapshot, last.phase_id, last.precondition_results, finishing=True
+        )
         if finding.fact_type == GateFactType.PRECONDITION_FAILED
     ]
+
+
+def _refused_here(command: str) -> bool:
+    """Whether this (unattended) run refuses the command: such a result is a refusal."""
+    from goals.runtime import check_refusal  # it imports this module
+
+    return bool(check_refusal(command))
 
 
 def goal_notes(snapshot: GoalSnapshot) -> list[str]:
