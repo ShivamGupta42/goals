@@ -1045,6 +1045,8 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
 
     from goals import run_command  # it imports this module
 
+    if "\\\n" in command:  # also in a script a shell is given, once it is dequoted
+        raise ValueError("a backslash-newline joins lines")
     rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
     prefixes = [rule[1] for rule in rules if rule]
     pieces = _commands_in(command)[0]

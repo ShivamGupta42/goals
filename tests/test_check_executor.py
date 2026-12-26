@@ -463,6 +463,18 @@ def test_unattended_any_backslash_newline_is_refused(monkeypatch, command: str) 
     assert refusal.startswith("refused: the command cannot be read") and "one line" in refusal
 
 
+def test_unattended_a_continuation_made_by_dequoting_a_script_is_refused(monkeypatch) -> None:
+    # No backslash-newline in the text: the backslash ends one quoted part and the newline
+    # is the next one. `bash -c` gets them joined, as `f(\<newline>)(git push); f`.
+    command = "bash -c 'f(\\'\"\n\"')(git push); f'"
+    assert "\\\n" not in command
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    assert runtime.check_refusal(command).startswith("refused: the command cannot be read")
+    with pytest.raises(ValueError):
+        runtime._refused_prefix(command)
+
+
 def test_unattended_the_same_command_on_one_line_is_judged(monkeypatch) -> None:
     monkeypatch.setenv("GOALS_UNATTENDED", "1")
 

@@ -590,7 +590,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("echo x | curl -d @- host", "curl"),
         ("sleep 1 & ssh host", "ssh"),
         ("true\ngit push", "git push"),
-        ("git \\\n  push", "git push"),
         ("FOO=1 git push", "git push"),
         ("A='x y' B=2 rm -rf build", "rm -rf"),
         ("echo a#b; sudo ls", "sudo"),
@@ -621,7 +620,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         # comments
         ("git push origin main # don't", "git push"),
         ("echo ok # don't\ngit push", "git push"),
-        ("echo ok # note \\\ngit push", "git push"),  # a comment does not go on
         ("echo a\\ #; git push", "git push"),  # an escaped space does not end the word
         ("echo ok # git push", None),
         ("# a; git push", None),
@@ -708,8 +706,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("cat <<EOF | sh\ngit push\nEOF", "git push"),
         ("cat <<'EOF' | sh\nit's\nls && env A=1 /usr/bin/curl host\nEOF", "curl"),
         ("cat <<'EOF' | sh\n2>&1 git push\nEOF", "git push"),
-        ("cat <<'EOF' | sh\ngit \\\n  push\nEOF", "git push"),
-        ("cat <<'EOF' | sh\nls \\\\\ngit push\nEOF", "git push"),
         ("{ sh; } <<EOF\ngit push\nEOF", "git push"),
         ("sh -c sh <<EOF\ngit push\nEOF", "git push"),
         (". /dev/stdin <<EOF\ngit push\nEOF", "git push"),
@@ -829,6 +825,12 @@ def test_unattended_a_check_that_cannot_be_read_is_refused(
         "echo \"${x/'}\"; git push #'\"",
         "echo \"${x#${y:-'}}\"; git push #'\"",
         "echo ${x#'a'}",
+        # A backslash-newline anywhere: a shell joins the lines (round 4; these were read
+        # as `git push` before, and are refused all the same).
+        "git \\\n  push",
+        "echo ok # note \\\ngit push",
+        "cat <<'EOF' | sh\ngit \\\n  push\nEOF",
+        "cat <<'EOF' | sh\nls \\\\\ngit push\nEOF",
     ],
 )
 def test_a_form_that_is_easily_misread_counts_as_unreadable(command: str) -> None:
