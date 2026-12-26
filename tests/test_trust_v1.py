@@ -30,6 +30,7 @@ from goals.phase_workflows import record_phase_evidence
 from goals.runtime import (
     _goal_updated_at,
     _refused_prefix,
+    _stop_tree,
     append_event,
     create_goal,
     default_phases,
@@ -485,6 +486,32 @@ def test_an_interrupted_check_leaves_no_process(tmp_path: Path, monkeypatch) -> 
         _kill_all(_pids(tmp_path))
 
 
+@posix_only
+@pytest.mark.parametrize("gone_after", [0.4, 60])
+def test_the_wait_counts_a_process_it_may_not_signal_as_still_there(
+    monkeypatch, gone_after: float
+) -> None:
+    other = 2**31 - 2
+    started = time.monotonic()
+    real_kill = os.kill
+
+    def kill(pid: int, number: int) -> None:
+        if pid != other:
+            real_kill(pid, number)
+        elif time.monotonic() - started < gone_after:
+            raise PermissionError
+        else:
+            raise ProcessLookupError
+
+    monkeypatch.setattr("goals.runtime.os.kill", kill)
+    monkeypatch.setattr("goals.runtime._process_tree", lambda root: [root, other])
+    with subprocess.Popen(["sleep", "60"]) as proc:
+        _stop_tree(proc)
+
+    waited = time.monotonic() - started
+    assert min(gone_after, 2) <= waited < min(gone_after, 2) + 1
+
+
 def test_a_finished_check_records_its_exit_code_and_the_end_of_its_output(tmp_path: Path) -> None:
     (tmp_path / "talk.py").write_text(
         "import sys\nprint('o' * 700)\nprint('e' * 10, file=sys.stderr)\nsys.exit(3)\n"
@@ -579,7 +606,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("for x in a b; do (ssh $x); done", "ssh"),
         ("git pushx", None),
         ('echo "git push"', None),
-        ("/usr/bin/curl host", None),
         ("echo 'a; git push'", None),
         ("grep ';' curl", None),
         ("find . -exec ls {} \\; curl", None),
@@ -615,6 +641,59 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("echo \\`git push\\`", None),
         ('echo "$(echo "git push")"', None),
         ("$(ls) git push", None),
+        # parameter expansion
+        ("echo ${x:- #}; git push", "git push"),
+        ("echo ${x:-$(git push)}", "git push"),
+        ("echo ${x:-`git push`}", "git push"),
+        ("echo ${x:-${y:- #}}; git push", "git push"),
+        ("echo \"${x:-'}\"; git push #'", "git push"),  # in double quotes, ' is only text
+        ("echo ${x:-'}'}; git push", "git push"),
+        ("echo ${x:-a}", None),
+        ("echo ${#x}", None),
+        ("echo ${x:-a; git push}", None),
+        # a wrapper before the command
+        ("time git push", "git push"),
+        ("time -p git push", "git push"),
+        ("command curl host", "curl"),
+        ("exec -a name gh pr list", "gh"),
+        ("nohup git push", "git push"),
+        ("nice -n 5 git push", "git push"),
+        ("env A=1 git push", "git push"),
+        ("env -i -u HOME A=1 nice time git push", "git push"),
+        ("command -v curl", None),  # only asks where it is
+        ("time pytest -k curl", None),
+        ("env", None),
+        # a redirect before it
+        (">log git push", "git push"),
+        ("2>&1 git push", "git push"),
+        ("2>/dev/null <in git push", "git push"),
+        ("ls 2>&1 & git push", "git push"),
+        ("echo \\>& git push", "git push"),  # an escaped > is text, so the & cuts
+        ("pytest -q >curl 2>&1", None),
+        # git's own options
+        ("git --no-pager push", "git push"),
+        ("git -c a.b=c --git-dir=x --work-tree=y -C z push", "git push"),
+        ("git --git-dir x push", "git push"),
+        ("git --no-pager log push", None),
+        # a path to the program
+        ("/usr/bin/curl host", "curl"),
+        ("/bin/rm -rf build", "rm -rf"),
+        ("ls /usr/bin/curl", None),
+        # a shell given its text
+        ("sh -c 'git push'", "git push"),
+        ("/bin/bash -o pipefail -ec 'ls | (gh pr list)'", "gh"),
+        ("zsh -c \"dash -c 'curl host'\"", "curl"),
+        ("sh -c 'ls' curl", None),
+        ("sh curl", None),
+        # uv run
+        ("uv run goals run", "goals run"),
+        ("uv run -q --with x -- goals run", "goals run"),
+        ("uv --directory d run goals run", "goals run"),
+        ("uv run goals check", None),
+        ("uv run pytest -k curl", None),
+        # The push would never run here. It is refused all the same: the screen refuses a
+        # check that holds a refused command anywhere, and does not work out what will run.
+        ("if true; then test -f README.md; else git push; fi", "git push"),
     ],
 )
 def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> None:
@@ -622,7 +701,7 @@ def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> 
 
 
 @pytest.mark.parametrize(
-    "command", ["echo 'open", 'echo "open', "echo $(ls", "echo `ls", "ls \\", "$(" * 5000]
+    "command", ["echo 'open", 'echo "open', "echo $(ls", "echo `ls", "ls \\", "$(" * 5000, "echo ${x", "sh -c \"echo 'a\""]
 )
 def test_unattended_a_check_that_cannot_be_read_is_refused(
     tmp_path: Path, monkeypatch, command: str

@@ -504,14 +504,43 @@ class _CheckRefused(Exception):
 
 #: What a shell takes before a command, besides ``(``.
 _BEFORE_A_COMMAND = {"{", "!", "if", "then", "else", "elif", "do", "while", "until"}
+#: Programs that only run the command after them, each with its options that take a value
+#: as a word of their own.
+_WRAPPERS = {
+    "time": {"-f", "-o"},
+    "command": set(),
+    "exec": {"-a"},
+    "nohup": set(),
+    "nice": {"-n", "--adjustment"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-P", "-S"},
+}
+_SHELLS = {"sh", "bash", "zsh", "dash"}
+#: The same options of a shell, of ``git`` and of ``uv run`` (from its help).
+_SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
+_GIT_VALUES = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+_UV_VALUES = set(
+    "--extra --no-extra --group --no-group --only-group --no-editable-package --env-file -w "
+    "--with --with-editable --with-requirements --package --python-platform --index "
+    "--default-index -i --index-url --extra-index-url -f --find-links --index-strategy "
+    "--keyring-provider -P --upgrade-package --upgrade-group --resolution --prerelease "
+    "--prerelease-package --fork-strategy --exclude-newer --exclude-newer-package "
+    "--no-sources-package --reinstall-package --link-mode -C --config-setting "
+    "--config-settings-package --no-build-isolation-package --no-build-package "
+    "--no-binary-package --cache-dir --refresh-package -p --python --color --tls-ca-store "
+    "--allow-insecure-host --directory --project --config-file".split()
+)
 
 
-def _commands_in(text: str, at: int = 0, end: str = "") -> tuple[list[str], int]:
+def _commands_in(
+    text: str, at: int = 0, end: str = "", in_quotes: bool = False
+) -> tuple[list[str], int]:
     """The commands in a shell text, as typed, and where the reading stopped.
 
     Cut at ``;``, ``&``, ``|`` and new lines outside quotes. Comments are left out. The
     body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
-    listed too. ValueError for a quote or a substitution that is never closed.
+    listed too. A ``${...}`` is part of its word: only quotes and substitutions count in
+    it, and with ``in_quotes`` (it stands in double quotes) a single quote does not.
+    ValueError for a quote, a substitution or a ``${`` that is never closed.
     """
     import re
 
@@ -527,7 +556,7 @@ def _commands_in(text: str, at: int = 0, end: str = "") -> tuple[list[str], int]
         elif char == "\\":
             command += two
             at += 2
-        elif char == "'" and not quoted:
+        elif char == "'" and not quoted and not in_quotes:
             close = text.index("'", at + 1) + 1
             command += text[at:close]
             at = close
@@ -535,16 +564,26 @@ def _commands_in(text: str, at: int = 0, end: str = "") -> tuple[list[str], int]
             inner, at = _commands_in(text, at + 2, ")")
             commands += inner
             command += "$"  # stands for its output
+        elif two == "${":
+            inner, at = _commands_in(text, at + 2, "}", quoted or in_quotes)
+            commands += inner[:-1]  # the last one is the text of the ${...} itself
+            command += "$"
         elif char == "`":
             body = re.compile(r"`((?:\\.|[^`\\])*)`", re.DOTALL).match(text, at)
             if body is None:
                 raise ValueError("a backtick is not closed")
-            escaped = r'\\([\\$`"])' if quoted else r"\\([\\$`])"
+            escaped = r'\\([\\$`"])' if quoted or in_quotes else r"\\([\\$`])"
             commands += _commands_in(re.sub(escaped, r"\1", body[1]))[0]
             command += "$"
             at = body.end()
         elif char == '"' or quoted:
             quoted ^= char == '"'
+            command += char
+            at += 1
+        elif end == "}" and char != end:
+            command += char
+            at += 1
+        elif char == "&" and re.search(r"(?<!\\)[<>]$", command):  # `2>&1` does not cut
             command += char
             at += 1
         elif char == "#" and could_start:
@@ -565,11 +604,56 @@ def _commands_in(text: str, at: int = 0, end: str = "") -> tuple[list[str], int]
     return [*commands, command], at
 
 
-def _refused_prefix(command: str) -> str | None:
-    """The refused command (``DENIED_TOOLS``) the check holds, typed plainly, or None.
+def _after_options(words: list[str], values: set[str]) -> list[str]:
+    """The words after the leading options; those in ``values`` take the next word too."""
+    at = 0
+    while at < len(words) and words[at].startswith(("-", "+")):
+        if words[at] == "--":
+            return words[at + 1 :]
+        at += 2 if words[at] in values else 1
+    return words[at:]
 
-    As narrow as the session's own deny rules: an absolute path, ``sh -c`` or a script
-    gets past it. ValueError (or RecursionError) when the command cannot be read.
+
+def _plain_command(words: list[str]) -> list[str]:
+    """The command itself: no redirects, nothing before the program, no path to it."""
+    import re
+
+    plain: list[str] = []
+    rest = iter(words)
+    for word in rest:
+        if word and set(word) <= {"<", ">"}:
+            if plain and plain[-1].isdigit():  # the 2 of `2>log`
+                plain.pop()
+            if next(rest, "") == "&":  # `>& log`
+                next(rest, "")
+        else:
+            plain.append(word)
+    while plain:
+        first, after = plain[0], plain[1:]
+        name = first.rsplit("/", 1)[-1]
+        if first in _BEFORE_A_COMMAND or not first.strip("("):
+            plain = after
+        elif re.match(r"[A-Za-z_]\w*=", first):
+            plain = [] if after[:1] == ["("] else after  # `tools=(curl wget)` is a list
+        elif name == "command" and after[:1] in (["-v"], ["-V"]):
+            return []  # only asks where a program is
+        elif name in _WRAPPERS:
+            plain = _after_options(after, _WRAPPERS[name])
+        elif name == "uv" and _after_options(after, _UV_VALUES)[:1] == ["run"]:
+            plain = _after_options(_after_options(after, _UV_VALUES)[1:], _UV_VALUES)
+        elif name == "git":
+            return [name, *_after_options(after, _GIT_VALUES)]
+        else:
+            return [name, *after]
+    return []
+
+
+def _refused_prefix(command: str) -> str | None:
+    """The refused command (``DENIED_TOOLS``) the check holds, or None.
+
+    It looks through what plainly stands around a command (see ``_plain_command`` and
+    ``sh -c``), not into a script, ``python -c`` or ``eval``. ValueError (or
+    RecursionError) when the command cannot be read.
     """
     import re
     import shlex
@@ -581,13 +665,14 @@ def _refused_prefix(command: str) -> str | None:
     for piece in _commands_in(command)[0]:
         lexer = shlex.shlex(piece, posix=True, punctuation_chars="<>()")  # these end a word
         lexer.whitespace_split, lexer.commenters = True, ""
-        words = list(lexer)
-        while words and (words[0] in _BEFORE_A_COMMAND or not words[0].strip("(")):
-            words.pop(0)
-        while words and re.match(r"[A-Za-z_]\w*=", words[0]):
-            words.pop(0)
-        while words[:1] == ["git"] and words[1:2] == ["-C"]:
-            del words[1:3]  # `git -C <folder> push` is `git push`, whatever the folder
+        words = _plain_command(list(lexer))
+        if words and words[0] in _SHELLS:
+            text = _after_options(words[1:], _SHELL_VALUES)
+            options = words[1 : len(words) - len(text)]
+            if text and any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", o) for o in options):
+                refused = _refused_prefix(text[0])
+                if refused:
+                    return refused
         for prefix in prefixes:
             if words[: len(prefix.split())] == prefix.split():
                 return prefix
@@ -663,11 +748,14 @@ def _stop_tree(proc) -> None:
 
 
 def _signal(pid: int, number: int) -> bool:
-    """Send a signal; False when the process has ended or may not be signalled."""
+    """Send a signal; False when the process has ended. One that may not be signalled is
+    still there."""
     try:
         os.kill(pid, number)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         return False
+    except PermissionError:
+        pass
     return True
 
 
