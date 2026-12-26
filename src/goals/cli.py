@@ -2279,7 +2279,8 @@ def assess_precondition(
             raise GoalsError(
                 "Goals runs every precondition under bash with pipefail set, so that a pipe "
                 "fails when any part of it fails. A command that names pipefail can only "
-                "weaken that: leave it out."
+                "weaken that, so leave it out. (This guards against an accident; it is not a "
+                "lock.)"
             )
         snapshot = load_active_snapshot(Path.cwd())
         if precondition_id is not None and precondition_id not in {
