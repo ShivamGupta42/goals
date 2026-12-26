@@ -438,6 +438,42 @@ def test_session_ending_of_an_empty_record() -> None:
     }
 
 
+def response(message_id: object, usage: object, kind: str = "assistant") -> dict:
+    return {"type": kind, "message": {"id": message_id, "usage": usage}}
+
+
+def test_tokens_so_far_counts_each_response_once_over_the_four_counters(tmp_path: Path) -> None:
+    usage = {"input_tokens": 2, "output_tokens": 5, "cache_creation_input_tokens": 100,
+             "cache_read_input_tokens": 1000, "cache_creation": {"ephemeral_5m_input_tokens": 100}}
+    records = [INIT, response("a", usage), response("a", usage), response("b", usage),
+               result_record(usage=usage)]
+    log = tmp_path / "session.jsonl"
+    log.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert starter.tokens_so_far(log) == 2 * 1107
+
+
+@pytest.mark.parametrize("text", [
+    "", "not json\n", '{"type": "assistant", "message": {"id": "a", "usage": {"input_tokens": 5',
+    "[1, 2]\n", "[" * 100_000 + "\n",
+    *(json.dumps(record) + "\n" for record in [
+        {"type": "assistant"}, {"type": "assistant", "message": "text"},
+        response("a", None), response("a", "lots"), response("a", {}),
+        response("a", {"input_tokens": -5}), response("a", {"input_tokens": "5"}),
+        response("a", {"input_tokens": True}), response(None, {"input_tokens": 5}),
+        response(["a"], {"input_tokens": 5}), response("a", {"input_tokens": 5}, "user"),
+    ]),
+])
+def test_tokens_so_far_counts_nothing_from_data_it_cannot_use(tmp_path: Path, text: str) -> None:
+    log = tmp_path / "session.jsonl"
+    log.write_text(text)
+    assert starter.tokens_so_far(log) == 0
+
+
+def test_tokens_so_far_of_a_record_that_is_not_there_is_nothing(tmp_path: Path) -> None:
+    assert starter.tokens_so_far(tmp_path / "session.jsonl") == 0
+    assert starter.tokens_so_far(tmp_path) == 0
+
+
 # ---------------------------------------------------------------- the adapter's fields
 
 

@@ -28,14 +28,15 @@ EXIT_STUCK = 4
 EXIT_AGENT_ERROR = 5
 EXIT_STOPPED = 130
 
-#: How a step's session ended. `budget_hit` and `timed_out` mean the step reached
-#: its own allotment or clock; the run's caps then decide what happens next.
+#: How a step's session ended. `budget_hit`, `tokens_hit` and `timed_out` mean the step
+#: reached its own money allotment, token allotment or clock; the run's caps then decide
+#: what happens next.
 #: `stopped` means its session was stopped because you asked the run to stop.
-StepState = Literal["ok", "budget_hit", "timed_out", "stopped",
+StepState = Literal["ok", "budget_hit", "tokens_hit", "timed_out", "stopped",
                     "did_not_start", "plugin_missing", "hooks_missing", "error"]
 #: The only step states after which the run may go on. Any other state but `stopped`,
 #: named in AGENT_ERRORS or not, is treated as an agent or tool error.
-FINE_STATES = frozenset({"ok", "budget_hit", "timed_out"})
+FINE_STATES = frozenset({"ok", "budget_hit", "tokens_hit", "timed_out"})
 #: Step states that mean the agent tool itself failed, so the run must not go on.
 AGENT_ERRORS = frozenset({"did_not_start", "plugin_missing", "hooks_missing", "error"})
 

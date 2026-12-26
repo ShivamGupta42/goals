@@ -1006,7 +1006,7 @@ def run(
     ),
     max_tokens: Optional[int] = typer.Option(
         None, "--max-tokens", rich_help_panel=_UNATTENDED_PANEL,
-        help="An extra cap on tokens, checked between sessions (needs --max-usd too).",
+        help="An extra cap on tokens, checked while a session runs (needs --max-usd too).",
     ),
     max_hours: Optional[float] = typer.Option(
         None, "--max-hours", rich_help_panel=_UNATTENDED_PANEL,

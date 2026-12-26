@@ -334,6 +334,30 @@ def _tokens(parts: Iterable[object], counters: Sequence[str]) -> int | None:
     return total if found else None
 
 
+def tokens_so_far(log_path: Path) -> int:
+    """The tokens a session's record shows it has used, read while the session runs.
+
+    One API response shows as one or more `assistant` records with the same message id
+    and `usage`: it counts once, over the `USAGE_COUNTERS`. Helper agents' responses
+    count too, as in `modelUsage` at the end. The output count is written before a
+    response is whole, so this runs a little under the final figure. What cannot be used
+    (no file, not JSON, no message id, no counters) counts as 0.
+    """
+    try:
+        records = read_jsonl(log_path)
+    except (OSError, RecursionError):
+        return 0
+    responses: dict[str, int] = {}
+    for record in records:
+        message = record.get("message")
+        if record.get("type") != "assistant" or not isinstance(message, dict):
+            continue
+        response, used = message.get("id"), _tokens([message.get("usage")], USAGE_COUNTERS)
+        if isinstance(response, str) and used is not None:
+            responses[response] = max(responses.get(response, 0), used)
+    return sum(responses.values())
+
+
 def run_session(req: SessionRequest) -> SessionResult:
     """Run one session, saving its record as it goes. Kill its whole process group on timeout.
 
