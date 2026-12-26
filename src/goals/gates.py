@@ -40,6 +40,12 @@ IN_RUN_ENV = "GOALS_IN_RUN"
 UNATTENDED_ENV = "GOALS_UNATTENDED"
 
 
+#: What bash gives a part of a pipe that SIGPIPE killed (128 + 13). A precondition that
+#: exits with it fails: under pipefail the status is the rightmost part that did not exit
+#: 0, so a failing part further left (`false | cat big.csv | head -1`) would hide behind it.
+SIGPIPE_EXIT = 141
+
+
 def unattended_run() -> bool:
     """Whether this run is unattended — the one place that reads the setting."""
     return bool(os.environ.get(UNATTENDED_ENV))
@@ -114,6 +120,12 @@ def goal_findings(
             continue
         if result is None:
             why = f"has not passed in {phase_id}"
+        elif result.exit_code == SIGPIPE_EXIT:
+            why = (
+                f"failed with exit code {SIGPIPE_EXIT}: a later step stopped reading early "
+                "(SIGPIPE), so the pipe failed under pipefail; rewrite it so no step is cut "
+                "short, for example `head -1 big.csv` instead of `cat big.csv | head -1`"
+            )
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
         elif _refused_here(precondition.command):

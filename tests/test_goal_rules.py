@@ -666,20 +666,32 @@ def test_a_pipe_whose_parts_all_pass_still_passes(repo: Path) -> None:
     _ok("phase", "review", "P2")
 
 
-@pytest.mark.parametrize(
-    "command", ["cat big.csv | head -1", "cat big.csv | grep -m 1 a | head -1"]
-)
-def test_a_pipe_cut_short_by_a_later_part_still_passes(repo: Path, command: str) -> None:
-    # `head` stops reading after one line; `cat`, still writing more than a pipe holds,
-    # dies of SIGPIPE (141). Under pipefail that is the pipe's status, yet no part failed.
+def _big(repo: Path) -> None:
     (repo / "big.csv").write_text("a,b\n" * 500_000)  # 2 MB, far past a pipe's buffer
+
+
+@pytest.mark.parametrize("command", ["cat big.csv | head -1", "false | cat big.csv | head -1"])
+def test_a_pipe_cut_short_fails_and_says_how_to_write_it(repo: Path, command: str) -> None:
+    # `head` stops reading after one line, so `cat` dies of SIGPIPE (141), and under pipefail
+    # the pipe fails. Taking 141 as a pass would hide `false` on its left (1, 141, 0).
+    _big(repo)
     _budget()
     _ok("assess", "precondition", command, "--for", "are the figures here?")
     _prove(repo, "P2")
 
-    _ok("phase", "review", "P2")
+    out = _fails("phase", "review", "P2")
 
-    assert [r.passed for r in _phase(repo, "P2").precondition_results] == [True]
+    (line,) = [line for line in out.splitlines() if "cannot decide here" in line]
+    assert "exit code 141" in line and "SIGPIPE" in line and "head -1 big.csv" in line
+
+
+def test_a_precondition_that_cuts_nothing_short_passes(repo: Path) -> None:
+    _big(repo)
+    _budget()
+    _ok("assess", "precondition", "head -1 big.csv", "--for", "are the figures here?")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
 
 
 @pytest.mark.parametrize(
