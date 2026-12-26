@@ -21,6 +21,7 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalSnapshot,
+    GoalStatus,
     Phase,
     PhaseStatus,
     PreconditionResult,
@@ -66,15 +67,15 @@ def goal_findings(
     checked: Sequence[PreconditionResult],
     *,
     in_run: bool = False,
-    finishing: bool = False,
+    finishing: str = "",
 ) -> list[GateFinding]:
     """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
 
     ``checked`` holds the precondition results to judge: the ones just run for a review,
     or the ones recorded on the phase for an accept. ``in_run`` means a step of a live
     `goals run` (see ``goals.runtime.in_a_run``), whose caps stand in for the budget.
-    ``finishing`` words a precondition the unattended run refused for where the goal
-    finishes.
+    ``finishing`` holds the commands that finish the goal, where it finishes: said for a
+    precondition the unattended run refused.
     """
     if not goal_rules_apply(snapshot, phase_id):
         return []
@@ -128,11 +129,14 @@ def goal_findings(
             )
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
-        elif _refused_here(precondition.command):
+        elif _was_refused(result, precondition.command):
             step = "Finish the goal" if finishing else "Run this step"
+            commands = finishing or f"`goals phase review {phase_id}`"
             why = (
                 f"was not run, because an unattended run refuses it. {step} in a watched "
-                "session, where it may run"
+                f"session, where it may run: {commands}"
+                if _refused_here(precondition.command)
+                else "was not run, because an unattended run refused it; this session may run it"
             )
         else:
             why = "gave no exit code: it timed out or could not start"
@@ -149,27 +153,41 @@ def goal_findings(
     return findings
 
 
-def precondition_findings(snapshot: GoalSnapshot) -> list[GateFinding]:
+def precondition_findings(snapshot: GoalSnapshot, accepting: str = "") -> list[GateFinding]:
     """The goal's preconditions that did not pass when last run for its last phase.
 
     Where a goal finishes, they are run again for that phase first (see
     ``goals.runtime.rerun_checks``), so a file deleted after the review is found.
+    ``accepting`` names the phase whose accept would finish the goal, if not the last.
     """
     last = snapshot.phases[-1]
+    phase_id = accepting or last.phase_id
+    # The refused result is on record, so an accept alone is refused: a review runs it again.
+    commands = f"`goals phase review {phase_id}`, then `goals phase accept {phase_id}`"
+    if snapshot.status == GoalStatus.COMPLETE:
+        commands = "`goals finish`"
     return [
         finding
         for finding in goal_findings(
-            snapshot, last.phase_id, last.precondition_results, finishing=True
+            snapshot, last.phase_id, last.precondition_results, finishing=commands
         )
         if finding.fact_type == GateFactType.PRECONDITION_FAILED
     ]
 
 
 def _refused_here(command: str) -> bool:
-    """Whether this (unattended) run refuses the command: such a result is a refusal."""
+    """Whether this (unattended) run refuses the command."""
     from goals.runtime import check_refusal  # it imports this module
 
     return bool(check_refusal(command))
+
+
+def _was_refused(result: PreconditionResult, command: str) -> bool:
+    """Whether the result is an unattended run's refusal, which is then all its output."""
+    from goals.runtime import screen_refusal  # it imports this module
+
+    refusal = screen_refusal(command)
+    return bool(refusal) and result.output_sha256 == text_sha256(refusal)
 
 
 def goal_notes(snapshot: GoalSnapshot) -> list[str]:

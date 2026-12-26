@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -1442,3 +1443,67 @@ def test_a_precondition_that_no_longer_holds_fails_goals_finish(repo: Path) -> N
     out = _fails("finish")
 
     assert "are the sales here?" in out and "`test -f sales.csv` failed" in out
+
+
+def _follow(advice: str) -> list[str]:
+    """Run each `goals ...` command that the advice names after "in a watched session"."""
+    commands = re.findall(r"`goals ([^`]+)`", advice.split("in a watched session", 1)[1])
+    for command in commands:
+        _ok(*command.split())
+    return commands
+
+
+@pytest.mark.parametrize("finishing", ["P4", "P2"])
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_the_advice_for_a_refused_precondition_finishes_the_goal(
+    repo: Path, monkeypatch, finishing: str, attempts: int
+) -> None:
+    _ok("assess", "precondition", REFUSED, "--for", "is the source online?")
+    for phase_id in CRITERIA:
+        _record(repo, phase_id, PLAIN)
+        _ok("phase", "verify", phase_id)
+        _ok("phase", "review", phase_id)
+        if phase_id != finishing:
+            _ok("phase", "accept", phase_id)
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    for _ in range(attempts):
+        advice = _fails("phase", "accept", finishing)
+    assert "an unattended run refuses it" in advice
+    monkeypatch.delenv("GOALS_UNATTENDED")
+
+    assert _follow(advice)
+
+    assert load_active_snapshot(repo).status == "complete"
+
+
+def test_a_watched_accept_says_a_precondition_was_refused_not_timed_out(
+    repo: Path, monkeypatch
+) -> None:
+    _ok("assess", "precondition", REFUSED, "--for", "is the source online?")
+    _ready_for_final_review(repo)
+    _ok("phase", "review", "P4")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    _fails("phase", "accept", "P4")
+    monkeypatch.delenv("GOALS_UNATTENDED")
+
+    out = _fails("phase", "accept", "P4")
+
+    assert "an unattended run refused it" in out
+    assert "timed out" not in out
+    assert "`goals phase review P4` and `goals phase accept P4` again" in out
+    _ok("phase", "review", "P4")
+    _ok("phase", "accept", "P4")
+
+
+def test_the_advice_of_an_unattended_finish_on_a_complete_goal_works(
+    repo: Path, monkeypatch
+) -> None:
+    _ok("assess", "precondition", REFUSED, "--for", "is the source online?")
+    for phase_id in CRITERIA:
+        _accept(repo, phase_id)
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    advice = _fails("finish")
+    monkeypatch.delenv("GOALS_UNATTENDED")
+
+    (line,) = [line for line in advice.splitlines() if "is the source online?" in line]
+    assert _follow(line) == ["finish"]

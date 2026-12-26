@@ -538,7 +538,7 @@ def _refuse_accept(snapshot: GoalSnapshot, phase: Phase) -> None:
         raise GoalsError(
             f"{phase_id} can't be accepted on its last review. "
             + " ".join(finding.message for finding in lacking)
-            + f" Then run `goals phase review {phase_id}` again."
+            + f" Then run `goals phase review {phase_id}` and `goals phase accept {phase_id}` again."
         )
     if unattended_run():
         unconfirmed = unattended_confirmation_blocks(snapshot, phase_id)
@@ -1078,8 +1078,11 @@ def check_refusal(command: str) -> str:
     lines, so it can make one form out of two halves the screen judges apart, and a
     recorded check never needs one (one line works).
     """
-    if not unattended_run():
-        return ""
+    return screen_refusal(command) if unattended_run() else ""
+
+
+def screen_refusal(command: str) -> str:
+    """What ``check_refusal`` says of this command in an unattended run, asked in any run."""
     unreadable = (
         "refused: the command cannot be read, so it cannot be held to the refused list "
         "in an unattended run"
@@ -1774,7 +1777,7 @@ def _refuse_finishing(
         refused=rerun.refused,
         worktree=Path(snapshot.topology.worktree_path),
     )
-    open_findings += precondition_findings(snapshot)
+    open_findings += precondition_findings(snapshot, accepting=phase_id)
     if open_findings:
         raise GoalsError(
             f"{phase_id} can't be accepted: this accept would finish the goal. "
