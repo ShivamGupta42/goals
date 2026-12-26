@@ -32,8 +32,8 @@ def goals_record_refusal(worktree: Path, raw: str) -> str:
     """
     try:
         inside = (worktree / raw).resolve().relative_to(worktree.resolve())
-    except ValueError:
-        return ""  # outside the goal's folder: resolve_input refuses that
+    except (OSError, RuntimeError, ValueError):
+        return ""  # outside the goal's folder, or not readable: resolve_input refuses that
     parts = tuple(part.casefold() for part in inside.parts)
     if parts[:1] == (".agent-workflow",):
         ours = not (len(parts) == 4 and parts[1] == "goals" and parts[3] in AGENT_DOCUMENTS)
@@ -188,19 +188,26 @@ def _has_bare_special(command: str) -> bool:
 
 
 def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
-    """The path inside ``worktree`` that ``raw`` names, or (None, why it can't be hashed)."""
-    candidate = Path(raw)
-    if candidate.is_absolute():
-        return None, "absolute paths are not hashable"
-    resolved = (worktree / candidate).resolve()
+    """The path inside ``worktree`` that ``raw`` names, or (None, why it can't be hashed).
+
+    A path Python cannot look at (no permission, a symlink loop, a name too long, a NUL)
+    "cannot be read": older Pythons raise there where newer ones return False.
+    """
     try:
-        resolved.relative_to(worktree.resolve())
-    except ValueError:
-        return None, "path escapes worktree"
-    if not resolved.exists():
-        return None, "missing"
-    if not resolved.is_file():
-        return None, "not a file"
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            return None, "absolute paths are not hashable"
+        resolved = (worktree / candidate).resolve()
+        try:
+            resolved.relative_to(worktree.resolve())
+        except ValueError:
+            return None, "path escapes worktree"
+        if not resolved.exists():
+            return None, "missing"
+        if not resolved.is_file():
+            return None, "not a file"
+    except (OSError, RuntimeError, ValueError):
+        return None, "cannot be read"
     return resolved, ""
 
 

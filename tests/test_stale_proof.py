@@ -168,6 +168,44 @@ def test_an_input_that_cannot_be_read_is_stale_not_a_crash(repo: Path, monkeypat
     _ok("phase", "verify", "P2")  # records no hash for it, and does not crash
 
 
+def test_a_nul_in_an_input_path_is_an_error_not_a_crash(repo: Path) -> None:
+    _record(repo, _checks())
+
+    result = runner.invoke(app, ["phase", "verify", "P2", "--input", "a\x00b.csv"])
+
+    assert result.exit_code == 1 and not isinstance(result.exception, ValueError)
+    assert "cannot be read" in result.output
+
+
+# What Python 3.12 raises where 3.15 returns False (G8): a folder with no permission, a
+# symlink loop, a name too long. Each is patched in here, so the test holds on any Python.
+_UNREADABLE = {
+    "no permission": ("exists", PermissionError(13, "Permission denied")),
+    "symlink loop": ("resolve", RuntimeError("Symlink loop from 'data.csv'")),
+    "name too long": ("exists", OSError(63, "File name too long")),
+}
+
+
+@pytest.mark.parametrize("method, error", _UNREADABLE.values(), ids=_UNREADABLE.keys())
+def test_an_input_python_cannot_look_at_is_stale_not_a_crash(
+    repo: Path, monkeypatch, method: str, error: Exception
+) -> None:
+    _proven_on_data(repo)
+    real = getattr(Path, method)
+
+    def fails_on_data(self: Path, *args, **kwargs):
+        if self.name == "data.csv":
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, fails_on_data)
+
+    out = _fails("phase", "review", "P2")
+
+    assert "data.csv" in out and "cannot be read" in out
+    assert "cannot be read" in _fails("phase", "verify", "P2", "--input", "data.csv")
+
+
 def test_inputs_are_only_tracked_for_auto_checks(repo: Path) -> None:
     path = repo / "evidence.json"
     check = {"covers": "P2.C1", "kind": "manual", "rationale": "looked", "inputs": ["data.csv"]}
