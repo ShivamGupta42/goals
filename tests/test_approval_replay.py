@@ -76,9 +76,24 @@ CASES = {
     "a reply that answered an earlier question: refused": (
         [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"), ask("P2", "t2"),
          close("P2", "m1")], False),
-    "the first close is final, a second close changes nothing: refused": (
+    "a no never becomes a yes: refused": (
         [kind("research"), ask("P1", "t1"), close("P1"), reply("m1"), close("P1", "m1")],
         False),
+    "a yes followed directly by a waive: refused": (
+        [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"), waive("P1")],
+        False),
+    "a yes followed by a blocked record of the same question: refused": (
+        [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"),
+         _record("P1", CK, status="blocked")], False),
+    "a pending re-ask with a new asked_at supersedes a yes: refused": (
+        [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"),
+         _record("P1", CK, status="pending", asked_at="t5", needs_user=True)], False),
+    "a blocked re-ask with a new asked_at supersedes a yes: refused": (
+        [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"),
+         _record("P1", CK, status="blocked", asked_at="t5")], False),
+    "a second yes after a yes changes nothing: allowed": (
+        [kind("research"), ask("P1", "t1"), reply("m1"), close("P1", "m1"), reply("m2"),
+         close("P1", "m2")], True),
     "a close on another phase than the question's: refused": (
         [kind("research"), ask("P2", "t2"), reply("m1"), close("P1", "m1")], False),
     "an edit of the current question keeps its reply window: allowed": (
@@ -118,3 +133,31 @@ def test_the_not_rechecked_replay_reads_only_its_phase() -> None:
     approval = approval_on_record(events, nr, phase_id="P4")
 
     assert (approval.asked_at, approval.answer, approval.verified) == ("t1", "yes", True)
+
+
+def test_a_re_ask_with_another_status_is_written_as_needs_user(tmp_path, monkeypatch) -> None:
+    """The writer and the replay agree on what a question is: a new asked_at always comes
+    with status needs_user."""
+    import subprocess
+
+    from goals.checkpoint_workflows import record_checkpoint
+    from goals.models import CheckpointKind, CheckpointStatus
+    from goals.runtime import create_goal, load_active_snapshot
+
+    for cmd in (["git", "init", "-q", "-b", "feature"], ["git", "config", "user.email", "t@e.com"],
+                ["git", "config", "user.name", "T"]):  # fmt: skip
+        subprocess.run(cmd, cwd=tmp_path, check=True)
+    (tmp_path / "README.md").write_text("x\n")
+    subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "i"], cwd=tmp_path, check=True)
+    create_goal("answer it", tmp_path, workspace="in_place")
+    asked = "ask-first"  # any user checkpoint: the writer's rule is the same for all
+    record_checkpoint(tmp_path, "P1", asked, kind=CheckpointKind.APPROVAL,
+                      status=CheckpointStatus.NEEDS_USER)  # fmt: skip
+    record_checkpoint(tmp_path, "P1", asked, status=CheckpointStatus.WAIVED, unverified=True)
+
+    record_checkpoint(tmp_path, "P1", asked, status=CheckpointStatus.PENDING, needs_user=True)
+
+    (checkpoint,) = [c for p in load_active_snapshot(tmp_path).phases if p.phase_id == "P1"
+                     for c in p.checkpoints if c.checkpoint_id == asked]  # fmt: skip
+    assert checkpoint.asked_at and checkpoint.status == CheckpointStatus.NEEDS_USER

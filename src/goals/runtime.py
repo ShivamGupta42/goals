@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from goals.checkpoints import phase_checkpoint_blockers
+from goals.checkpoints import asks_the_user, phase_checkpoint_blockers
 from goals.git_ops import (
     DEFAULT_BRANCHES,
     NO_CARRY_OVER,
@@ -1499,7 +1499,7 @@ class Approval:
     consumed: bool = False  # a change of kind already used this yes
 
 
-_CLOSING_STATUSES = {"passed", "waived", "blocked"}
+_DENIALS = {"waived", "blocked"}
 
 
 def approval_on_record(
@@ -1507,16 +1507,17 @@ def approval_on_record(
 ) -> Approval:
     """The one replay of a rule-lifting approval (``change-kind``, ``not-rechecked``).
 
-    In log order. A question is a needs_user record whose (phase, asked_at) was never seen:
-    it becomes the current question with no answer, and every earlier one is superseded
-    for good; for change-kind, so is the current one when the goal becomes research again.
-    A record about a superseded question (an edit, a close, a waiver) is ignored. Passed,
-    waived or blocked is a close, whatever asked_at it carries. Of the current question the
-    first close decides, for good: passed on a user reply recorded after the question first
-    appeared and not used by an earlier yes is yes; passed with ``--unverified`` (never in
-    an unattended run) is a yes that is not verified; any other close is no. Edits change
-    nothing. For change-kind, a relabel to build uses the yes up. ``phase_id`` keeps only
-    that phase's records.
+    In log order. A question is a record that asks the user (``asks_the_user``: not
+    closed, and needs_user or an asked_at) whose (phase, asked_at) was never seen: it
+    becomes the current question with no answer, and every earlier one is superseded for
+    good; for change-kind, so is the current one when the goal becomes research again. A
+    record about a superseded question is ignored. For the current question (same phase,
+    and its asked_at or none) the answer only moves toward no: the first passed record
+    decides while there is no answer, yes only on a user reply recorded after the question
+    first appeared and not used by an earlier yes, or (never in an unattended run) with
+    ``--unverified``, a yes that is not verified; a waived or blocked record makes it no
+    for good. Later passed records and edits change nothing. For change-kind, a relabel to
+    build uses the yes up. ``phase_id`` keeps only that phase's records.
     """
     relabels = checkpoint_id == CHANGE_KIND_CHECKPOINT
     seen: set[tuple[str, str]] = set()
@@ -1545,33 +1546,22 @@ def approval_on_record(
         if checkpoint.get("checkpoint_id") != checkpoint_id or (phase_id and where != phase_id):
             continue
         status, asked_at = str(checkpoint.get("status", "")), checkpoint.get("asked_at") or ""
-        if status in _CLOSING_STATUSES:
-            if (
-                current is None
-                or answer
-                or where != current[0]
-                or asked_at not in ("", current[1])
-            ):
-                continue  # about a superseded question, or not the first close
+        asking = asks_the_user(status, bool(checkpoint.get("needs_user")) or bool(asked_at))
+        if asking and (where, asked_at) not in seen:
+            seen.add((where, asked_at))
+            current, answer, verified, consumed = (where, asked_at, position), "", False, False
+            continue
+        if current is None or where != current[0] or asked_at not in ("", current[1]):
+            continue  # about a superseded question
+        if status in _DENIALS:
+            answer, verified = "no", False  # a yes can still become a no, never back
+        elif status == "passed" and not answer:
             reply = checkpoint.get("user_message_id") or ""
-            replied = (
-                status == "passed"
-                and bool(reply)
-                and reply not in used
-                and replies.get(reply, -1) > current[2]
-            )
-            terminal = (
-                status == "passed"
-                and not reply
-                and bool(checkpoint.get("unverified"))
-                and not unattended_run()
-            )
+            replied = bool(reply) and reply not in used and replies.get(reply, -1) > current[2]
+            terminal = not reply and bool(checkpoint.get("unverified")) and not unattended_run()
             answer, verified = ("yes" if replied or terminal else "no"), replied
             if replied:
                 used.add(reply)
-        elif status == "needs_user" and asked_at and (where, asked_at) not in seen:
-            seen.add((where, asked_at))
-            current, answer, verified, consumed = (where, asked_at, position), "", False, False
     if current is None:
         return Approval()
     return Approval(current[1], answer, verified, consumed)

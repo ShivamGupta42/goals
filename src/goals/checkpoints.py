@@ -76,9 +76,17 @@ def is_user_checkpoint(checkpoint: PhaseCheckpoint) -> bool:
 
 def checkpoint_is_asked(checkpoint: PhaseCheckpoint) -> bool:
     """Open and put to the user — whether or not it is required."""
-    if checkpoint.status in COMPLETE_CHECKPOINT_STATUSES:
+    return asks_the_user(checkpoint.status, checkpoint.needs_user)
+
+
+def asks_the_user(status: str, needs_user: bool) -> bool:
+    """Whether a checkpoint record puts its question to the user: not closed, and waiting on
+    them. The one rule for the writer (``record_checkpoint`` gives such a record a new
+    ``asked_at`` when it asks again, with status needs_user) and the approval replay (a
+    new ``(phase, asked_at)`` on such a record is a new question)."""
+    if status in COMPLETE_CHECKPOINT_STATUSES:
         return False
-    return checkpoint.needs_user or checkpoint.status == CheckpointStatus.NEEDS_USER
+    return needs_user or status == CheckpointStatus.NEEDS_USER
 
 
 def asked_time(checkpoint: PhaseCheckpoint) -> str:

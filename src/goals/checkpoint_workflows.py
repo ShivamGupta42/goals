@@ -7,6 +7,7 @@ from pathlib import Path
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
     USER_CHECKPOINT_KINDS,
+    asks_the_user,
     build_current_checkpoint_brief,
     checkpoint_is_asked,
     is_automatic_notice,
@@ -264,7 +265,7 @@ def record_checkpoint(
     # Asking starts the reply window. An edit to an already-asked checkpoint keeps
     # it (so the user's answer still counts); an explicit --status needs_user
     # re-asks. The asking host session, when known, is the one whose replies count.
-    now_asked = not closing and needs_user
+    now_asked = asks_the_user(status, needs_user)
     was_asked = existing is not None and checkpoint_is_asked(existing)
     resolved_summary = summary or (existing.summary if existing else "")
     if now_asked and (explicitly_asked or not was_asked):
@@ -273,7 +274,9 @@ def record_checkpoint(
         asked_summary = existing.asked_summary if existing is not None else ""
     if now_asked and (explicitly_asked or not was_asked):
         # Keep a known asking session when this shell can't tell us its own, so
-        # re-asking from an unknown session never widens who can answer.
+        # re-asking from an unknown session never widens who can answer. A question put
+        # to the user is recorded as needs_user, whatever status was asked for.
+        status = CheckpointStatus.NEEDS_USER
         asked_at = utc_now()
         asked_session = current_host_session() or (
             existing.asked_session if existing is not None and was_asked else ""
