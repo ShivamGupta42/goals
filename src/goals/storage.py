@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterator, Union, get_args, get_origin
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -188,6 +189,11 @@ def _remove_stale_lock(lock_path: Path, guard_path: Path, dead_pid: int | None) 
     under it. Otherwise a process that judged the lock stale a moment ago could
     remove the live lock of another that has taken it over since. A guard left by
     a process that died here is never broken automatically.
+
+    An older Goals knows no guard and may take the lock over right before the removal.
+    So the lock is renamed first, which takes whatever file is there, and a lock that
+    turns out to name another process is put back. One window is left: a third writer
+    that creates a lock between the rename and the put-back is inside together with it.
     """
     try:
         os.close(os.open(guard_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
@@ -196,8 +202,19 @@ def _remove_stale_lock(lock_path: Path, guard_path: Path, dead_pid: int | None) 
     try:
         if _lock_pid(lock_path) != dead_pid or not _lock_is_stale(lock_path):
             return False
-        lock_path.unlink(missing_ok=True)
-        return True
+        taken = lock_path.with_name(f"{lock_path.name}.{uuid4().hex}")
+        try:
+            os.rename(lock_path, taken)
+            if _lock_pid(taken) == dead_pid:
+                return True
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, taken.read_bytes())
+            os.close(fd)
+        except (FileNotFoundError, FileExistsError):
+            pass  # the lock is gone, or a newer one is there: leave it alone
+        finally:
+            taken.unlink(missing_ok=True)
+        return False
     finally:
         guard_path.unlink(missing_ok=True)
 
