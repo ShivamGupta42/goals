@@ -819,6 +819,23 @@ def test_one_yes_covers_one_change_of_kind(repo: Path) -> None:
     assert "change-kind" in _fails("assess", "kind", "build")
 
 
+def test_an_old_yes_on_another_phase_does_not_turn_research_into_build(repo: Path) -> None:
+    # G4: one asked_at was kept for change-kind across phases, so closing P1's old question
+    # again, after the user said no on P2, looked like a new answer.
+    _ok("assess", "kind", "research")
+    _users_yes_to_change_the_kind(repo)
+    _ok("assess", "kind", "build")
+    _ok("assess", "kind", "research")
+    _ok("checkpoint", "record", "P2", "change-kind", "--kind", "approval",
+        "--status", "needs_user")  # fmt: skip
+    _say(repo, "no, keep it research")
+
+    _ok("checkpoint", "record", "P1", "change-kind", "--status", "passed")
+
+    assert "change-kind" in _fails("assess", "kind", "build")
+    assert load_active_snapshot(repo).kind == "research"
+
+
 def test_the_agent_cannot_say_yes_to_the_change_itself(repo: Path) -> None:
     _ok("assess", "kind", "research")
     _ok("checkpoint", "record", "P1", "change-kind", "--kind", "custom", "--status", "passed")

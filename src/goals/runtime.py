@@ -1427,7 +1427,8 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
 
     A research goal must name the decision its answer supports; switching it to build
     would drop that rule, so only the user's yes, given to a question asked since the goal
-    last became research, allows it.
+    last became research, allows it. A question put before that, on any phase, answers
+    nothing now, and a reply that one change of kind used never allows another.
     """
     snapshot = load_active_snapshot(cwd)
     asked_as_research = snapshot.kind == "research" or (
@@ -1436,20 +1437,33 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
     if not asked_as_research:
         return "", ""
     asked_at, asked, yes = "", False, None
+    seen: set[str] = set()  # when each change-kind question was put, on any phase
+    stale: set[str] = set()  # those put before the goal last became research
+    used: set[str] = set()  # the replies earlier changes of kind rested on
     for event in EventStore(active_goal_dir(cwd)).read_events():
         if event.event_type == EventType.DECISION_AT_STAKE_RECORDED or (
             event.event_type == EventType.GOAL_KIND_RECORDED
             and event.payload.get("kind") == "research"
         ):
             asked, yes = False, None  # an earlier yes was about an earlier state
+            stale |= seen
+        elif event.event_type == EventType.GOAL_KIND_RECORDED and yes is not None:
+            used.add(yes.get("user_message_id") or "")
         if event.event_type != EventType.PHASE_CHECKPOINT_RECORDED:
             continue
         checkpoint = event.payload.get("checkpoint") or {}
         if checkpoint.get("checkpoint_id") != CHANGE_KIND_CHECKPOINT:
             continue
-        if checkpoint.get("asked_at") and checkpoint["asked_at"] != asked_at:
-            asked, asked_at = True, checkpoint["asked_at"]
-        yes = checkpoint if asked and _closed_on_the_users_word(checkpoint) else None
+        when = checkpoint.get("asked_at") or ""
+        if when in stale:
+            continue  # closing an old question again is no answer to the goal as it is now
+        if when:
+            seen.add(when)
+        if when and when != asked_at:
+            asked, asked_at = True, when
+        reply = checkpoint.get("user_message_id") or ""
+        fresh = not (reply and reply in used)
+        yes = checkpoint if asked and fresh and _closed_on_the_users_word(checkpoint) else None
     if yes is not None:
         note = (
             ""
@@ -1572,7 +1586,8 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck
     A yes covers the checks the last rerun had not reached when the question was put to them,
     as they were then (their command and evidence), and no others. It counts only when
     closed on their recorded reply, or (never in an unattended run) with ``--unverified``
-    on a host that records none.
+    on a host that records none, and only until the question is recorded again: asked
+    again (as the run's undo does) or waived, the earlier yes no longer counts.
     """
     last = snapshot.phases[-1].phase_id
     events = EventStore(active_goal_dir(cwd)).read_events()
@@ -1589,10 +1604,11 @@ def accepted_unrechecked(cwd: Path, snapshot: GoalSnapshot) -> dict[SkippedCheck
         if checkpoint.get("checkpoint_id") != NOT_RECHECKED_CHECKPOINT:
             continue
         asked_at = checkpoint.get("asked_at") or asked_at
+        agreed = {}  # each record of the question replaces what the one before it allowed
         if _closed_on_the_users_word(checkpoint):
             replied = bool(checkpoint.get("user_message_id"))
             for check in questions.get(asked_at, ()):
-                agreed[check] = agreed.get(check, False) or replied
+                agreed[check] = replied
     return agreed
 
 

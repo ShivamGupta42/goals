@@ -227,6 +227,31 @@ def test_a_yes_from_the_user_accepts_the_checks_that_were_not_rechecked(
     assert load_active_snapshot(repo).status == "complete"
 
 
+@pytest.mark.parametrize("then", ["asked again", "waived"])
+def test_a_yes_to_skip_checks_ends_when_the_question_is_reopened_or_waived(
+    repo: Path, monkeypatch, then: str
+) -> None:
+    # M3: the run's undo asks the question again; a no can end in a waiver. Neither may leave
+    # the earlier yes counting.
+    _ready_for_final_review(repo)
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    _fails("phase", "review", "P4")
+    _ask_to_skip()
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id, event_type=EventType.USER_MESSAGE_RECORDED,
+        actor="user-prompt-hook",
+        payload={"message": UserMessage(text="yes, skip them", session_id="s").model_dump()}))
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")
+    _ok("phase", "review", "P4")
+
+    if then == "asked again":
+        _ask_to_skip()
+    else:
+        _ok("checkpoint", "waive", "P4", "not-rechecked", "--reason", "the user said no")
+
+    assert "can't finish on them" in _fails("phase", "review", "P4")
+
+
 def test_the_agent_cannot_accept_skipped_checks_on_its_own(repo: Path, monkeypatch) -> None:
     _ready_for_final_review(repo)
     monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)

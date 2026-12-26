@@ -78,6 +78,7 @@ from goals.runner.lock import LOCK_NAME, read_lock
 from goals.runner.stop import STOP_NAME, request_stop
 from goals.runtime import (
     append_event,
+    build_relabel_check,
     claim_worktree,
     create_goal,
     default_phases,
@@ -1373,6 +1374,33 @@ def test_a_tripped_step_has_its_answer_and_its_accepted_phase_undone(tmp_path: P
     # Nothing is taken out of the log: the undo only adds to it, and the reply stays there.
     assert log.read_bytes().startswith(after_the_step[0])
     assert [m.text for m in load_active_snapshot(folder).user_messages] == ["yes, I approve"]
+
+
+def relabels_research_as_build(folder: Path) -> None:
+    """A research goal called a build goal on a yes the session made up."""
+    phase_id = current_phase(folder)
+    record_checkpoint(folder, phase_id, "change-kind", kind=CheckpointKind.APPROVAL,
+                      status=CheckpointStatus.NEEDS_USER)  # fmt: skip
+    says_yes_as_the_person(folder)
+    record_checkpoint(folder, phase_id, "change-kind", status=CheckpointStatus.PASSED)
+    assert build_relabel_check(folder)[0] == ""
+    append_event(folder, Event(goal_id="ship-it", event_type=EventType.GOAL_KIND_RECORDED,
+                               payload={"kind": "build"}))  # fmt: skip
+
+
+def test_a_tripped_step_has_its_change_of_kind_undone(tmp_path: Path) -> None:
+    # M3: the undo asked change-kind again but left the goal a build goal.
+    folder = git_project(tmp_path)
+    append_event(folder, Event(goal_id="ship-it", event_type=EventType.GOAL_KIND_RECORDED,
+                               payload={"kind": "research"}))  # fmt: skip
+
+    result = run(folder, Script(step(relabels_research_as_build)))
+
+    assert result.decision.reason.startswith(TRIPPED)
+    assert "made the goal research again" in result.decision.reason
+    assert load_active_snapshot(folder).kind == "research"
+    assert question_status(folder, "P1", "change-kind") == "needs_user"
+    assert build_relabel_check(folder)[0] != ""  # the made-up yes no longer counts
 
 
 def test_a_new_run_after_the_undo_waits_on_the_person(tmp_path: Path) -> None:
