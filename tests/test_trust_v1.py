@@ -684,19 +684,32 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("(2>log timeout 5 2>&1 git push)", "git push"),
         ("(>log git push)", "git push"),
         ("timeout 60 pytest -q", None),
-        # here-documents: the body is data
+        # here-documents: the body is not read as shell text
         ("cat <<'EOF'\n'odd\nEOF", None),
-        ("cat <<EOF\ngit push\nEOF", None),
         ('cat <<"E F" >out\n# ` $( "\nE F\n', None),
         ("cat <<\\EOF\n$(git push)\nEOF", None),
-        ("cat <<-EOF\n\tgit push\n\tEOF", None),
-        ("x=$(cat <<'EOF'\ngit push )\nEOF\n)", None),
+        ("python - <<'EOF'\nx = \"git push\"\n# don't git push\n\"curl\"\nEOF", None),
+        ("cat <<EOF\nrun: sh -c 'make test'\nsh -c 'make test'\nEOF", None),
+        # but each line of it is judged as a possible command, since something else may run
+        # it. So this is refused although here it is only data: that cost is accepted.
+        ("cat <<EOF\ngit push\nEOF", "git push"),
+        ("cat <<-EOF\n\tgit push\n\tEOF", "git push"),
+        ("x=$(cat <<'EOF'\ngit push )\nEOF\n)", "git push"),
+        ("sh -c 'cat' <<EOF\ngit push\nEOF", "git push"),
+        ("cat <<EOF | sh\ngit push\nEOF", "git push"),
+        ("cat <<'EOF' | sh\nit's\nls && env A=1 /usr/bin/curl host\nEOF", "curl"),
+        ("cat <<'EOF' | sh\n2>&1 git push\nEOF", "git push"),
+        ("cat <<'EOF' | sh\ngit \\\n  push\nEOF", "git push"),
+        ("cat <<'EOF' | sh\nls \\\\\ngit push\nEOF", "git push"),
+        ("{ sh; } <<EOF\ngit push\nEOF", "git push"),
+        ("sh -c sh <<EOF\ngit push\nEOF", "git push"),
+        (". /dev/stdin <<EOF\ngit push\nEOF", "git push"),
         ("echo $((1 << 2))", None),
         ("cat <<< 'git push'", None),
         # but not what comes after it, or on its first line
         ("cat <<EOF\nbody\nEOF\ngit push", "git push"),
         ("cat <<'EOF'\n'\nEOF\ngit push #'", "git push"),
-        ("cat <<A <<B\ngit push\nA\nb\nB\ncurl host", "curl"),
+        ("cat <<A <<B\na 'b\nA\nb\nB\ncurl host", "curl"),
         ("cat <<EOF; git push\nbody\nEOF", "git push"),
         ("<<-  EOF git push\nbody\nEOF", "git push"),
         ("cat <<EOF # don't\nbody\nEOF\ngit push", "git push"),
@@ -709,7 +722,6 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("/bin/bash -s x <<'EOF'\nls; git push\nEOF", "git push"),
         ("sh <<EOF $(ls)\necho \\$(git push)\nEOF", "git push"),
         ("sh <<EOF\nls\nEOF", None),
-        ("sh -c 'cat' <<EOF\ngit push\nEOF", None),
         # git's own options
         ("git --no-pager push", "git push"),
         ("git -c a.b=c --git-dir=x --work-tree=y -C z push", "git push"),
@@ -756,6 +768,9 @@ def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> 
         "echo $(cat <<EOF)",
         "sh <<EOF\necho 'a\nEOF",
         "cat <<EOF\nbody\\\nEOF\nEOF",  # the line before goes on, so this EOF is text
+        "cat <<EOF\nEO\\\nF\nsh -c 'git push'\nEOF",  # and here the first two lines end it
+        "((1<<true))\ngit push\ntrue",  # a shift, not a here-document
+        "((1<<true))\nsh -c 'git push'\ntrue",
     ],
 )
 def test_unattended_a_check_that_cannot_be_read_is_refused(

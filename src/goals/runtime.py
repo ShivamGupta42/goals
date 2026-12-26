@@ -541,7 +541,7 @@ def _commands_in(
     body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
     listed too. A ``${...}`` is part of its word: only quotes and substitutions count in
     it, and with ``in_quotes`` (it stands in double quotes) a single quote does not.
-    The body of a here-document is data, unless it feeds a shell (see ``_in_here_document``).
+    The body of a here-document is judged line by line (see ``_in_here_document``).
     ValueError for a quote, a substitution, a ``${`` or a here-document never closed.
     """
     import re
@@ -604,8 +604,8 @@ def _commands_in(
                 continue
             word = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()'"\\])+"""
             here = re.compile(rf"<<(-?)[ \t]*({word})", re.DOTALL).match(text, at)
-            if here is None:
-                raise ValueError("a here-document has no delimiter")
+            if here is None or "((" in command:  # `((1<<x))` is a shift
+                raise ValueError("a here-document has no clear delimiter")
             literal = bool(re.search(r"""['"\\]""", here[2]))
             waiting.append(["", here[1], "".join(shlex.split(here[2])), literal])
             command += "<<_"
@@ -640,8 +640,10 @@ def _in_here_document(
 ) -> tuple[list[str], int]:
     """The commands in the here-document whose body starts at ``at``, and where it ends.
 
-    A shell without ``-c`` reads the body as commands. For any other command it is data,
-    but the shell still runs the substitutions in it, unless the delimiter is quoted.
+    The body is not read as shell text, so an odd quote in it is fine. But something else
+    may run it (``cat <<EOF | sh``), so each line counts as a possible command, cut at
+    ``;``, ``&`` and ``|`` whatever the quotes. A shell without ``-c`` reads the whole
+    body as commands. Unless the delimiter is quoted, the substitutions in it run too.
     """
     import re
 
@@ -659,10 +661,20 @@ def _in_here_document(
     if not literal and lines and lines[-1].endswith("\\"):
         raise ValueError("the line before the delimiter goes on")
     body = "\n".join(lines)
+    joined = body.replace("\\\n", "")  # lines that go on, as a shell joins them
+    if not literal and delimiter in joined.split("\n"):
+        raise ValueError("a joined line ends the here-document")
+    commands: list[str] = []
+    for version in {body, joined}:
+        plain = re.sub(r"""['"\\]""", "_", version)  # no quotes: `"git` is not `git`
+        commands += re.split(r"[;\n]|(?<![<>])[&|]", plain)
     words = _plain_command(_words(command))
     if words and words[0] in _SHELLS and _inline_script(words) is None:
-        return _commands_in(body if literal else re.sub(r"\\([\\$`])", r"\1", body))[0], at
-    return [] if literal else _commands_in(body, 0, "<<", True)[0][:-1], at
+        script = body if literal else re.sub(r"\\([\\$`])", r"\1", body)
+        commands += _commands_in(script)[0]
+    elif not literal:
+        commands += _commands_in(body, 0, "<<", True)[0][:-1]
+    return commands, at
 
 
 def _words(command: str) -> list[str]:
