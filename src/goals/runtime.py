@@ -515,7 +515,8 @@ _WRAPPERS = {
     "env": {"-u", "--unset", "-C", "--chdir", "-P"},
 }
 _SHELLS = {"sh", "bash", "zsh", "dash"}
-#: The same options of a shell, of ``git`` and of ``uv run`` (from its help).
+#: The same options of ``timeout``, a shell, ``git`` and ``uv run`` (from its help).
+_TIMEOUT_VALUES = {"-s", "--signal", "-k", "--kill-after"}
 _SHELL_VALUES = {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"}
 _GIT_VALUES = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 _UV_VALUES = set(
@@ -540,11 +541,15 @@ def _commands_in(
     body of a ``$(...)`` or a backtick pair is read the same way, and its commands are
     listed too. A ``${...}`` is part of its word: only quotes and substitutions count in
     it, and with ``in_quotes`` (it stands in double quotes) a single quote does not.
-    ValueError for a quote, a substitution or a ``${`` that is never closed.
+    The body of a here-document is data, unless it feeds a shell (see ``_in_here_document``).
+    ValueError for a quote, a substitution, a ``${`` or a here-document never closed.
     """
     import re
+    import shlex
 
     commands: list[str] = []
+    waiting: list[list] = []  # here-documents whose body comes after this line
+    arithmetic = end == ")" and text[at : at + 1] == "("  # `$((1 << 2))`
     command, quoted, depth = "", False, 0
     word_may_start = True
     while at < len(text):
@@ -581,33 +586,105 @@ def _commands_in(
             commands += _commands_in(re.sub(escaped, r"\1", body[1]))[0]
             command += "$"
             at = body.end()
-        elif char == '"' or quoted:
+        elif quoted or (char == '"' and end != "<<"):
             quoted ^= char == '"'
             command += char
             at += 1
-        elif end == "}" and char != end:
+        elif end in ("}", "<<") and char != end:
             command += char
             at += 1
         elif char in "&|" and re.search(r"(?<!\\)(?:[<>]&|>\|)$", command[-2:] + char):
             # `2>&1` and `>|log` are redirects: no cut
             command += char
             at += 1
+        elif two == "<<" and not arithmetic:
+            if text.startswith("<<<", at):  # a here-string: one word, on this line
+                command += "<<<"
+                at += 3
+                continue
+            word = r"""(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()'"\\])+"""
+            here = re.compile(rf"<<(-?)[ \t]*({word})", re.DOTALL).match(text, at)
+            if here is None:
+                raise ValueError("a here-document has no delimiter")
+            literal = bool(re.search(r"""['"\\]""", here[2]))
+            waiting.append(["", here[1], "".join(shlex.split(here[2])), literal])
+            command += "<<_"
+            at = here.end()
         elif char == "#" and could_start:
             at = (text + "\n").index("\n", at)
         elif char in ";&|\n":
             commands.append(command)
+            for document in waiting:
+                document[0] = document[0] or command  # the command it feeds
             command, word_may_start = "", True
             at += 1
-        elif char == end and not depth:
+            if char == "\n":
+                for document in waiting:
+                    inner, at = _in_here_document(text, at, *document)
+                    commands += inner
+                waiting = []
+        elif char == end and not depth and not waiting:
             return [*commands, command], at + 1
         else:
             depth += (char == "(") - (char == ")")
             word_may_start = char in " \t<>()"
             command += char
             at += 1
-    if quoted or end:
-        raise ValueError("a quote or a substitution is not closed")
+    if quoted or waiting or end not in ("", "<<"):
+        raise ValueError("a quote, a substitution or a here-document is not closed")
     return [*commands, command], at
+
+
+def _in_here_document(
+    text: str, at: int, command: str, dash: str, delimiter: str, literal: bool
+) -> tuple[list[str], int]:
+    """The commands in the here-document whose body starts at ``at``, and where it ends.
+
+    A shell without ``-c`` reads the body as commands. For any other command it is data,
+    but the shell still runs the substitutions in it, unless the delimiter is quoted.
+    """
+    import re
+
+    lines: list[str] = []
+    while True:
+        if at >= len(text):
+            raise ValueError("a here-document is not closed")
+        stop = (text + "\n").index("\n", at)
+        line, at = text[at:stop], stop + 1
+        if dash:
+            line = line.lstrip("\t")
+        if line == delimiter:
+            break
+        lines.append(line)
+    if not literal and lines and lines[-1].endswith("\\"):
+        raise ValueError("the line before the delimiter goes on")
+    body = "\n".join(lines)
+    words = _plain_command(_words(command))
+    if words and words[0] in _SHELLS and _inline_script(words) is None:
+        return _commands_in(body if literal else re.sub(r"\\([\\$`])", r"\1", body))[0], at
+    return [] if literal else _commands_in(body, 0, "<<", True)[0][:-1], at
+
+
+def _words(command: str) -> list[str]:
+    import re
+    import shlex
+
+    # Drop the 2 of `2>log`, and keep a redirect apart from a parenthesis before it.
+    command = re.sub(r"(?<![^\s()])\d*(?=[<>])", " ", command)
+    lexer = shlex.shlex(command, posix=True, punctuation_chars="<>()")  # these end a word
+    lexer.whitespace_split, lexer.commenters = True, ""
+    return list(lexer)
+
+
+def _inline_script(words: list[str]) -> str | None:
+    """The text a shell command gives with ``-c``."""
+    import re
+
+    text = _after_options(words[1:], _SHELL_VALUES)
+    options = words[1 : len(words) - len(text)]
+    if text and any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", o) for o in options):
+        return text[0]
+    return None
 
 
 def _after_options(words: list[str], values: set[str]) -> list[str]:
@@ -628,8 +705,6 @@ def _plain_command(words: list[str]) -> list[str]:
     rest = iter(words)
     for word in rest:
         if word and set(word) <= {"<", ">"}:
-            if plain and plain[-1].isdigit():  # the 2 of `2>log`
-                plain.pop()
             if next(rest, "") in ("&", "|"):  # `>& log`, `>| log`
                 next(rest, "")
         else:
@@ -648,6 +723,8 @@ def _plain_command(words: list[str]) -> list[str]:
             options = after[: len(after) - len(plain)]
             if name == "env" and any(re.match(r"-(?:[^-uCP]*S|-s)", o) for o in options):
                 raise ValueError("env -S holds a command as text")
+        elif name == "timeout":
+            plain = _after_options(after, _TIMEOUT_VALUES)[1:]  # the duration
         elif name == "uv" and _after_options(after, _UV_VALUES)[:1] == ["run"]:
             plain = _after_options(_after_options(after, _UV_VALUES)[1:], _UV_VALUES)
         elif name == "git":
@@ -665,23 +742,17 @@ def _refused_prefix(command: str) -> str | None:
     RecursionError) when the command cannot be read.
     """
     import re
-    import shlex
 
     from goals import run_command  # it imports this module
 
     rules = [re.fullmatch(r"Bash\((.+):\*\)", rule) for rule in run_command.DENIED_TOOLS]
     prefixes = [rule[1] for rule in rules if rule]
     for piece in _commands_in(command)[0]:
-        lexer = shlex.shlex(piece, posix=True, punctuation_chars="<>()")  # these end a word
-        lexer.whitespace_split, lexer.commenters = True, ""
-        words = _plain_command(list(lexer))
-        if words and words[0] in _SHELLS:
-            text = _after_options(words[1:], _SHELL_VALUES)
-            options = words[1 : len(words) - len(text)]
-            if text and any(re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", o) for o in options):
-                refused = _refused_prefix(text[0])
-                if refused:
-                    return refused
+        words = _plain_command(_words(piece))
+        script = _inline_script(words) if words and words[0] in _SHELLS else None
+        refused = _refused_prefix(script) if script else None
+        if refused:
+            return refused
         for prefix in prefixes:
             if words[: len(prefix.split())] == prefix.split():
                 return prefix

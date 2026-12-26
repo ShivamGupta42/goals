@@ -676,6 +676,40 @@ def test_attended_the_same_check_runs(tmp_path: Path) -> None:
         ("echo ${x:-'a'} ${x='b'} ${x[1]+'c'} ${1?'d'}", None),
         ("echo \\>& git push", "git push"),  # an escaped > is text, so the & cuts
         ("pytest -q >curl 2>&1", None),
+        # timeout and its duration
+        ("timeout 5 git push", "git push"),
+        ("timeout -s KILL 5 git push", "git push"),
+        ("timeout --signal=KILL -k 2 --foreground 5 git push", "git push"),
+        ("timeout 5 >log git push", "git push"),  # after a space, 5 is no file number
+        ("(2>log timeout 5 2>&1 git push)", "git push"),
+        ("(>log git push)", "git push"),
+        ("timeout 60 pytest -q", None),
+        # here-documents: the body is data
+        ("cat <<'EOF'\n'odd\nEOF", None),
+        ("cat <<EOF\ngit push\nEOF", None),
+        ('cat <<"E F" >out\n# ` $( "\nE F\n', None),
+        ("cat <<\\EOF\n$(git push)\nEOF", None),
+        ("cat <<-EOF\n\tgit push\n\tEOF", None),
+        ("x=$(cat <<'EOF'\ngit push )\nEOF\n)", None),
+        ("echo $((1 << 2))", None),
+        ("cat <<< 'git push'", None),
+        # but not what comes after it, or on its first line
+        ("cat <<EOF\nbody\nEOF\ngit push", "git push"),
+        ("cat <<'EOF'\n'\nEOF\ngit push #'", "git push"),
+        ("cat <<A <<B\ngit push\nA\nb\nB\ncurl host", "curl"),
+        ("cat <<EOF; git push\nbody\nEOF", "git push"),
+        ("<<-  EOF git push\nbody\nEOF", "git push"),
+        ("cat <<EOF # don't\nbody\nEOF\ngit push", "git push"),
+        ("cat <<< EOF\ngit push\nEOF", "git push"),
+        # and the shell runs a substitution in the body when no part of the delimiter is quoted
+        ("cat <<EOF\nit's $(git push)\nEOF", "git push"),
+        ("cat <<EOF\n\\$(git push)\nEOF", None),
+        # a shell reads its body as commands
+        ("sh <<EOF\ngit push\nEOF", "git push"),
+        ("/bin/bash -s x <<'EOF'\nls; git push\nEOF", "git push"),
+        ("sh <<EOF $(ls)\necho \\$(git push)\nEOF", "git push"),
+        ("sh <<EOF\nls\nEOF", None),
+        ("sh -c 'cat' <<EOF\ngit push\nEOF", None),
         # git's own options
         ("git --no-pager push", "git push"),
         ("git -c a.b=c --git-dir=x --work-tree=y -C z push", "git push"),
@@ -707,7 +741,22 @@ def test_the_refused_command_a_check_holds(command: str, prefix: str | None) -> 
 
 
 @pytest.mark.parametrize(
-    "command", ["echo 'open", 'echo "open', "echo $(ls", "echo `ls", "ls \\", "$(" * 5000, "echo ${x", "sh -c \"echo 'a\""]
+    "command",
+    [
+        "echo 'open",
+        'echo "open',
+        "echo $(ls",
+        "echo `ls",
+        "ls \\",
+        "$(" * 5000,
+        "echo ${x",
+        "sh -c \"echo 'a\"",
+        "cat <<EOF\nbody",
+        "cat <<EOF",
+        "echo $(cat <<EOF)",
+        "sh <<EOF\necho 'a\nEOF",
+        "cat <<EOF\nbody\\\nEOF\nEOF",  # the line before goes on, so this EOF is text
+    ],
 )
 def test_unattended_a_check_that_cannot_be_read_is_refused(
     tmp_path: Path, monkeypatch, command: str
@@ -752,6 +801,17 @@ def test_unattended_an_ordinary_check_still_runs(tmp_path: Path, monkeypatch) ->
     [result] = verify_phase(tmp_path, "P1")
 
     assert (result["ran"], result["passed"], result["output_excerpt"]) == (True, True, "default")
+
+
+def test_unattended_a_here_document_with_a_lone_quote_still_runs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    _record_command(tmp_path, "cat <<'EOF'\n'odd\nEOF")
+
+    [result] = verify_phase(tmp_path, "P1")
+
+    assert (result["ran"], result["passed"], result["output_excerpt"]) == (True, True, "'odd")
 
 
 def test_attended_a_check_with_an_open_quote_is_still_run(tmp_path: Path) -> None:
