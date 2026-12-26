@@ -36,6 +36,7 @@ from goals.runtime import (
     create_goal,
     load_active_snapshot,
     refuse_inside_a_check,
+    replaced_precondition_notes,
     rerun_checks,
 )
 from goals.user_memory import build_goal_memory_digest
@@ -91,6 +92,7 @@ class WorkflowFinish:
     check: WorkflowCheck
     export: PortableExport
     memory_digest: str = ""
+    replaced_preconditions: tuple[str, ...] = ()  # said, never silent
 
     @property
     def passed(self) -> bool:
@@ -257,7 +259,13 @@ def finish_workflow(cwd: Path) -> WorkflowFinish:
     except GoalsError:
         digest = ""
     digest += render_wants_offer(snapshot)
-    return WorkflowFinish(snapshot=snapshot, check=check, export=export, memory_digest=digest)
+    return WorkflowFinish(
+        snapshot=snapshot,
+        check=check,
+        export=export,
+        memory_digest=digest,
+        replaced_preconditions=tuple(replaced_precondition_notes(cwd)),
+    )
 
 
 def _printable(name: str) -> str:
@@ -522,6 +530,7 @@ def render_finish_workflow(report: WorkflowFinish) -> str:
             f"- Merge: {report.check.merge.summary}",
             f"- Architecture: {report.check.architecture.summary}",
             f"- {render_proof_line(report.snapshot)}",
+            *(f"- {note}" for note in report.replaced_preconditions),
             # A finished goal still says which of the user's answers weren't on record.
             *_confirmation_section(report.snapshot),
             *_rerun_section(report.check),

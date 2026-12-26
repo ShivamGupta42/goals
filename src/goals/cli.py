@@ -39,6 +39,7 @@ from goals.checkpoint_workflows import (
 )
 from goals.decisions import render_decision_brief
 from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check
+from goals.gates import unprotected_pipe
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,
@@ -2274,6 +2275,12 @@ def assess_precondition(
                 "That command always succeeds, so it would wave the question through. A "
                 "precondition must fail when the data or tool is missing, for example "
                 "`test -f sales.csv`."
+            )
+        if unprotected_pipe(command):
+            raise GoalsError(
+                "That precondition pipes one command into another, and a pipe passes when "
+                "only its last command succeeds (`cat missing.csv | head -1` passes with no "
+                "such file). Start it with `set -o pipefail;`, or test each part on its own."
             )
         snapshot = load_active_snapshot(Path.cwd())
         if precondition_id is not None and precondition_id not in {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
 from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -129,6 +131,27 @@ def goal_findings(
             )
         )
     return findings
+
+
+def unprotected_pipe(command: str) -> bool:
+    """Whether ``command`` pipes one command into another without ``set -o pipefail`` first.
+
+    A pipeline exits with its last command's code, so `cat missing.csv | head -1` passes
+    with no such file. Text a shell could read differently counts as a pipe.
+    """
+    if re.match(r"\s*set\s+-[A-Za-z]*o\s+pipefail\s*(?:;|&&|\n)", command):
+        return False
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:  # a quote not closed
+        return True
+    # `|`, `|&` and the like, but not `||` (or) and `>|` (a redirect).
+    return any(
+        "|" in word and set(word) <= set("();<>|&") and word not in ("||", ">|")
+        for word in words
+    )
 
 
 def precondition_findings(snapshot: GoalSnapshot) -> list[GateFinding]:

@@ -163,8 +163,14 @@ phase order, so every later phase is held to them.
 `goals check` lists what the current phase still lacks of these, without running
 anything: a precondition is shown by its last recorded result.
 
-A command that always succeeds (`true`, `cmd \|\| true`; `is_empty_check`) is
-refused as a precondition, so a failing one cannot be swapped for it.
+A command that Goals can tell always succeeds (`true`, `cmd \|\| true`;
+`is_empty_check`) is refused as a precondition. That catches only some: `test -d
+.`, `ls` or `(true)` are taken, so a failing precondition can still be replaced
+(`--id`) by one that cannot fail. A replacement is never silent: the review and
+`goals finish` list each replaced precondition with the hash of its earlier
+command and that command's last result. A pipe without `set -o pipefail` first is
+refused too, because a pipeline passes when only its last command succeeds (`cat
+missing.csv \| head -1` passes with no such file).
 
 A precondition is run by the same function as a phase check (`run_check`). Of a
 run, only the id, a hash of the command, whether it passed, the exit code and a

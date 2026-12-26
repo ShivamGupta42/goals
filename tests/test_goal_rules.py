@@ -619,6 +619,70 @@ def test_a_precondition_cannot_be_swapped_for_one_that_cannot_fail(
     assert load_active_snapshot(repo).preconditions == [precondition]
 
 
+@pytest.mark.parametrize("command", ["cat missing.csv | head -1", "ls missing.csv |& cat"])
+def test_a_pipe_that_hides_a_failure_is_refused_as_a_precondition(
+    repo: Path, command: str
+) -> None:
+    # A pipeline exits with its last command's code: this passes with no such file (G3).
+    out = _fails("assess", "precondition", command, "--for", "are the figures here?")
+
+    assert "set -o pipefail" in out
+    assert load_active_snapshot(repo).preconditions == []
+
+
+def test_a_pipe_under_pipefail_is_taken_and_fails_on_a_missing_file(repo: Path) -> None:
+    _budget()
+    command = "set -o pipefail; cat missing.csv | head -1"
+    _ok("assess", "precondition", command, "--for", "are the figures here?")
+    _prove(repo, "P2")
+
+    out = _fails("phase", "review", "P2")
+
+    assert "cannot decide here: are the figures here?" in out
+
+
+@pytest.mark.parametrize(
+    "command", ["grep -q 'a|b' README.md || test -f README.md", "test -f a.csv || test -f README.md"]
+)
+def test_a_bar_that_is_no_pipe_is_taken(repo: Path, command: str) -> None:
+    _ok("assess", "precondition", command, "--for", "is it here?")
+
+
+def _replace_a_failing_precondition(repo: Path) -> str:
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    _prove(repo, "P2")
+    _fails("phase", "review", "P2")
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    _ok("assess", "precondition", "test -d .", "--for", "are the figures here?", "--id", pid)
+    return pid
+
+
+def test_a_replaced_precondition_is_shown_in_the_review(repo: Path) -> None:
+    _budget()
+    pid = _replace_a_failing_precondition(repo)
+
+    out = _ok("phase", "review", "P2")
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    (line,) = [line for line in out.splitlines() if "was replaced" in line]
+    assert pid in line and old in line and "failed with exit code 1 in P2" in line
+
+
+def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
+    _budget()
+    pid = _replace_a_failing_precondition(repo)
+    for phase_id in ("P1", "P2", "P3", "P4"):
+        _prove(repo, phase_id)
+        _ok("phase", "review", phase_id)
+        _ok("phase", "accept", phase_id)
+
+    out = _ok("finish")
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    (line,) = [line for line in out.splitlines() if "was replaced" in line]
+    assert pid in line and old in line and "failed with exit code 1" in line
+
+
 def _say(repo: Path, text: str) -> None:
     """A reply of the user's, as the host's hook records one."""
     message = UserMessage(text=text, session_id="s")

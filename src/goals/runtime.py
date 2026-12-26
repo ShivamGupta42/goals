@@ -589,7 +589,9 @@ def run_gate(cwd: Path, phase_id: str, *, max_attempts: int | None = None) -> Ga
     snapshot, phase = _reviewable(cwd, phase_id)
     attempt = _failed_review_count(cwd, phase_id) + 1
     goal = goal_findings(snapshot, phase_id, checked, in_run=in_a_run(snapshot))
-    notes = goal_notes(snapshot) if goal_rules_apply(snapshot, phase_id) else []
+    notes = []
+    if goal_rules_apply(snapshot, phase_id):
+        notes = goal_notes(snapshot) + replaced_precondition_notes(cwd)
     if rerun is not None:
         agreed = accepted_unrechecked(cwd, snapshot)
         goal += rerun_findings(
@@ -1441,6 +1443,47 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
         f"`{record} --status passed`, then `goals assess kind build` again. {APPROVAL_ROUTE}",
         "",
     )
+
+
+def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
+    """One note per precondition that ``--id`` gave another command: each earlier command's
+    hash and its last result. A replacement is allowed (a precondition is optional), but it
+    is never silent, since a failing one could be swapped for one that cannot fail."""
+    commands: dict[str, str] = {}
+    questions: dict[str, str] = {}
+    earlier: dict[str, list[str]] = {}  # id -> hashes of its replaced commands, oldest first
+    last: dict[tuple[str, str], tuple[dict, str]] = {}  # (id, command hash) -> (result, phase)
+    for event in EventStore(active_goal_dir(cwd)).read_events():
+        if event.event_type == EventType.PRECONDITION_RECORDED:
+            item = event.payload.get("precondition") or {}
+            pid, command = item.get("precondition_id", ""), item.get("command", "")
+            if pid in commands and commands[pid] != command:
+                earlier.setdefault(pid, []).append(text_sha256(commands[pid]))
+            commands[pid], questions[pid] = command, item.get("question", "")
+        elif event.event_type == EventType.PRECONDITIONS_CHECKED:
+            for item in event.payload.get("results", []):
+                key = (item.get("precondition_id", ""), item.get("command_sha256", ""))
+                last[key] = (item, event.payload.get("phase_id", ""))
+    notes = []
+    for pid, hashes in earlier.items():
+        shown = [f"sha256 {old[:12]} ({_last_result(*last.get((pid, old), ({}, '')))})"
+                 for old in reversed(hashes)][:limit]  # fmt: skip
+        more = f" and {len(hashes) - limit} more" if len(hashes) > limit else ""
+        notes.append(
+            f"Note: precondition {pid} (for \"{' '.join(questions[pid].split())}\") was "
+            f"replaced; its earlier command(s), latest first: {', '.join(shown)}{more}."
+        )
+    return notes
+
+
+def _last_result(result: dict, phase_id: str) -> str:
+    if not result:
+        return "never run"
+    if result.get("passed"):
+        return f"last passed in {phase_id}"
+    if result.get("exit_code") is not None:
+        return f"last failed with exit code {result['exit_code']} in {phase_id}"
+    return f"last gave no exit code in {phase_id}"
 
 
 def _skipped_check(item: dict) -> SkippedCheck:
