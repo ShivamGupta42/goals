@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -89,6 +90,12 @@ DEFAULT_MAX_PHASE_ATTEMPTS = 3
 
 #: How long one check or precondition command may run.
 CHECK_TIMEOUT_SECONDS = 120
+
+#: Why a precondition can't run where there is no bash.
+NO_BASH = (
+    "Goals runs a goal's preconditions under bash with pipefail set, so that a pipe fails "
+    "when any part of it fails, and no `bash` was found on PATH."
+)
 
 #: Set in the environment of every command the engine runs (a check, a precondition, a
 #: rerun). The Goals commands that run checks refuse while it is set: run inside a check,
@@ -1007,24 +1014,32 @@ def check_refusal(command: str) -> str:
     return f"refused: {refused} is not allowed in an unattended run" if refused else ""
 
 
-def _run_check(command: str, cwd: Path, timeout: int):
+def _run_check(command: str, cwd: Path, timeout: int, *, pipefail: bool = False):
     """``subprocess.run`` for one check, but a timeout or an interrupt stops its whole tree.
 
     Killing the shell alone would leave what it started running. The check stays in
     the caller's process group, because an unattended run stops a session by its group.
-    POSIX only; elsewhere just the one process is killed.
+    POSIX only; elsewhere just the one process is killed. With ``pipefail`` the command
+    runs under ``bash -o pipefail``, so a pipe fails when any part of it fails; without
+    bash it is not run (``_CheckRefused``).
     """
     import subprocess
 
     refusal = check_refusal(command)
     if refusal:
         raise _CheckRefused(refusal)
+    args: str | list[str] = command
+    if pipefail:
+        bash = shutil.which("bash")
+        if bash is None:
+            raise _CheckRefused(f"could not run: {NO_BASH}")
+        args = [bash, "-o", "pipefail", "-c", command]
     env = {**os.environ, IN_CHECK_ENV: "1"}  # see refuse_inside_a_check
-    options = {"shell": True, "cwd": cwd, "text": True, "errors": "replace", "env": env}
+    options = {"shell": not pipefail, "cwd": cwd, "text": True, "errors": "replace", "env": env}
     if os.name != "posix":
-        return subprocess.run(command, capture_output=True, timeout=timeout, **options)
+        return subprocess.run(args, capture_output=True, timeout=timeout, **options)
     pipe = subprocess.PIPE
-    with subprocess.Popen(command, stdout=pipe, stderr=pipe, **options) as proc:
+    with subprocess.Popen(args, stdout=pipe, stderr=pipe, **options) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout)
         except BaseException:
@@ -1108,7 +1123,9 @@ def _process_tree(root: int) -> list[int]:
     return tree
 
 
-def run_check(command: str, cwd: Path, timeout: int | None = None) -> dict:
+def run_check(
+    command: str, cwd: Path, timeout: int | None = None, *, pipefail: bool = False
+) -> dict:
     """Run one command in ``cwd`` and report what really happened.
 
     The one way the engine proves anything: ``ran``/``passed`` come from the exit code,
@@ -1116,11 +1133,12 @@ def run_check(command: str, cwd: Path, timeout: int | None = None) -> dict:
     for a goal's preconditions and for the rerun of recorded checks. It runs through
     ``_run_check``, so an unattended run refuses what it must not run (that command did
     not run and did not pass, and the refusal is its output), a timeout stops the whole
-    process tree, and output that is not valid text can't crash it.
+    process tree, and output that is not valid text can't crash it. ``pipefail`` (for
+    preconditions) runs it under ``bash -o pipefail``.
     """
     timeout = CHECK_TIMEOUT_SECONDS if timeout is None else timeout
     try:
-        proc = _run_check(command, cwd, timeout)
+        proc = _run_check(command, cwd, timeout, pipefail=pipefail)
         ran, passed = True, proc.returncode == 0
         full_output = proc.stdout + proc.stderr
         output = full_output.strip()[-600:]
@@ -1229,13 +1247,19 @@ def verify_phase(
 def _check_preconditions(
     cwd: Path, snapshot: GoalSnapshot, phase_id: str
 ) -> list[PreconditionResult]:
-    """Run the goal's preconditions and record what each one's exit code said."""
+    """Run the goal's preconditions and record what each one's exit code said.
+
+    Each runs under ``bash -o pipefail``, so `cat missing.csv | head -1` fails with no such
+    file. Without bash nothing is run or recorded: the command that asked stops here.
+    """
     if not snapshot.preconditions:
         return []
+    if shutil.which("bash") is None:
+        raise GoalsError(f"{NO_BASH} Install bash or put it on PATH, then run this again.")
     worktree = Path(snapshot.topology.worktree_path)
     results = []
     for precondition in snapshot.preconditions:
-        run = run_check(precondition.command, worktree)
+        run = run_check(precondition.command, worktree, pipefail=True)
         results.append(
             PreconditionResult(
                 precondition_id=precondition.precondition_id,
@@ -1446,47 +1470,59 @@ def build_relabel_check(cwd: Path) -> tuple[str, str]:
 
 
 def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
-    """One note per precondition that ``--id`` gave another command: each earlier command's
-    hash and its last result. A replacement is allowed (a precondition is optional), but it
-    is never silent, since a failing one could be swapped for one that cannot fail."""
-    commands: dict[str, str] = {}
-    questions: dict[str, str] = {}
-    earlier: dict[str, list[str]] = {}  # id -> hashes of its replaced commands, oldest first
-    last: dict[tuple[str, str], tuple[dict, str]] = {}  # (id, command hash) -> (result, phase)
+    """One note per precondition that ``--id`` gave another command or question: each
+    earlier version's command hash, question and last result. A replacement is allowed (a
+    precondition is optional), but it is never silent, since a failing one could be swapped
+    for one that cannot fail. Every earlier version that did not pass is listed, never cut;
+    passes fill up to ``limit``."""
+    versions: dict[str, list[dict]] = {}  # id -> its versions, oldest first
     for event in EventStore(active_goal_dir(cwd)).read_events():
         if event.event_type == EventType.PRECONDITION_RECORDED:
             item = event.payload.get("precondition") or {}
-            pid, command = item.get("precondition_id", ""), item.get("command", "")
-            if pid in commands and commands[pid] != command:
-                earlier.setdefault(pid, []).append(text_sha256(commands[pid]))
-            commands[pid], questions[pid] = command, item.get("question", "")
+            version = {
+                "command_sha256": text_sha256(item.get("command", "")),
+                "question": " ".join(str(item.get("question", "")).split()),
+                "result": None,
+                "phase_id": "",
+            }
+            known = versions.setdefault(item.get("precondition_id", ""), [])
+            same = ("command_sha256", "question")
+            if not known or any(known[-1][key] != version[key] for key in same):
+                known.append(version)
         elif event.event_type == EventType.PRECONDITIONS_CHECKED:
             for item in event.payload.get("results", []):
-                key = (item.get("precondition_id", ""), item.get("command_sha256", ""))
-                last[key] = (item, event.payload.get("phase_id", ""))
+                known = versions.get(item.get("precondition_id", ""))
+                # A result belongs to the version on record when it ran, if it ran that command.
+                if known and known[-1]["command_sha256"] == item.get("command_sha256"):
+                    known[-1]["result"] = item
+                    known[-1]["phase_id"] = event.payload.get("phase_id", "")
     notes = []
-    for pid, hashes in earlier.items():
-        ran = [old for old in dict.fromkeys(hashes) if (pid, old) in last]
-        # Every one that did not pass is listed, never cut; passes fill up to the limit.
-        failed = [old for old in ran if not last[pid, old][0].get("passed")]
-        passed = [old for old in ran if old not in failed]
+    for pid, known in versions.items():
+        earlier = known[:-1]
+        if not earlier:
+            continue
+        ran = [version for version in earlier if version["result"] is not None]
+        failed = [version for version in ran if not version["result"].get("passed")]
+        passed = [version for version in ran if version["result"].get("passed")]
         listed = failed + passed[: max(0, limit - len(failed))]
-        shown = [f"sha256 {old[:12]} ({_last_result(*last[pid, old])})" for old in listed]
+        shown = [
+            f'sha256 {v["command_sha256"][:12]} (for "{v["question"]}"; {_last_result(v)})'
+            for v in listed
+        ]
         if len(ran) > len(listed):
-            left = [old for old in ran if old not in listed]
-            hidden = sum(old in failed for old in left)  # 0: failures are all listed
-            shown.append(f"{len(left)} more that ran, {hidden} of which failed")
-        never = len(set(hashes)) - len(ran)
-        if never:
-            shown.append(f"{never} that never ran")
+            hidden = sum(version not in listed for version in failed)  # 0: all are listed
+            shown.append(f"{len(ran) - len(listed)} more that ran, {hidden} of which failed")
+        if len(earlier) > len(ran):
+            shown.append(f"{len(earlier) - len(ran)} that never ran")
         notes.append(
-            f"Note: precondition {pid} (for \"{' '.join(questions[pid].split())}\") was "
-            f"replaced; its earlier command(s): {', '.join(shown)}."
+            f'Note: precondition {pid} (now for "{known[-1]["question"]}") was replaced; its '
+            f"earlier version(s): {', '.join(shown)}."
         )
     return notes
 
 
-def _last_result(result: dict, phase_id: str) -> str:
+def _last_result(version: dict) -> str:
+    result, phase_id = version["result"], version["phase_id"]
     if result.get("passed"):
         return f"last passed in {phase_id}"
     if result.get("exit_code") is not None:

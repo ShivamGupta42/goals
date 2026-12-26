@@ -167,10 +167,17 @@ A command that Goals can tell always succeeds (`true`, `cmd \|\| true`;
 `is_empty_check`) is refused as a precondition. That catches only some: `test -d
 .`, `ls` or `(true)` are taken, so a failing precondition can still be replaced
 (`--id`) by one that cannot fail. A replacement is never silent: the review and
-`goals finish` list each replaced precondition with the hash of its earlier
-command and that command's last result. A pipe without `set -o pipefail` first is
-refused too, because a pipeline passes when only its last command succeeds (`cat
-missing.csv \| head -1` passes with no such file).
+`goals finish` list each replaced precondition (a new command or a new question
+under the same id) with each earlier version's command hash, question and last
+result; every earlier version that did not pass is listed.
+
+Goals runs every precondition under `bash -o pipefail`, so a pipe fails when any
+part of it fails: `cat missing.csv \| head -1` fails with no such file, where a
+plain shell would take the exit code of `head`. A precondition that names
+`pipefail` is refused, since it could only weaken that. Without `bash` on PATH no
+precondition runs, and the review, the finishing accept and `goals finish` stop with
+an error. A nested shell, `eval` or a script can still hide a failing part, like any
+command written to always succeed.
 
 A precondition is run by the same function as a phase check (`run_check`). Of a
 run, only the id, a hash of the command, whether it passed, the exit code and a

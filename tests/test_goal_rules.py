@@ -619,26 +619,58 @@ def test_a_precondition_cannot_be_swapped_for_one_that_cannot_fail(
     assert load_active_snapshot(repo).preconditions == [precondition]
 
 
-@pytest.mark.parametrize("command", ["cat missing.csv | head -1", "ls missing.csv |& cat"])
-def test_a_pipe_that_hides_a_failure_is_refused_as_a_precondition(
-    repo: Path, command: str
-) -> None:
-    # A pipeline exits with its last command's code: this passes with no such file (G3).
-    out = _fails("assess", "precondition", command, "--for", "are the figures here?")
-
-    assert "set -o pipefail" in out
-    assert load_active_snapshot(repo).preconditions == []
-
-
-def test_a_pipe_under_pipefail_is_taken_and_fails_on_a_missing_file(repo: Path) -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat missing.csv | head -1",
+        "cat missing#1.csv | head -1",
+        "[ $# -eq 0 ] && cat missing.csv | head -1",
+        "ls missing.csv |& cat",
+    ],
+)
+def test_a_pipe_with_a_failing_part_fails_as_a_precondition(repo: Path, command: str) -> None:
+    # A pipeline exits with its last command's code, so without pipefail this passes with no
+    # such file (G3). Goals runs preconditions under bash with pipefail; nothing is parsed.
     _budget()
-    command = "set -o pipefail; cat missing.csv | head -1"
     _ok("assess", "precondition", command, "--for", "are the figures here?")
     _prove(repo, "P2")
 
     out = _fails("phase", "review", "P2")
 
     assert "cannot decide here: are the figures here?" in out
+
+
+def test_a_pipe_whose_parts_all_pass_still_passes(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "cat README.md | head -1", "--for", "is it here?")
+    _prove(repo, "P2")
+
+    _ok("phase", "review", "P2")
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["set +o pipefail; cat missing.csv | head -1", "shopt -u -o pipefail; cat x | head -1"],
+)
+def test_a_precondition_that_touches_pipefail_is_refused(repo: Path, command: str) -> None:
+    out = _fails("assess", "precondition", command, "--for", "are the figures here?")
+
+    assert "pipefail" in out and "can only weaken" in out
+    assert load_active_snapshot(repo).preconditions == []
+
+
+def test_preconditions_fail_closed_without_bash(repo: Path, monkeypatch) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f README.md", "--for", "is it here?")
+    _prove(repo, "P2")
+    real = runtime.shutil.which
+    monkeypatch.setattr(runtime.shutil, "which", lambda name, *a, **k: (
+        None if name == "bash" else real(name, *a, **k)))  # fmt: skip
+
+    out = _fails("phase", "review", "P2")
+
+    assert "no `bash` was found" in out
+    assert _phase(repo, "P2").reviews == []  # nothing was judged, no attempt used
 
 
 @pytest.mark.parametrize(
@@ -678,7 +710,7 @@ def test_the_failing_command_stays_named_after_many_swaps(repo: Path) -> None:
 
     old = runtime.text_sha256("test -f missing.csv")[:12]
     (line,) = [line for line in out.splitlines() if "was replaced" in line]
-    assert f"sha256 {old} (last failed with exit code 1 in P2)" in line
+    assert f'sha256 {old} (for "are the figures here?"; last failed with exit code 1 in P2)' in line
     assert "that never ran" in line
 
 
@@ -697,8 +729,24 @@ def test_a_failing_command_is_never_hidden_behind_passing_ones(repo: Path) -> No
 
     old = runtime.text_sha256("test -f missing.csv")[:12]
     (line,) = [line for line in out.splitlines() if "was replaced" in line]
-    assert f"sha256 {old} (last failed with exit code 1 in P2)" in line
+    assert f'sha256 {old} (for "are the figures here?"; last failed with exit code 1 in P2)' in line
     assert "2 more that ran, 0 of which failed" in line
+
+
+def test_a_changed_question_counts_as_a_replacement(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "are the figures here?")
+    _prove(repo, "P2")
+    _fails("phase", "review", "P2")
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "is anything here?", "--id", pid)
+
+    out = _fails("phase", "review", "P2")
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    (line,) = [line for line in out.splitlines() if "was replaced" in line]
+    assert '(now for "is anything here?")' in line
+    assert f'sha256 {old} (for "are the figures here?"; last failed with exit code 1 in P2)' in line
 
 
 def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
