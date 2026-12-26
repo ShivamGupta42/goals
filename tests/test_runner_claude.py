@@ -394,6 +394,27 @@ def test_an_interrupted_runner_keeps_the_pid_file_while_processes_are_left(
         kill_helper(tmp_path)
 
 
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_an_interrupt_while_the_record_is_read_keeps_the_pid_file_of_what_is_left(
+        tmp_path: Path, monkeypatch, interrupt: type[BaseException]) -> None:
+    claude = leaving_claude(tmp_path)
+    pid_file = tmp_path / "session.pid"
+    cannot_be_signalled(monkeypatch)
+
+    def read(path: Path) -> list[dict]:
+        raise interrupt
+
+    monkeypatch.setattr(starter, "read_jsonl", read)
+    try:
+        with pytest.raises(interrupt):
+            run_session(request(tmp_path, claude, pid_path=pid_file, session_id=LEFT))
+        assert pid_file.exists()
+        with pytest.raises(RuntimeError, match="still has processes"):
+            stop_leftover(pid_file, LEFT)
+    finally:
+        kill_helper(tmp_path)
+
+
 def test_runs_in_cwd_with_the_given_env(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()

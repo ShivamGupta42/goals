@@ -120,7 +120,8 @@ active-hours cap needs minutes per step too) and its
 ledger: spend, active time, step and stall counts, failed reviews per phase,
 session ids, where the run began in the goal's log, why it last ended, and one
 record per step. A record's `left_running` is the process group that step could not
-stop, or null; it is the one key a ledger from before it was added may lack. A step is recorded as started before its
+stop. The key is written only when there is one, so most ledgers do not hold it and an
+older Goals can still read them. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
 allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one

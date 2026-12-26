@@ -19,8 +19,8 @@ Two things only an unattended run asks for (the bench asks for neither):
   time as `ps` prints it, and the session id it was started with (`session_id`, or for
   a resumed session the id it resumes, `resume_id`). It is written
   (through a temp file and a rename) before the wait, and removed once the session has
-  ended, unless an interrupt is going up and processes are still in the group: the step
-  stays open then, and the file names them. A runner that is killed hard leaves it behind,
+  ended. While processes are still in the group, it is removed only as the result is
+  returned: after an interrupt the step stays open, and the file names them. A runner that is killed hard leaves it behind,
   and `stop_leftover` stops that session from it later. With no start time to record, the
   session is stopped at once.
 
@@ -372,7 +372,7 @@ def run_session(req: SessionRequest) -> SessionResult:
                          f"got {req.poll_seconds!r}")
     started = time.monotonic()
     timed_out = stopped = False
-    interrupted = left_running = None
+    left_running = None
     with open(req.log_path, "wb") as out, open(req.log_path.with_suffix(".stderr"), "wb") as err:
         proc = subprocess.Popen(
             build_command(req), cwd=req.cwd, env=req.env, stdin=subprocess.DEVNULL,
@@ -388,11 +388,9 @@ def run_session(req: SessionRequest) -> SessionResult:
                 stopped = _wait_unless_stopped(proc, req, started + max(req.timeout_seconds, 0.1))
         except subprocess.TimeoutExpired:
             timed_out = True
-        except KeyboardInterrupt as exc:  # goes on up once the session is stopped
-            interrupted = exc
-            raise
         finally:  # the clock ran out, a stop was asked for, the runner itself was interrupted,
             # or the session ended by itself, perhaps leaving processes in its group
+            interrupted = None
             running = proc.poll() is None
             # While any member lives the OS keeps the group id reserved, so members found
             # right after the session ended are its own leftovers. POSIX only (`os.killpg`).
@@ -405,9 +403,9 @@ def run_session(req: SessionRequest) -> SessionResult:
                 except KeyboardInterrupt as exc:  # raised only once the session has ended
                     interrupted = exc
             left_running = proc.pid if _outlives_the_stop(proc.pid) else None
-            # Not reached if stopping it failed: it may still run. Kept too when an interrupt
-            # leaves processes behind: the step stays open, and the next start reads the file.
-            if req.pid_path is not None and not (interrupted and left_running):
+            # Not reached if stopping it failed: it may still run. Kept here while processes
+            # are left, so that an interrupt before the return leaves the next start the file.
+            if req.pid_path is not None and not left_running:
                 req.pid_path.unlink(missing_ok=True)
             if interrupted is not None:
                 raise interrupted
@@ -429,6 +427,8 @@ def run_session(req: SessionRequest) -> SessionResult:
         state, detail = "error", f"ended without a result record (exit code {code})"
     else:
         state, detail = "finished", end["ended"]
+    if req.pid_path is not None and left_running:  # the result names the group instead
+        req.pid_path.unlink(missing_ok=True)
     return SessionResult(state=state, session_id=end["session_id"], cost_usd=end["cost_usd"],
                          models_used=end["models_used"], exit_code=code, seconds=seconds,
                          detail=detail, ending=end, left_running=left_running)

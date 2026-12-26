@@ -663,11 +663,10 @@ def test_the_group_a_step_left_running_is_saved_and_read_back() -> None:
     assert [record.left_running for record in from_json(to_json(ledger)).records] == [4242]
 
 
-def test_a_ledger_written_before_steps_named_a_left_group_still_loads() -> None:
-    data = json.loads(to_json(a_run()))
-    for record in data["records"]:
-        del record["left_running"]
-    assert from_json(json.dumps(data)) == a_run()
+def test_a_step_that_left_nothing_running_writes_no_key_an_older_goals_would_refuse() -> None:
+    text = to_json(a_run())
+    assert ["left_running" in record for record in json.loads(text)["records"]] == [False, False]
+    assert from_json(text) == a_run()  # so is a ledger written before the key: it has none
 
 
 def test_a_new_ledger_begins_at_the_start_of_the_log() -> None:

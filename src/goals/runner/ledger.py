@@ -244,8 +244,15 @@ def _charged_in_full(record: StepRecord, charged: float | None, allotment: float
 
 
 def to_json(ledger: Ledger) -> str:
-    """The ledger as JSON with sorted keys: the same ledger always gives the same bytes."""
-    return json.dumps(asdict(ledger), sort_keys=True, indent=2, allow_nan=False) + "\n"
+    """The ledger as JSON with sorted keys: the same ledger always gives the same bytes.
+
+    A record's `left_running` is written only when it has a value, so a Goals from before
+    the key, which refuses a key it does not know, can still read every other ledger."""
+    data = asdict(ledger)
+    for record in data["records"]:
+        if record["left_running"] is None:
+            del record["left_running"]
+    return json.dumps(data, sort_keys=True, indent=2, allow_nan=False) + "\n"
 
 
 def from_json(text: str) -> Ledger:
@@ -256,8 +263,8 @@ def from_json(text: str) -> Ledger:
     which this module cannot read); the step records must be numbered 1 to n, match
     `steps`, and be closed except the last; and every record needs an allotment for
     each money or token cap. So a damaged file never loads as a fresh or looser ledger.
-    The one key that may be absent is a record's `left_running`, which ledgers written
-    before it was added do not have; it bounds nothing.
+    The one key that may be absent is a record's `left_running` (see `to_json`); it
+    bounds nothing.
     """
     data = json.loads(text)
     _exact_keys("ledger", data, Ledger)
