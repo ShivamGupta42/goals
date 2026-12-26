@@ -468,6 +468,10 @@ completed is active again. The end of the reason says what was undone. The reply
 the goal's records, but it no longer counts. If you typed it yourself, in another window,
 it is set aside too, and you answer once more.
 
+A reply answers a question only if it was recorded after the question was put to you, by
+its place in the goal's records. Its date alone does not decide: a reply that came first,
+even with a later date from a wrong clock, does not count, and you answer once more.
+
 What to do: open `.agent-workflow/goals/<goal id>/events.jsonl` in the goal's folder
 and read its `user_message_recorded` events, to see what was recorded as yours. Answer the
 question again in a normal session in the goal's folder (`goals check` shows it). Then

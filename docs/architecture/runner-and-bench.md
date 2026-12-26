@@ -121,7 +121,8 @@ ledger: spend, active time, step and stall counts, failed reviews per phase,
 session ids, where the run began in the goal's log, why it last ended, and one
 record per step. A record's `left_running` is the process group that step could not
 stop. The key is written only when there is one, so most ledgers do not hold it and an
-older Goals can still read them. A step is recorded as started before its
+older Goals can still read them. An older Goals refuses a ledger that does hold it: go
+on with the newer version, or start a new run. A step is recorded as started before its
 session runs, so after a crash the step with no result is charged its whole
 allotment. The ledger is saved as sorted JSON through a temp file and a rename.
 `src/goals/runner/decide.py` turns the ledger and the goal's state into one
@@ -939,7 +940,8 @@ call. From each such read the run keeps in memory which questions to you were cl
 answered, on which reply, and which phases were accepted, and how often. Each phase
 accepted since then is started again (`start_phase`; a goal the step completed is active
 again), and each question closed or answered since then is put to you again
-(`record_checkpoint` with `needs_user`: replies recorded before that stop counting). These
+(`record_checkpoint` with `needs_user`: replies recorded before that stop counting, by
+their place in the log and not by their date alone). These
 are ordinary events, so an older Goals can read them; nothing in `events.jsonl` is changed
 or removed, and the reply stays there. The reason ends with what was undone. When a part
 fails, or the run has lost its lock (it then writes nothing), the run still ends with
