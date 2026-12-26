@@ -13,13 +13,14 @@ September 2026: a required opening talk, and a side panel in the terminal.
 
 ## What exists today
 
-Checked against the code on 2026-12-26 (`main` at `9b32ce4`). The decisions in
+Checked against the code on 2026-12-26 (`main` at `577a1ef`, which holds round 4,
+pull request #92). The decisions in
 the sections below are unchanged from September.
 
 | Part | In Goals today | Not built |
 |---|---|---|
-| 1. Opening talk | The discovery skill has the agent record what hurts and what you want (`goals assess pain`, `goals assess want`), and tells it to build nothing until the alignment checkpoint closes (`skills/goals-discovery/SKILL.md`). The engine blocks a phase while a recorded, required checkpoint is open. It does not force the talk: the skill lets the agent skip it for a clear goal, and `--unverified` closes the checkpoint without your reply, labelled "not verified". Only `goals run --unattended` refuses the first phase without your recorded reply. | A talk that the engine requires for every goal. The written in/out list. The picture choice. One yes that covers both. |
-| 2. Short and long jobs | `goals run --unattended` gives up on a phase after 3 failed reviews. It ends as stuck when its stall count reaches 3: a step with no accepted phase counts 1, and a step that records nothing counts 2. | The split into short and long jobs. The two counts. The stop at the second time (see section 2). |
+| 1. Opening talk | The discovery skill has the agent record what hurts and what you want (`goals assess pain`, `goals assess want`), and tells it to build nothing until the alignment checkpoint closes (`skills/goals-discovery/SKILL.md`). The engine blocks a phase while a recorded, required checkpoint is open. It does not force the talk: the skill lets the agent skip it for a clear goal, and `--unverified` closes the checkpoint without your reply, labelled "not verified". Only `goals run --unattended` refuses the first phase without your recorded reply. Since round 4, every later phase also needs the kind of goal (`goals assess kind`), and a research goal needs the decision that changes with its answer (`goals assess decision`). | A talk that the engine requires for every goal. The written in/out list. The picture choice. One yes that covers both. |
+| 2. Short and long jobs | Since round 4, a goal made by `goals start` needs a budget of tokens, hours and a finishing condition before a later phase passes (`goals assess budget`). `goals run --unattended` gives up on a phase after 3 failed reviews. It ends as stuck when its stall count reaches 3: a step with no accepted phase counts 1, and a step that records nothing counts 2. | The split into short and long jobs. The two counts. The stop at the second time (see section 2). |
 | 3. Memory | A note becomes a standing rule only when you state it, confirm it after the goal, or promote a choice seen in two goals (`docs/GOAL_EXECUTION_MEMORY.md`). A new chat reads `HANDOFF.md`, which holds other items than the four below. | The four-item pack. A yes or no on each note at the end of a job. |
 | 4. The side panel | The web page (`goals view`). | The side panel. |
 
@@ -102,10 +103,9 @@ The web page stays. It keeps the full story. The panel does not replace it.
 - A second chat with Goals inside the panel.
 - A separate plugin for Claude and another for Codex.
 - A keyword list that guesses whether a change is dangerous.
-- A file stamp that proves which bytes a passing check covered. Open: the
-  round-4 change (pull request #92, not merged on 2026-12-26) records a SHA-256
-  of each input that a check declares. If it merges, this line no longer holds
-  as written.
+- A file stamp that proves which bytes a passing check covered. Overtaken:
+  round 4 (pull request #92, merged on 2026-12-26) records a SHA-256 of each
+  input that a check declares, so this line no longer holds as written.
 - Designing the server or third-party connections during the opening talk.
 
 ## Done when
