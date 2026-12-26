@@ -682,6 +682,25 @@ def test_the_failing_command_stays_named_after_many_swaps(repo: Path) -> None:
     assert "that never ran" in line
 
 
+def test_a_failing_command_is_never_hidden_behind_passing_ones(repo: Path) -> None:
+    _budget()
+    _prove(repo, "P2")
+    passing = ["test -f README.md", "test -d .", "test -e README.md", "test -r README.md",
+               "test -s README.md", "test -d .git"]  # fmt: skip
+    _ok("assess", "precondition", passing[0], "--for", "are the figures here?")
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    for command in [*passing[1:], "test -f missing.csv", "ls"]:
+        runner.invoke(app, ["phase", "review", "P2"])  # runs the command on record now
+        _ok("assess", "precondition", command, "--for", "are the figures here?", "--id", pid)
+
+    out = _ok("phase", "review", "P2")
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    (line,) = [line for line in out.splitlines() if "was replaced" in line]
+    assert f"sha256 {old} (last failed with exit code 1 in P2)" in line
+    assert "2 more that ran, 0 of which failed" in line
+
+
 def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
     _budget()
     pid = _replace_a_failing_precondition(repo)

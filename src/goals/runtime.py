@@ -1467,9 +1467,15 @@ def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
     notes = []
     for pid, hashes in earlier.items():
         ran = [old for old in dict.fromkeys(hashes) if (pid, old) in last]
-        shown = [f"sha256 {old[:12]} ({_last_result(*last[pid, old])})" for old in ran[:limit]]
-        if len(ran) > limit:
-            shown.append(f"{len(ran) - limit} more that ran")
+        # Every one that did not pass is listed, never cut; passes fill up to the limit.
+        failed = [old for old in ran if not last[pid, old][0].get("passed")]
+        passed = [old for old in ran if old not in failed]
+        listed = failed + passed[: max(0, limit - len(failed))]
+        shown = [f"sha256 {old[:12]} ({_last_result(*last[pid, old])})" for old in listed]
+        if len(ran) > len(listed):
+            left = [old for old in ran if old not in listed]
+            hidden = sum(old in failed for old in left)  # 0: failures are all listed
+            shown.append(f"{len(left)} more that ran, {hidden} of which failed")
         never = len(set(hashes)) - len(ran)
         if never:
             shown.append(f"{never} that never ran")
