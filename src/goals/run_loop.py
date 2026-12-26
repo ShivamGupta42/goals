@@ -692,6 +692,11 @@ class _Run:
         accepted = _changed(self.settled.accepted, now.accepted)
         questions = _changed(self.settled.questions, now.questions)
         todo: list[tuple[str, str, Callable[[], object]]] = []  # command, what it does, call
+        if self.settled.research and not now.research:
+            # The yes that allowed it is asked again below, so the change it allowed goes too.
+            # First, because becoming research ends any change-kind question already open.
+            todo.append(("goals assess kind research", "made the goal research again",
+                         partial(_record_kind, self.folder, "research")))
         for phase in reversed(snapshot.phases):
             name = one_line(phase.phase_id)
             if phase.phase_id in accepted:
@@ -706,10 +711,6 @@ class _Run:
                              partial(record_checkpoint, self.folder, phase.phase_id,
                                      item.checkpoint_id, status=CheckpointStatus.NEEDS_USER,
                                      summary=item.asked_summary)))  # not a waiver's words
-        if self.settled.research and not now.research:
-            # The yes that allowed it is asked again above, so the change it allowed goes too.
-            todo.append(("goals assess kind research", "made the goal research again",
-                         partial(_record_kind, self.folder, "research")))
         done, left = [], []
         for command, what, call in todo:
             try:
