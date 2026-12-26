@@ -312,6 +312,12 @@ def check_names(checks: Sequence[tuple[str, ...]], limit: int = 12) -> str:
     return ", ".join(f"{check[0]}/{check[1]}" for check in checks[:limit]) + more
 
 
+def _last_run(v: Verification) -> str:
+    if v.ran:
+        return "failed the last time it ran"
+    return "was not run by the last verify" if v.ran_at else "was never run"
+
+
 def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     """Why an accepted phase's proof is not whole: a check that did not pass, or no review.
 
@@ -324,7 +330,7 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
             fact_type=GateFactType.STALE_PROOF,
             message=(
                 f"{phase.phase_id}'s proof is not whole: its check {v.verification_id} (covers "
-                f"{v.covers}) {'failed the last time it ran' if v.ran else 'was never run'}. "
+                f"{v.covers}) {_last_run(v)}. "
                 f"{_verify_step(phase, v)}, then `goals phase review {phase.phase_id}`."
             ),
             ref=v.verification_id,

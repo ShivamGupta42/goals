@@ -70,6 +70,7 @@ from goals.proof_inputs import (
     input_hashes,
     reads_goal_state,
     resolve_input,
+    stale_reason,
     text_sha256,
 )
 from goals.runner.lock import RUNS_FOLDER, LockError, held_by_a_live_run, hold_lock
@@ -1265,8 +1266,13 @@ def verify_phase(
     check, so a later run hashes them again.
 
     A check an unattended run refuses is not run. One the engine ran before on this
-    evidence keeps that result, as it was, and says why it was ``refused`` beside it.
+    evidence keeps that result, as it was, and says why it was ``refused`` beside it; but
+    not once an input of it, or any changed file of the phase, has moved since. A verify
+    that refuses a check keeps the hashes on record for the changed files, so the audit
+    still shows what moved since they were taken.
     """
+    from goals.audit import _artifact_mismatches  # core imports a view only when it runs
+
     refuse_inside_a_check(f"goals phase verify {phase_id}")
     snapshot = load_active_snapshot(cwd)
     phase = _find_phase(snapshot, phase_id)
@@ -1297,24 +1303,46 @@ def verify_phase(
             raise GoalsError(
                 f"--input {raw}: {why}. An input is a file inside {worktree}, named relative to it."
             )
+    refusals = {v.verification_id: check_refusal(v.command) for v in auto}
+    refused = any(refusals.values())
+    # The hashes of changed files are the phase's, not a check's: one that moved voids all.
+    moved = next(
+        (
+            f"changed file `{found.path}` does not match its record ({found.reason})"
+            for found in (_artifact_mismatches(snapshot, worktree) if refused else [])
+            if found.phase_id == phase_id
+        ),
+        "",
+    )
     results: list[dict] = []
     for v in auto:
-        refusal = check_refusal(v.command)
+        refusal, dropped = refusals[v.verification_id], ""
         if refusal and v.ran:  # only the engine sets ``ran``, and new evidence clears it
-            kept = v.model_dump(exclude={"covers", "kind", "command", "rationale"})
-            results.append({**kept, "refused": refusal})
-            continue
+            why = moved or stale_reason(v, worktree)
+            if not why:
+                kept = v.model_dump(exclude={"covers", "kind", "command", "rationale"})
+                results.append({**kept, "refused": refusal})
+                continue
+            dropped = (
+                f"; its earlier result no longer counts, because {why}: replace the check, or "
+                f"run `goals phase verify {phase_id}` in a watched session"
+            )
         paths = list(dict.fromkeys([*v.inputs, *inputs]))
         hashes = input_hashes(worktree, paths)
+        result = run_check(v.command, worktree, timeout)
         results.append(
             {
                 "verification_id": v.verification_id,
-                **run_check(v.command, worktree, timeout),
+                **result,
+                "output_excerpt": result["output_excerpt"] + dropped,
                 "inputs": paths,
                 "input_sha256": hashes,
             }
         )
-    artifacts = _hash_evidence_artifacts(worktree, phase.evidence)
+    on_record = {a.path: a for a in phase.evidence.artifacts} if refused else {}
+    artifacts = [
+        on_record.get(a.path, a) for a in _hash_evidence_artifacts(worktree, phase.evidence)
+    ]
     event = Event(
         goal_id=snapshot.goal_id,
         event_type=EventType.PHASE_VERIFIED,

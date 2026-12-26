@@ -19,6 +19,7 @@ from typer.main import get_command
 from typer.testing import CliRunner
 
 from goals import cli, runtime
+from goals.audit import build_audit_report
 from goals.cli import app
 from goals.models import Event, EventType, UserMessage
 from goals.proof_inputs import READ_ONLY_COMMANDS, reads_goal_state
@@ -747,20 +748,78 @@ def test_a_refused_verify_does_not_clear_a_failed_rerun(repo: Path, monkeypatch)
     assert "failed when it was run again" in out and "replace the check" in out
 
 
-def test_a_refused_check_whose_input_changed_stays_stale_and_is_told_what_works(
-    repo: Path, monkeypatch
-) -> None:
-    _record(repo, "P2", REFUSED, inputs=["data.csv"])
+def _accept_refused_with(repo: Path, **evidence) -> None:
+    """P2 accepted watched, on checks an unattended run refuses, with this evidence too."""
+    inputs = evidence.pop("inputs", [])
+    checks = [{"covers": f"P2.C{n}", "kind": "auto", "command": REFUSED, "inputs": inputs}
+              for n in (1, 2)]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks, **evidence}))
+    _ok("phase", "evidence", "P2", "--file", str(path))
     for action in ("verify", "review", "accept"):
         _ok("phase", action, "P2")
+
+
+def _mismatches(repo: Path) -> list[str]:
+    report = build_audit_report(active_goal_dir(repo), worktree=repo, strict=True)
+    return [f"{m.phase_id} {m.path}: {m.reason}" for m in report.artifact_mismatches]
+
+
+@pytest.mark.parametrize(
+    "evidence", [{"changed_files": ["data.csv", "README.md"]}, {"inputs": ["data.csv"]}]
+)
+def test_a_refused_check_keeps_no_result_when_what_it_rests_on_changed(
+    repo: Path, monkeypatch, evidence: dict
+) -> None:
+    _accept_refused_with(repo, **evidence)
+    (repo / "data.csv").write_text("2\n")
+    mismatches = _mismatches(repo)
+    assert mismatches == (["P2 data.csv: sha256 mismatch"] if "changed_files" in evidence else [])
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    for _ in range(2):  # a second verify does not hide it either
+        out = _fails("phase", "verify", "P2")
+        assert out.count("[FAIL]") == 2 and "earlier result stays" not in out
+        assert not any(v.ran or v.passed for v in _phase("P2").evidence.verifications)
+        assert _mismatches(repo) == mismatches
+
+    out = _fails("phase", "review", "P2")
+    assert "has no automated check that ran and passed" in out
+
+
+def test_a_refused_verify_says_why_an_earlier_result_was_dropped(
+    repo: Path, monkeypatch
+) -> None:
+    _accept_refused_with(repo, changed_files=["README.md"], inputs=["data.csv"])
+    for phase_id in ("P1", "P3"):
+        _accept(repo, phase_id)
+    _record(repo, "P4", PLAIN)
+    _ok("phase", "verify", "P4")
     (repo / "data.csv").write_text("2\n")
     monkeypatch.setenv("GOALS_UNATTENDED", "1")
 
-    _ok("phase", "verify", "P2")  # not run, so its proof is as old as before
+    out = _fails("phase", "verify", "P2")
 
-    out = _fails("phase", "review", "P2")
+    assert "refused: curl is not allowed in an unattended run" in out
     assert "input `data.csv` changed since the check ran" in out
-    assert "an unattended run refuses its command" in out and "replace the check" in out
+    assert "replace the check" in out and "in a watched session" in out
+    # P2 still says accepted, so the final review says it too, and never "just verify".
+    out = _fails("phase", "review", "P4")
+    assert "was not run by the last verify" in out and "replace the check" in out
+
+
+def test_a_kept_result_keeps_the_hashes_of_the_files_it_was_earned_on(
+    repo: Path, monkeypatch
+) -> None:
+    _accept_refused_with(repo, changed_files=["data.csv"], inputs=["data.csv"])
+    before = _phase("P2").evidence
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    assert "earlier result stays: passed" in _ok("phase", "verify", "P2")
+
+    assert _phase("P2").evidence == before  # the same entries, `hashed_at` too
+    (repo / "data.csv").write_text("2\n")
+    assert _mismatches(repo) == ["P2 data.csv: sha256 mismatch"]
 
 
 def test_new_evidence_does_not_inherit_the_result_of_a_refused_check(
@@ -786,7 +845,7 @@ def test_an_accepted_check_that_is_refused_and_never_ran_is_told_what_works(
 
     out = _fails("phase", "review", "P4")
 
-    (finding,) = [line for line in out.splitlines() if never in line and "never run" in line]
+    (finding,) = [line for line in out.splitlines() if never in line and "was not run" in line]
     assert "an unattended run refuses its command" in finding
     assert "replace the check" in finding and "in a watched session" in finding
     assert "Run `goals phase verify P2`, then" not in finding

@@ -249,8 +249,8 @@ same thing done from a Python script, gets through.
 
 A check command that Goals runs for a session is screened against the same list, more
 strictly than the session's own commands. It is refused and not run, so it proves nothing
-new (a result Goals recorded earlier for the same evidence stays), when it holds a
-refused command, also behind `time`, `env`, `sh -c`, `uv run`, a redirect or a path to
+new (a result Goals recorded earlier for the same evidence stays while the files it
+rests on are unchanged), when it holds a refused command, also behind `time`, `env`, `sh -c`, `uv run`, a redirect or a path to
 the program (`/bin/rm -rf`), inside `$(...)` or in a branch that would not run, and when
 it cannot be read. A goal's preconditions and the rerun of recorded checks
 are screened the same way; a refused recheck is "not rechecked", never a failure.

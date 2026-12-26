@@ -62,7 +62,8 @@ Step by step:
    120-second limit each. It records `ran`, `passed` (exit code 0), the exit
    code, the final 600 characters printed, and a SHA-256 hash of the full
    output. A command that could not start counts as not run. It also hashes each
-   file listed in `changed_files`, and, just before each check runs, each of the
+   file listed in `changed_files` (a verify that refuses a check, in an unattended
+   run, keeps the hashes already recorded), and, just before each check runs, each of the
    check's inputs (`--input`, or an `inputs` list in the evidence). Goals' own
    records are refused as inputs, by `phase evidence` and `phase verify`: Goals
    rewrites them, so the proof would be stale at once. They are everything under
@@ -85,7 +86,8 @@ of reviews, so a pass can never ride on older proof.
 preconditions, and the rerun of recorded checks. So all three are held to the same
 rules: in an unattended run the deny screen (`check_refusal`) refuses a command
 before it starts (it counts as not run and not passed, but a check Goals already ran
-on the same evidence keeps that result; a refused recheck is "not rechecked"); a
+on the same evidence keeps that result while its inputs and the phase's changed files
+still match their hashes; a refused recheck is "not rechecked"); a
 timeout stops the command's whole process tree; output that is not valid text is
 decoded with replacements, never a crash. Preconditions alone run under
 `bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
