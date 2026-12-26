@@ -112,6 +112,8 @@ def test_final_review_reruns_earlier_checks_and_reopens_the_phase(repo: Path) ->
 
     assert "P2" in out and _ids("P2")[0] in out and "goals phase verify P2" in out
     assert "exit code 1" in out
+    # Verifying again can't help a check that only held part-way; the message says what does.
+    assert "record that phase's evidence again" in out
     assert _phase("P2").status != "accepted"
     assert _phase("P3").status == "accepted"
     assert load_active_snapshot(repo).status == "active"

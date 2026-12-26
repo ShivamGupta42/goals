@@ -188,7 +188,8 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
                 f"{phase.phase_id}'s proof is stale and {phase.phase_id} does not count as "
                 f"accepted. Fix the cause, then run `goals phase verify {phase.phase_id}`, "
                 f"`goals phase review {phase.phase_id}` and `goals phase accept "
-                f"{phase.phase_id}`."
+                f"{phase.phase_id}`. If the check could only hold part-way through the goal, "
+                "record that phase's evidence again with one that still holds."
             )
         elif worktree is not None and (reason := stale_reason(v, worktree)):
             message = (
