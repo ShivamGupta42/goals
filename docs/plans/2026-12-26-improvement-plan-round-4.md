@@ -102,3 +102,8 @@ Known gaps of the budget (gate 2):
 - **Hours are recorded, not measured.** Nothing warns or stops on `--hours`.
 - **Only at the end of a turn, and only with a Stop hook.** A single long turn is
   not interrupted, and Codex has no hook that runs this.
+
+- **A verify during the finishing accept (closure review, 26 Dec 06:51).** `goals phase verify` does not take the accept
+  lock. A verify of an accepted phase written in the milliseconds between the finishing rerun's last read and the accept
+  can leave the goal complete with failed checks. `goals finish` still catches it (exit 1). Fix later: pass `guard=` to
+  the accept's write and refuse it if any phase's evidence revision moved after the rerun.
