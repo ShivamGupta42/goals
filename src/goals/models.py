@@ -70,6 +70,7 @@ class GateFactType(StrEnum):
     PRECONDITION_FAILED = "precondition_failed"
     NOT_RECHECKED = "not_rechecked"
     NO_KIND = "no_kind"
+    OPEN_CHECKPOINT = "open_checkpoint"
 
 
 class GateFindingCategory(StrEnum):
@@ -389,6 +390,7 @@ _REF_BEARING_FACTS = frozenset(
         GateFactType.STALE_PROOF,
         GateFactType.PRECONDITION_FAILED,
         GateFactType.NOT_RECHECKED,
+        GateFactType.OPEN_CHECKPOINT,
     }
 )
 
@@ -406,6 +408,8 @@ class GateFinding(BaseModel):
     fact_type: GateFactType
     message: str
     ref: str = ""
+    #: Only the user can settle it, no fix by the agent. For the verdict; never saved.
+    waits_on_user: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
     def _ref_present_for_ref_bearing_facts(self) -> GateFinding:
@@ -428,6 +432,7 @@ _ADDED_FACTS = frozenset(
         GateFactType.PRECONDITION_FAILED,
         GateFactType.NOT_RECHECKED,
         GateFactType.NO_KIND,
+        GateFactType.OPEN_CHECKPOINT,
     }
 )
 

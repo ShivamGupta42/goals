@@ -62,7 +62,8 @@ Step by step:
    120-second limit each. It records `ran`, `passed` (exit code 0), the exit
    code, the final 600 characters printed, and a SHA-256 hash of the full
    output. A command that could not start counts as not run. It also hashes each
-   file listed in `changed_files`, and, just before each check runs, each of the
+   file listed in `changed_files` (a verify that refuses a check, in an unattended
+   run, keeps the hashes already recorded), and, just before each check runs, each of the
    check's inputs (`--input`, or an `inputs` list in the evidence). Goals' own
    records are refused as inputs, by `phase evidence` and `phase verify`: Goals
    rewrites them, so the proof would be stale at once. They are everything under
@@ -84,10 +85,12 @@ of reviews, so a pass can never ride on older proof.
 `_run_check` in `src/goals/runtime.py`: a phase's checks at verify, the goal's
 preconditions, and the rerun of recorded checks. So all three are held to the same
 rules: in an unattended run the deny screen (`check_refusal`) refuses a command
-before it starts (it counts as not run and not passed; a refused recheck is "not
-rechecked"); a timeout stops the command's whole process tree; output that is not
-valid text is decoded with replacements, never a crash. Preconditions alone run
-under `bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
+before it starts (it counts as not run and not passed, but a check Goals already ran
+on the same evidence keeps that result while its inputs and the phase's changed files
+still match their hashes; a refused recheck is "not rechecked"); a
+timeout stops the command's whole process tree; output that is not valid text is
+decoded with replacements, never a crash. Preconditions alone run under
+`bash -o pipefail` (see [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)).
 
 **No checks inside a check.** Every command the executor starts carries
 `GOALS_IN_CHECK=1` in its environment. While it is set (to anything but empty),
@@ -187,14 +190,15 @@ The phase passes only when the list is empty.
 | `check_failed` | a check of kind `auto` was run and exited non-zero |
 | `no_passing_check` | no check counts as proof at all (and none failed) |
 | `criterion_unverified` | an acceptance criterion has no check that counts as proof |
-| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count) |
+| `missing_falsifier` | a load-bearing assumption or a `--proof auto` desired property bound to this phase has no `auto` check covering its id that ran and passed (unattended, one that always succeeds does not count); where the goal finishes, also such an assumption of an accepted phase |
 | `stale_proof` | a passing check's input changed, is missing or cannot be read since it ran, or the check failed when it was run again; it counts for nothing until it is verified again |
 | `not_rechecked` | the last phase's review or accept: the rerun's time cap left checks unrun and you have not accepted that |
+| `open_checkpoint` | where the goal finishes: a required checkpoint of an accepted phase is not passed or waived |
 
 `review_phase` can add four findings about the goal itself, not its evidence:
 `no_kind`, `no_decision`, `no_budget` and `precondition_failed` (see
 [goal lifecycle](goal-lifecycle.md#what-the-goal-itself-must-have)). These four,
-`stale_proof` and `not_rechecked` are saved under `added_findings`, not `findings`: an older
+`stale_proof`, `not_rechecked` and `open_checkpoint` are saved under `added_findings`, not `findings`: an older
 Goals refuses a type it does not know there, but drops a field it does not know.
 
 ## When does a check count as proof?

@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
+    checkpoint_is_asked,
     checkpoint_waits_on_user,
     is_user_checkpoint,
     phase_checkpoint_blockers,
@@ -21,6 +22,7 @@ from goals.models import (
     GateResult,
     GateVerdict,
     GoalSnapshot,
+    GoalStatus,
     Phase,
     PhaseStatus,
     PreconditionResult,
@@ -66,15 +68,15 @@ def goal_findings(
     checked: Sequence[PreconditionResult],
     *,
     in_run: bool = False,
-    finishing: bool = False,
+    finishing: str = "",
 ) -> list[GateFinding]:
     """What the goal itself still lacks before ``phase_id`` can pass or be accepted.
 
     ``checked`` holds the precondition results to judge: the ones just run for a review,
     or the ones recorded on the phase for an accept. ``in_run`` means a step of a live
     `goals run` (see ``goals.runtime.in_a_run``), whose caps stand in for the budget.
-    ``finishing`` words a precondition the unattended run refused for where the goal
-    finishes.
+    ``finishing`` holds the commands that finish the goal, where it finishes: said for a
+    precondition the unattended run refused.
     """
     if not goal_rules_apply(snapshot, phase_id):
         return []
@@ -128,11 +130,14 @@ def goal_findings(
             )
         elif result.exit_code is not None:
             why = f"failed with exit code {result.exit_code}"
-        elif _refused_here(precondition.command):
+        elif _was_refused(result, precondition.command):
             step = "Finish the goal" if finishing else "Run this step"
+            commands = finishing or f"`goals phase review {phase_id}`"
             why = (
                 f"was not run, because an unattended run refuses it. {step} in a watched "
-                "session, where it may run"
+                f"session, where it may run: {commands}"
+                if _refused_here(precondition.command)
+                else "was not run, because an unattended run refused it; this session may run it"
             )
         else:
             why = "gave no exit code: it timed out or could not start"
@@ -149,27 +154,41 @@ def goal_findings(
     return findings
 
 
-def precondition_findings(snapshot: GoalSnapshot) -> list[GateFinding]:
+def precondition_findings(snapshot: GoalSnapshot, accepting: str = "") -> list[GateFinding]:
     """The goal's preconditions that did not pass when last run for its last phase.
 
     Where a goal finishes, they are run again for that phase first (see
     ``goals.runtime.rerun_checks``), so a file deleted after the review is found.
+    ``accepting`` names the phase whose accept would finish the goal, if not the last.
     """
     last = snapshot.phases[-1]
+    phase_id = accepting or last.phase_id
+    # The refused result is on record, so an accept alone is refused: a review runs it again.
+    commands = f"`goals phase review {phase_id}`, then `goals phase accept {phase_id}`"
+    if snapshot.status == GoalStatus.COMPLETE:
+        commands = "`goals finish`"
     return [
         finding
         for finding in goal_findings(
-            snapshot, last.phase_id, last.precondition_results, finishing=True
+            snapshot, last.phase_id, last.precondition_results, finishing=commands
         )
         if finding.fact_type == GateFactType.PRECONDITION_FAILED
     ]
 
 
 def _refused_here(command: str) -> bool:
-    """Whether this (unattended) run refuses the command: such a result is a refusal."""
+    """Whether this (unattended) run refuses the command."""
     from goals.runtime import check_refusal  # it imports this module
 
     return bool(check_refusal(command))
+
+
+def _was_refused(result: PreconditionResult, command: str) -> bool:
+    """Whether the result is an unattended run's refusal, which is then all its output."""
+    from goals.runtime import screen_refusal  # it imports this module
+
+    refusal = screen_refusal(command)
+    return bool(refusal) and result.output_sha256 == text_sha256(refusal)
 
 
 def goal_notes(snapshot: GoalSnapshot) -> list[str]:
@@ -210,6 +229,17 @@ def _tasks_without_adds(snapshot: GoalSnapshot, limit: int = 3) -> list[str]:
     return notes
 
 
+def _verify_step(phase: Phase, v: Verification) -> str:
+    """How to get a new result for this check: verify, where this run may run it."""
+    if not _refused_here(v.command):
+        return f"Run `goals phase verify {phase.phase_id}`"
+    return (
+        "A verify here does not run it, because an unattended run refuses its command: "
+        f"replace the check with one that may run here (record {phase.phase_id}'s evidence "
+        f"again), or, in a watched session, run `goals phase verify {phase.phase_id}`"
+    )
+
+
 def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
     """One finding per check of this phase that passed once and no longer counts.
 
@@ -230,7 +260,7 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
                 f"Check {v.verification_id} in {phase.phase_id} (covers {v.covers}) passed "
                 f"when it was verified and failed when it was run again ({code}), so "
                 f"{phase.phase_id}'s proof is stale and {phase.phase_id} does not count as "
-                f"accepted. Fix the cause, then run `goals phase verify {phase.phase_id}`, "
+                f"accepted. Fix the cause. {_verify_step(phase, v)}, then "
                 f"`goals phase review {phase.phase_id}` and `goals phase accept "
                 f"{phase.phase_id}`. If the check could only hold part-way through the goal, "
                 "record that phase's evidence again with one that still holds."
@@ -238,7 +268,7 @@ def stale_proof(phase: Phase, worktree: Path | None) -> list[GateFinding]:
         elif worktree is not None and (reason := stale_reason(v, worktree)):
             message = (
                 f"Check {v.verification_id} (covers {v.covers}) is stale: {reason}. "
-                f"Run `goals phase verify {phase.phase_id}` again."
+                f"{_verify_step(phase, v)} again."
             )
         else:
             continue
@@ -283,6 +313,12 @@ def check_names(checks: Sequence[tuple[str, ...]], limit: int = 12) -> str:
     return ", ".join(f"{check[0]}/{check[1]}" for check in checks[:limit]) + more
 
 
+def _last_run(v: Verification) -> str:
+    if v.ran:
+        return "failed the last time it ran"
+    return "was not run by the last verify" if v.ran_at else "was never run"
+
+
 def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     """Why an accepted phase's proof is not whole: a check that did not pass, or no review.
 
@@ -290,16 +326,13 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     a phase that still says accepted. A rerun's own failures are told by ``stale_proof``.
     """
     checks = phase.evidence.verifications if phase.evidence is not None else []
-    again = (
-        f"Run `goals phase verify {phase.phase_id}`, then `goals phase review {phase.phase_id}`."
-    )
     findings = [
         GateFinding(
             fact_type=GateFactType.STALE_PROOF,
             message=(
                 f"{phase.phase_id}'s proof is not whole: its check {v.verification_id} (covers "
-                f"{v.covers}) {'failed the last time it ran' if v.ran else 'was never run'}. "
-                f"{again}"
+                f"{v.covers}) {_last_run(v)}. "
+                f"{_verify_step(phase, v)}, then `goals phase review {phase.phase_id}`."
             ),
             ref=v.verification_id,
         )
@@ -325,6 +358,64 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     ]
 
 
+def unproven_assumptions(snapshot: GoalSnapshot, phase: Phase) -> list[GateFinding]:
+    """What the phase's own review would say now of its load-bearing assumptions: one can be
+    bound to a phase after it was accepted."""
+    load_bearing, _ = proof_targets(snapshot, phase.phase_id)
+    phase_id = phase.phase_id
+    return [
+        finding.model_copy(
+            update={
+                "message": (
+                    f"{phase_id} is accepted, but its review would not pass now: "
+                    f"{finding.message} To add the check, record all of {phase_id}'s evidence "
+                    f"again with it (`goals phase evidence {phase_id} --file <evidence.json>`), "
+                    f"run `goals phase verify {phase_id}`, `goals phase review {phase_id}` and "
+                    f"`goals phase accept {phase_id}`, then run this command again."
+                )
+            }
+        )
+        for finding in _evidence_findings(
+            phase, phase.evidence or Evidence(), load_bearing, unattended=unattended_run()
+        )
+        if finding.fact_type == GateFactType.MISSING_FALSIFIER
+    ]
+
+
+def _open_checkpoints(phase: Phase) -> list[GateFinding]:
+    """The checkpoints that would block the phase's own review now: one can be opened on a
+    phase after it was accepted."""
+    findings = []
+    for checkpoint in phase.checkpoints:
+        alone = phase.model_copy(update={"checkpoints": [checkpoint]})
+        target = f"{phase.phase_id} {checkpoint.checkpoint_id}"
+        record = f"goals checkpoint record {target}"
+        when = "When it is met"
+        if is_user_checkpoint(checkpoint):
+            when = "On the user's yes"
+            if not checkpoint_is_asked(checkpoint):
+                when = f"Run `{record} --status needs_user`, ask the user and end your turn; on their yes"
+        findings += [
+            GateFinding(
+                fact_type=GateFactType.OPEN_CHECKPOINT,
+                message=(
+                    f"{phase.phase_id} is accepted, but its review would not pass now: {issue} "
+                    f"{when} run `{record} --status passed`, or drop it with `goals checkpoint "
+                    f'waive {target} --reason "<why>"`, then run this command again.'
+                ),
+                ref=f"{phase.phase_id}/{checkpoint.checkpoint_id}",
+                waits_on_user=checkpoint_waits_on_user(checkpoint),
+            )
+            for issue in phase_checkpoint_blockers(alone)
+        ]
+    return findings
+
+
+def not_rechecked_phase_id(snapshot: GoalSnapshot) -> str:
+    """The phase the ``not-rechecked`` question is recorded on: the last one."""
+    return snapshot.phases[-1].phase_id
+
+
 def rerun_findings(
     snapshot: GoalSnapshot,
     not_rechecked: Sequence[SkippedCheck],
@@ -341,9 +432,10 @@ def rerun_findings(
     to be accepted. ``accepted`` holds the checks the rerun left out that the user agreed to
     finish without; ``refused`` those of ``not_rechecked`` left out because an unattended
     run refuses their commands (the rest met the time cap). With a ``worktree``, a check
-    of another phase whose declared input changed stands against finishing too. Checks
-    that only ask Goals about the goal are listed elsewhere and stand against nothing (see
-    ``goals.proof_inputs.reads_goal_state``).
+    of another phase whose declared input changed stands against finishing too, and so does
+    a load-bearing assumption of an accepted phase that no check of it proves, and a
+    required checkpoint of one that is open. Checks that only ask Goals about the goal are
+    listed elsewhere and stand against nothing (see ``goals.proof_inputs.reads_goal_state``).
     """
     others = [phase for phase in snapshot.phases if phase.phase_id != reviewing]
     findings = [finding for phase in others for finding in stale_proof(phase, worktree)]
@@ -353,10 +445,17 @@ def rerun_findings(
         if phase.status == PhaseStatus.ACCEPTED or phase.phase_id == finishing
         for finding in unproven_acceptance(phase)
     ]
+    findings += [
+        finding
+        for phase in others
+        if phase.status == PhaseStatus.ACCEPTED and phase.phase_id != finishing
+        for finding in [*unproven_assumptions(snapshot, phase), *_open_checkpoints(phase)]
+    ]
     cut = [check for check in not_rechecked if check not in accepted]
     if not cut:
         return findings
-    record = f"goals checkpoint record {snapshot.phases[-1].phase_id} {NOT_RECHECKED_CHECKPOINT}"
+    asked_on = not_rechecked_phase_id(snapshot)
+    record = f"goals checkpoint record {asked_on} {NOT_RECHECKED_CHECKPOINT}"
     capped = [check for check in cut if check not in refused]
     refusals = [check for check in cut if check in refused]
     reasons = []
@@ -382,6 +481,7 @@ def rerun_findings(
                 f"{APPROVAL_ROUTE} {' '.join(other_ways)}"
             ),
             ref=NOT_RECHECKED_CHECKPOINT,
+            waits_on_user=not refusals,  # a refused check can be replaced
         )
     )
     return findings
@@ -522,10 +622,15 @@ def review_phase(
     if findings:
         if not unproven:
             summary = "The goal is not ready for this phase."
+        verdict = _blocked_after_cap(capped_attempt, max_attempts)
+        summary = _summary(summary, capped_attempt, max_attempts)
+        if all(finding.waits_on_user for finding in findings):  # not a failed attempt
+            verdict = GateVerdict.NEEDS_HUMAN
+            summary = "Only the user can settle what is left. Ask them if you have not yet."
         return GateResult(
             gate_id="phase-review",
-            verdict=_blocked_after_cap(capped_attempt, max_attempts),
-            summary=_summary(summary, capped_attempt, max_attempts),
+            verdict=verdict,
+            summary=summary,
             p0=[finding.message for finding in findings],
             p2=list(notes),
             findings=findings,

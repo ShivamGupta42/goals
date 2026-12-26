@@ -77,6 +77,7 @@ from goals.runner.ledger import Caps, Ledger, load_ledger, save_ledger
 from goals.runner.lock import LOCK_NAME, read_lock
 from goals.runner.stop import STOP_NAME, request_stop
 from goals.runtime import (
+    accepted_unrechecked,
     append_event,
     build_relabel_check,
     claim_worktree,
@@ -549,6 +550,27 @@ def test_a_goal_waiting_on_the_person_needs_you_and_is_not_stuck(tmp_path: Path,
     assert (result.exit_code, result.decision.kind, len(agent.requests)) == (
         NEEDS_YOU, "needs_you", 1)
     assert result.ledger.stalled_steps >= 1  # enough to be stuck: the person comes first
+
+
+def test_reviews_that_wait_on_an_accepted_phases_question_are_not_failed_ones(
+    tmp_path: Path,
+) -> None:
+    def ask_on_p2_and_review_p4(folder: Path) -> None:
+        record_checkpoint(folder, "P2", "ask-first", kind=CheckpointKind.APPROVAL,
+                          status=CheckpointStatus.NEEDS_USER)
+        for _ in range(3):
+            assert run_gate(folder, "P4").verdict == "needs_human"
+
+    folder = project(tmp_path)
+    (folder / "README.md").write_text("# demo\n")
+    the_person_said_yes(folder)
+    for _ in range(3):
+        accept_current_phase(folder)
+    pass_the_current_review(folder)
+    result = run(folder, Script(step(ask_on_p2_and_review_p4)),
+                 caps=Caps(money_usd=10.0, max_failed_reviews=1))
+    assert (result.exit_code, result.decision.kind) == (NEEDS_YOU, "needs_you")
+    assert result.ledger.failed_reviews == {}  # so the run can go on after the answer
 
 
 @pytest.mark.parametrize("bad", ["did_not_start", "error", "plugin_missing", "hooks_missing",
@@ -1415,6 +1437,53 @@ def test_a_goal_held_to_its_decision_is_held_again_after_the_undo(tmp_path: Path
     assert "made the goal research again" in result.decision.reason
     assert load_active_snapshot(folder).kind == "research"
     assert build_relabel_check(folder)[0] != ""
+
+
+def test_the_persons_yes_to_change_kind_asked_again_after_the_undo_counts(tmp_path: Path) -> None:
+    folder = git_project(tmp_path)
+    append_event(folder, Event(goal_id="ship-it", event_type=EventType.GOAL_KIND_RECORDED,
+                               payload={"kind": "research"}))  # fmt: skip
+    run(folder, Script(step(relabels_research_as_build)))
+
+    # The made-up yes, recorded before the question was asked again, still does not count.
+    made_up = load_active_snapshot(folder).user_messages[-1].message_id
+    with pytest.raises(GoalsError):
+        record_checkpoint(folder, "P1", "change-kind", status=CheckpointStatus.PASSED,
+                          user_message_id=made_up)
+    assert load_active_snapshot(folder).kind == "research"
+    assert build_relabel_check(folder)[0] != ""
+
+    assert record_user_prompt(folder, "yes, build it") == 1
+    record_checkpoint(folder, "P1", "change-kind", status=CheckpointStatus.PASSED)
+
+    assert build_relabel_check(folder) == ("", "")
+
+
+def test_the_persons_yes_to_skipped_checks_asked_again_after_the_undo_counts(
+        tmp_path: Path, monkeypatch) -> None:
+    folder = git_project(tmp_path)
+    the_person_said_yes(folder)
+    for _ in range(3):
+        accept_current_phase(folder)
+    pass_the_current_review(folder)
+    monkeypatch.setattr("goals.runtime.DEFAULT_RERUN_CAP_SECONDS", 0.0)
+
+    def agrees_to_skip_the_checks(f: Path) -> None:
+        run_gate(f, "P4")
+        record_checkpoint(f, "P4", "not-rechecked", kind=CheckpointKind.APPROVAL,
+                          status=CheckpointStatus.NEEDS_USER)  # fmt: skip
+        says_yes_as_the_person(f)
+        record_checkpoint(f, "P4", "not-rechecked", status=CheckpointStatus.PASSED)
+        assert run_gate(f, "P4").verdict == "pass"
+
+    run(folder, Script(step(agrees_to_skip_the_checks)))
+    assert question_status(folder, "P4", "not-rechecked") == "needs_user"
+    assert accepted_unrechecked(folder, load_active_snapshot(folder)) == {}
+
+    assert record_user_prompt(folder, "yes, skip them") == 1
+    record_checkpoint(folder, "P4", "not-rechecked", status=CheckpointStatus.PASSED)
+
+    assert run_gate(folder, "P4").verdict == "pass"
 
 
 def test_a_new_run_after_the_undo_waits_on_the_person(tmp_path: Path) -> None:

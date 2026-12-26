@@ -73,7 +73,7 @@ stateDiagram-v2
     Review --> Passed: PASS
     Review --> Building: FAIL, under the cap
     Review --> Blocked: BLOCKED, failed reviews reached the cap
-    Review --> Waiting: NEEDS_HUMAN, a required checkpoint waits on the user
+    Review --> Waiting: NEEDS_HUMAN, only the user's answer is missing
     Waiting --> Building: the user replies and the checkpoint is closed
     Blocked --> Building: only after help, the engine does not lock the phase
     Passed --> Recorded: new evidence clears the pass
@@ -112,8 +112,10 @@ event; older logs may still hold one.
 3. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
    on the user, otherwise `FAIL` (or `BLOCKED` at the cap).
 4. The goal lacks something (see below), no evidence is recorded, or the evidence
-   is not proven by execution: `FAIL` (or `BLOCKED`). All that applies is listed
-   together. See [proof](proof.md) for the findings about evidence.
+   is not proven by execution: `FAIL` (or `BLOCKED`), but `NEEDS_HUMAN` when only
+   the user can settle all of it (a question of another phase put to them, checks
+   the rerun's time cap cut). All that applies is listed together. See
+   [proof](proof.md) for the findings about evidence.
 5. Otherwise `PASS`. Notes that block nothing are listed with any verdict.
 
 **Accept** (`transition_phase(..., "accept")` in `src/goals/runtime.py`)
@@ -132,7 +134,8 @@ refuses unless all of these hold:
    when run again, none is left unrun (by the time cap, or refused in an unattended
    run) without your yes, no check of any phase has a changed input, the goal's
    preconditions pass when run again, and every accepted phase still has a passing
-   review of its proof (see [proof](proof.md#run-again-before-the-goal-finishes)).
+   review of its proof, meets item 2, and meets item 4 for its load-bearing
+   assumptions (see [proof](proof.md#run-again-before-the-goal-finishes)).
    The rerun can take minutes, so the accept then judges items 1 to 6 and 8 again on
    what is on record after it, and its write is refused if anything but a user's
    message is recorded after that look. The review of the last phase does the same

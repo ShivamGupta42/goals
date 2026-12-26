@@ -11,18 +11,22 @@ from goals.empty_checks import empty_checks, shown_command
 from goals.gates import (
     auto_check_proves,
     goal_findings,
+    not_rechecked_phase_id,
     proof_targets,
     review_phase,
     revision_blocks,
     stale_proof,
     unattended_run,
+    unproven_assumptions,
 )
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
     ArchitectureCheckReport,
     CapabilityCheckReport,
     CheckpointStatus,
+    GateFactType,
     GateFindingCategory,
+    GateResult,
     GateVerdict,
     GoalIssue,
     GoalIssueReport,
@@ -236,6 +240,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         issues.extend(_stale_proof_issues(snapshot, phase, refs))
         if phase.status == PhaseStatus.ACCEPTED:
             issues.extend(_unproven_property_issues(snapshot, phase, refs))
+            issues.extend(_unproven_assumption_issues(snapshot, phase, refs))
             if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
                 issues.append(
                     GoalIssue(
@@ -290,8 +295,20 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         if phase.reviews:
             latest = phase.reviews[-1]
             category = representative_category(latest.all_findings)
-            if latest.verdict == GateVerdict.NEEDS_HUMAN and not any(
-                checkpoint_waits_on_user(checkpoint) for checkpoint in phase.checkpoints
+            unasked = _unasked_not_rechecked(snapshot, latest)
+            if unasked:
+                issues.append(
+                    GoalIssue(
+                        severity="p1",
+                        area="gate",
+                        summary=f"{phase.phase_id} latest review needs a yes nobody asked for.",
+                        suggested_action=unasked,
+                        evidence_refs=refs,
+                        category=category,
+                    )
+                )
+            elif latest.verdict == GateVerdict.NEEDS_HUMAN and not _still_waits(
+                snapshot, phase, latest
             ):
                 # The gate only says needs_human while a checkpoint waits on the
                 # user. Once they've answered, that verdict is stale: don't keep
@@ -344,6 +361,43 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     return issues
 
 
+def _still_waits(snapshot: GoalSnapshot, phase: Phase, review: GateResult) -> bool:
+    """Whether a question that a needs_human review waited on is still open: one of the
+    phase's own, or one of another phase that the review names."""
+    named = {f.ref for f in review.all_findings if f.fact_type == GateFactType.OPEN_CHECKPOINT}
+    named |= {
+        f"{not_rechecked_phase_id(snapshot)}/{f.ref}"
+        for f in review.all_findings
+        if f.fact_type == GateFactType.NOT_RECHECKED
+    }
+    return any(
+        checkpoint_waits_on_user(checkpoint)
+        for other in snapshot.phases
+        for checkpoint in other.checkpoints
+        if other.phase_id == phase.phase_id
+        or f"{other.phase_id}/{checkpoint.checkpoint_id}" in named
+    )
+
+
+def _unasked_not_rechecked(snapshot: GoalSnapshot, review: GateResult) -> str:
+    """What a needs_human review said of checks the rerun left out, while the user has not
+    been asked about them since: the agent's turn."""
+    if review.verdict != GateVerdict.NEEDS_HUMAN:
+        return ""
+    asked_on = not_rechecked_phase_id(snapshot)
+    return " ".join(
+        f.message
+        for f in review.all_findings
+        if f.fact_type == GateFactType.NOT_RECHECKED
+        and not any(
+            c.checkpoint_id == f.ref and c.updated_at >= review.created_at
+            for phase in snapshot.phases
+            if phase.phase_id == asked_on
+            for c in phase.checkpoints
+        )
+    )
+
+
 def _revision_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
     """After a Discovery revision, say what has to be redone until it is."""
     if not snapshot.discovery_revisions or not snapshot.phases:
@@ -364,6 +418,32 @@ def _revision_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
                 + (f", then re-review {', '.join(rereview)}." if rereview else ".")
             ),
         )
+    ]
+
+
+def _unproven_assumption_issues(
+    snapshot: GoalSnapshot, phase: Phase, refs: list[str]
+) -> list[GoalIssue]:
+    """An accepted phase's load-bearing assumption that no check of it proves: the goal can't
+    finish on it, so say so before the last review does."""
+    statements = dict(proof_targets(snapshot, phase.phase_id)[0])
+    return [
+        GoalIssue(
+            severity="p1",
+            area="gate",
+            summary=(
+                f"{phase.phase_id} is accepted, but no check that ran and passed proves its "
+                f"load-bearing assumption {finding.ref}: {statements[finding.ref]}."
+            ),
+            detail=finding.message,
+            suggested_action=(
+                f"Add an automated check covering {finding.ref} to {phase.phase_id}'s "
+                f"evidence, run `goals phase verify {phase.phase_id}`, then review and "
+                "accept it again."
+            ),
+            evidence_refs=refs,
+        )
+        for finding in unproven_assumptions(snapshot, phase)
     ]
 
 
