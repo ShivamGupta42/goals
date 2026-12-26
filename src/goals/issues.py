@@ -16,6 +16,7 @@ from goals.gates import (
     revision_blocks,
     stale_proof,
     unattended_run,
+    unproven_assumptions,
 )
 from goals.merge_readiness import analyze_merge_readiness
 from goals.models import (
@@ -238,6 +239,7 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         issues.extend(_stale_proof_issues(snapshot, phase, refs))
         if phase.status == PhaseStatus.ACCEPTED:
             issues.extend(_unproven_property_issues(snapshot, phase, refs))
+            issues.extend(_unproven_assumption_issues(snapshot, phase, refs))
             if not phase.reviews or phase.reviews[-1].verdict != GateVerdict.PASS:
                 issues.append(
                     GoalIssue(
@@ -406,6 +408,32 @@ def _revision_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
                 + (f", then re-review {', '.join(rereview)}." if rereview else ".")
             ),
         )
+    ]
+
+
+def _unproven_assumption_issues(
+    snapshot: GoalSnapshot, phase: Phase, refs: list[str]
+) -> list[GoalIssue]:
+    """An accepted phase's load-bearing assumption that no check of it proves: the goal can't
+    finish on it, so say so before the last review does."""
+    statements = dict(proof_targets(snapshot, phase.phase_id)[0])
+    return [
+        GoalIssue(
+            severity="p1",
+            area="gate",
+            summary=(
+                f"{phase.phase_id} is accepted, but no check that ran and passed proves its "
+                f"load-bearing assumption {finding.ref}: {statements[finding.ref]}."
+            ),
+            detail=finding.message,
+            suggested_action=(
+                f"Add an automated check covering {finding.ref} to {phase.phase_id}'s "
+                f"evidence, run `goals phase verify {phase.phase_id}`, then review and "
+                "accept it again."
+            ),
+            evidence_refs=refs,
+        )
+        for finding in unproven_assumptions(snapshot, phase)
     ]
 
 

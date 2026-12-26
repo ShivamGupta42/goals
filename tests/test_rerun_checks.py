@@ -1657,6 +1657,43 @@ def test_an_optional_open_checkpoint_does_not_block_the_finish(repo: Path) -> No
     assert load_active_snapshot(repo).status == "complete"
 
 
+def _check_without_a_trace(repo: Path) -> list[str]:
+    """What a plain `goals check` lists of P2 under Blocking Signals; it must record nothing."""
+    log = next(repo.glob(".agent-workflow/goals/*/events.jsonl"))
+    before = log.read_bytes()
+    out = _ok("check")
+    assert log.read_bytes() == before
+    return [line for line in out.splitlines() if line.startswith("- [p") and "P2" in line]
+
+
+def test_plain_check_lists_an_unproven_assumption_of_an_accepted_phase(
+    repo: Path, monkeypatch
+) -> None:
+    _ready_for_final_review(repo)
+    assumption_id = _assume("P2", "--depends")
+    ran = []
+    monkeypatch.setattr(runtime, "run_check", lambda *args, **kwargs: ran.append(args))
+
+    (line,) = _check_without_a_trace(repo)
+
+    assert "P2 is accepted" in line and assumption_id in line and "the data is complete" in line
+    assert "goals phase verify P2" in line and ran == []
+    monkeypatch.undo()
+    monkeypatch.chdir(repo)
+    _prove_with(repo, "P2", assumption_id)
+    assert _check_without_a_trace(repo) == []
+
+
+def test_plain_check_lists_an_open_checkpoint_of_an_accepted_phase(repo: Path) -> None:
+    _ready_for_final_review(repo)
+    assert _check_without_a_trace(repo) == []
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+
+    lines = _check_without_a_trace(repo)
+
+    assert any("P2 checkpoint is not complete: May we ship?" in line for line in lines)
+
+
 # --- a review that only the user can settle is not a failed attempt ---------------------- #
 @pytest.fixture(params=["attended", "unattended"])
 def last_review(repo: Path, monkeypatch, request):

@@ -358,7 +358,7 @@ def unproven_acceptance(phase: Phase) -> list[GateFinding]:
     ]
 
 
-def _unproven_assumptions(snapshot: GoalSnapshot, phase: Phase) -> list[GateFinding]:
+def unproven_assumptions(snapshot: GoalSnapshot, phase: Phase) -> list[GateFinding]:
     """What the phase's own review would say now of its load-bearing assumptions: one can be
     bound to a phase after it was accepted."""
     load_bearing, _ = proof_targets(snapshot, phase.phase_id)
@@ -444,7 +444,7 @@ def rerun_findings(
         finding
         for phase in others
         if phase.status == PhaseStatus.ACCEPTED and phase.phase_id != finishing
-        for finding in [*_unproven_assumptions(snapshot, phase), *_open_checkpoints(phase)]
+        for finding in [*unproven_assumptions(snapshot, phase), *_open_checkpoints(phase)]
     ]
     cut = [check for check in not_rechecked if check not in accepted]
     if not cut:
