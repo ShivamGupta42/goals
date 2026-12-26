@@ -779,10 +779,6 @@ def _commands_in(
             at = close
         elif two in ("$'", '$"') and not quoted and not in_quotes and end != "<<":
             raise ValueError(f"bash reads {two}...' otherwise than sh")
-        elif text.startswith("\\\n", at + 1) and (
-            char == "$" or (char in "<>&|;" and not quoted and not in_quotes and end != "<<")
-        ):
-            raise ValueError(f"a backslash-newline after {char} joins it to what follows")
         elif two == "$(":
             inner, at = _commands_in(text, at + 2, ")")
             commands += inner
@@ -1074,16 +1070,24 @@ def _refused_prefix(command: str, shell_around: bool = False) -> str | None:
 
 
 def check_refusal(command: str) -> str:
-    """Why an unattended run refuses to run this command, or "" when it may run it."""
+    """Why an unattended run refuses to run this command, or "" when it may run it.
+
+    A backslash-newline anywhere is refused before anything is read: a shell joins the
+    lines, so it can make one form out of two halves the screen judges apart, and a
+    recorded check never needs one (one line works).
+    """
     if not unattended_run():
         return ""
+    unreadable = (
+        "refused: the command cannot be read, so it cannot be held to the refused list "
+        "in an unattended run"
+    )
+    if "\\\n" in command:
+        return f"{unreadable} (it has a backslash-newline: write the check on one line)"
     try:
         refused = _refused_prefix(command)
     except (ValueError, RecursionError):
-        return (
-            "refused: the command cannot be read, so it cannot be held to the refused list "
-            "in an unattended run"
-        )
+        return unreadable
     return f"refused: {refused} is not allowed in an unattended run" if refused else ""
 
 

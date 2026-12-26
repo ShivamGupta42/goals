@@ -407,10 +407,6 @@ def test_a_form_only_bash_reads_counts_as_unreadable(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        # a backslash-newline that joins a sign to what bash then reads as one form
-        "$\\\n'git' push",
-        "cat <\\\n(git push)",
-        "ls &\\\n>/dev/null",
         # bash forms in a here-document body a shell runs
         *(f"cat <<'EOF' | bash\n{form}\nEOF" for form in BASH_FORMS),
         "cat <<EOF | sh\ncoproc git push\nEOF",
@@ -442,12 +438,45 @@ def test_more_forms_only_bash_reads_count_as_unreadable(command: str) -> None:
         "ls 2>&1 >/dev/null",
         "case x in x) ls ;; esac",
         "test -f a || test -f b",
-        "ls | \\\n  grep x",
         "cat <<'EOF' | sh\nls && env A=1 true\nEOF",
     ],
 )
 def test_a_form_both_shells_read_alike_is_still_judged(command: str) -> None:
     assert runtime._refused_prefix(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "f(\\\n)(git push); f",
+        "$\\\n'git' push",
+        "cat <\\\n(git push)",
+        "pytest \\\n-q",
+        "echo 'a\\\nb'",  # even inside quotes: one line always works
+    ],
+)
+def test_unattended_any_backslash_newline_is_refused(monkeypatch, command: str) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    refusal = runtime.check_refusal(command)
+
+    assert refusal.startswith("refused: the command cannot be read") and "one line" in refusal
+
+
+def test_unattended_the_same_command_on_one_line_is_judged(monkeypatch) -> None:
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    assert runtime.check_refusal("pytest -q") == ""
+
+
+def test_unattended_a_continued_check_is_not_run(repo: Path, monkeypatch) -> None:
+    _record(repo, "P1", "touch ran.flag; test -f \\\nREADME.md")
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    results = runtime.verify_phase(repo, "P1")
+
+    assert {(r["ran"], r["passed"]) for r in results} == {(False, False)}
+    assert not (repo / "ran.flag").exists()
 
 
 @pytest.mark.parametrize("command", BASH_FORMS)
