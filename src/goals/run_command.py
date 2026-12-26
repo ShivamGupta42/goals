@@ -1045,7 +1045,9 @@ def _plan(options: RunOptions, *, cwd: Path, out: Writer, now: Callable[[], date
             raise GoalsError(
                 f"run {run_id} was stopped by the reply check: a reply was recorded that the run "
                 "did not deliver, so it may not be yours, and the run is not started again. "
-                f"Check the replies in {goal_dir / 'events.jsonl'}. If one is not yours, put the "
+                "It asked the questions again and reopened the phases itself, as far as its "
+                f"reason says. Check the replies in {goal_dir / 'events.jsonl'}. If one that is "
+                "not yours still counts, put the "
                 "question to you again (`goals checkpoint record <phase> <checkpoint> --status "
                 "needs_user`: replies recorded before that stop counting). Then start a new run "
                 "with a new --run-id: it counts replies recorded before it starts as already "

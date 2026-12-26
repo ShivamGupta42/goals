@@ -395,7 +395,10 @@ prompts.
    session id (`--session-id`), the budget, the step's clock, `StepRequest.env` laid
    over `base_env`, and in the step's log folder the record `session.jsonl` and the
    pid file `session.pid`. The stop check is asked every poll; a yes sends SIGINT to
-   the session's group, then SIGTERM, then SIGKILL. A step with a note passes it with
+   the session's group, then SIGTERM, then SIGKILL. Under a token allotment the same
+   check also counts the tokens in this run's record so far (`tokens_so_far`: each
+   `assistant` message id once, over the four counters of its `usage`) and says yes once
+   they reach the allotment. A step with a note passes it with
    `--append-system-prompt`. A reply step resumes the session that asked instead (see
    [Your reply](#your-reply)).
 3. The outcome (`step_outcome`), first rule that matches:
@@ -406,6 +409,7 @@ prompts.
 | has no start record (`system/init`), its clock ran out first included | `did_not_start` |
 | has a start record that does not list the goals plugin from the plugin folder | `plugin_missing` |
 | has no `SessionStart` hook response, or one that did not succeed | `hooks_missing` |
+| was stopped at its token allotment | `tokens_hit`: charged as a cut-off step, and the run goes on as after any step that used its allotment |
 | otherwise | its state by `step_state` |
 
 Cost and tokens are unknown (None), so the loop charges the step's whole allotment,
@@ -474,6 +478,12 @@ only):
   SessionStart hook, then the UserPromptSubmit hook, then the start record; at the
   end the Stop hook, then the result record, the last line. No hook record names the
   plugin it came from.
+- One API response shows as one or more `assistant` records with the same `message.id`
+  and the same `message.usage`; helper agents' responses are among them. A resumed
+  session's record holds only its own run's messages. Summed once per id, the four
+  counters came to 94 to 99% of the figure charged for the run, never above it, in 46
+  recorded sessions (39 new, 7 resumed): the output count is written before a response
+  is whole.
 - The reply hook's records hold no prompt text (its `output` and `stdout` were empty
   every time). What it received shows in the goal's log instead: a
   `user_message_recorded` event from `user-prompt-hook`, whose `text` was the reply
@@ -920,12 +930,23 @@ session while a step runs: the run cannot tell it from a forged one, hence "may 
 
 The reason begins `Stopped by the reply check: ` (`TRIPPED` in `src/goals/run_loop.py`),
 in the saved ledger too, and such a run is never started again: `--resume` and `--reply`
-of it are refused (exit 1, nothing written). Check the replies in `events.jsonl`. If one
-is not yours, put the question to you again (`goals checkpoint record <phase>
-<checkpoint> --status needs_user`: replies recorded before that stop counting). Then start
-a new run with a new `--run-id`: it counts replies recorded before it starts as already
-there, and its header shows what earlier runs spent. The check is a warning and a refusal
-to go on; it does not take the reply back.
+of it are refused (exit 1, nothing written).
+
+Before the run ends, it undoes what was settled since the last point it trusts
+(`_Run._undo`). That point is the last read that passed the check, or the start of this
+call. From each such read the run keeps in memory which questions to you were closed or
+answered, on which reply, and which phases were accepted, and how often. Each phase
+accepted since then is started again (`start_phase`; a goal the step completed is active
+again), and each question closed or answered since then is put to you again
+(`record_checkpoint` with `needs_user`: replies recorded before that stop counting). These
+are ordinary events, so an older Goals can read them; nothing in `events.jsonl` is changed
+or removed, and the reply stays there. The reason ends with what was undone. When a part
+fails, or the run has lost its lock (it then writes nothing), the run still ends with
+exit 5, and the reason names the commands to run by hand. A reply you typed yourself in
+another window is set aside too: you answer once more. Check the replies in
+`events.jsonl`, answer the question again, then start a new run with a new `--run-id`: it
+counts replies recorded before it starts as already there, and its header shows what
+earlier runs spent. This was tested with stand-in sessions only.
 
 It does not run when the runner is killed hard, or when a save or a read fails right after
 the agent returned: the next start counts the replies recorded then as already there. A
@@ -940,8 +961,9 @@ another goal. `goals run` also refuses to start, resume or answer a run where
 `CLAUDE_CODE_SESSION_ID` or `CLAUDECODE` is set, the variables Claude Code exports to its
 sessions' shells. That is a convenience check against an agent typing the command by
 accident, not proof: the caller controls its environment, and a session that clears the
-variables passes it. What holds is the tripwire, which warns and refuses to go on with the
-run but does not take a reply back, and the goal's lock. Not a sandbox.
+variables passes it. What holds is the tripwire, which refuses to go on with the run and
+undoes what was closed and accepted since its last check, and the goal's lock. Not a
+sandbox.
 
 ### `--notify-cmd`
 

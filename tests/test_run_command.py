@@ -854,11 +854,12 @@ def test_stop_and_status_from_the_command_line(tmp_path, monkeypatch) -> None:
 def test_the_help_and_the_guide_say_when_the_token_cap_is_checked() -> None:
     params = get_command(app).commands["run"].params
     token_help = next(param.help for param in params if param.name == "max_tokens")
-    assert token_help == "An extra cap on tokens, checked between sessions (needs --max-usd too)."
+    assert token_help == "An extra cap on tokens, checked while a session runs (needs --max-usd too)."
     guide = (SRC.parent / "docs" / "unattended-runs.md").read_text(encoding="utf-8")
     bullet = " ".join(guide.split("- **`--max-tokens`**")[1].split("\n- **")[0].split())
-    assert "counted after each session ends" in bullet
-    assert "a session can go past the token cap" in bullet
+    assert "checked while a session runs" in bullet
+    assert "a session can still go past the token cap" in bullet
+    assert "not yet seen" in bullet
 
 
 def ledger_of(*steps: tuple[object, str | None]) -> Ledger:
@@ -2092,8 +2093,8 @@ def test_a_run_the_tripwire_stopped_is_not_resumed_and_a_new_run_starts(tmp_path
         assert "new --run-id" in refused.text
 
     agent = StandIn()
-    assert start(folder, agent, run_id="r2", limits=Limits(max_usd=5.0, max_steps=1)) != REFUSED
-    assert len(agent.requests) == 1
+    assert start(folder, agent, run_id="r2", limits=Limits(max_usd=5.0, max_steps=1)) == NEEDS_YOU
+    assert agent.requests == []  # the run asked the question again: the forged reply is set aside
 
 
 def test_waiting_md_flattens_everything_the_goal_wrote(tmp_path, monkeypatch) -> None:
