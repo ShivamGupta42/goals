@@ -73,7 +73,7 @@ stateDiagram-v2
     Review --> Passed: PASS
     Review --> Building: FAIL, under the cap
     Review --> Blocked: BLOCKED, failed reviews reached the cap
-    Review --> Waiting: NEEDS_HUMAN, a required checkpoint waits on the user
+    Review --> Waiting: NEEDS_HUMAN, only the user's answer is missing
     Waiting --> Building: the user replies and the checkpoint is closed
     Blocked --> Building: only after help, the engine does not lock the phase
     Passed --> Recorded: new evidence clears the pass
@@ -112,8 +112,10 @@ event; older logs may still hold one.
 3. A required checkpoint is not passed or waived: `NEEDS_HUMAN` when one waits
    on the user, otherwise `FAIL` (or `BLOCKED` at the cap).
 4. The goal lacks something (see below), no evidence is recorded, or the evidence
-   is not proven by execution: `FAIL` (or `BLOCKED`). All that applies is listed
-   together. See [proof](proof.md) for the findings about evidence.
+   is not proven by execution: `FAIL` (or `BLOCKED`), but `NEEDS_HUMAN` when only
+   the user can settle all of it (a question of another phase put to them, checks
+   the rerun's time cap cut). All that applies is listed together. See
+   [proof](proof.md) for the findings about evidence.
 5. Otherwise `PASS`. Notes that block nothing are listed with any verdict.
 
 **Accept** (`transition_phase(..., "accept")` in `src/goals/runtime.py`)

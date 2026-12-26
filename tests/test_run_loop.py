@@ -552,6 +552,27 @@ def test_a_goal_waiting_on_the_person_needs_you_and_is_not_stuck(tmp_path: Path,
     assert result.ledger.stalled_steps >= 1  # enough to be stuck: the person comes first
 
 
+def test_reviews_that_wait_on_an_accepted_phases_question_are_not_failed_ones(
+    tmp_path: Path,
+) -> None:
+    def ask_on_p2_and_review_p4(folder: Path) -> None:
+        record_checkpoint(folder, "P2", "ask-first", kind=CheckpointKind.APPROVAL,
+                          status=CheckpointStatus.NEEDS_USER)
+        for _ in range(3):
+            assert run_gate(folder, "P4").verdict == "needs_human"
+
+    folder = project(tmp_path)
+    (folder / "README.md").write_text("# demo\n")
+    the_person_said_yes(folder)
+    for _ in range(3):
+        accept_current_phase(folder)
+    pass_the_current_review(folder)
+    result = run(folder, Script(step(ask_on_p2_and_review_p4)),
+                 caps=Caps(money_usd=10.0, max_failed_reviews=1))
+    assert (result.exit_code, result.decision.kind) == (NEEDS_YOU, "needs_you")
+    assert result.ledger.failed_reviews == {}  # so the run can go on after the answer
+
+
 @pytest.mark.parametrize("bad", ["did_not_start", "error", "plugin_missing", "hooks_missing",
                                  "crashed"])
 def test_a_step_ending_in_an_error_state_ends_the_run_before_more_work(tmp_path: Path,

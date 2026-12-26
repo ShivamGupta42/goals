@@ -404,6 +404,7 @@ def _open_checkpoints(phase: Phase) -> list[GateFinding]:
                     f'waive {target} --reason "<why>"`, then run this command again.'
                 ),
                 ref=checkpoint.checkpoint_id,
+                waits_on_user=checkpoint_waits_on_user(checkpoint),
             )
             for issue in phase_checkpoint_blockers(alone)
         ]
@@ -474,6 +475,7 @@ def rerun_findings(
                 f"{APPROVAL_ROUTE} {' '.join(other_ways)}"
             ),
             ref=NOT_RECHECKED_CHECKPOINT,
+            waits_on_user=not refusals,  # a refused check can be replaced
         )
     )
     return findings
@@ -614,10 +616,15 @@ def review_phase(
     if findings:
         if not unproven:
             summary = "The goal is not ready for this phase."
+        verdict = _blocked_after_cap(capped_attempt, max_attempts)
+        summary = _summary(summary, capped_attempt, max_attempts)
+        if all(finding.waits_on_user for finding in findings):  # not a failed attempt
+            verdict = GateVerdict.NEEDS_HUMAN
+            summary = "Only the user can settle what is left. Ask them if you have not yet."
         return GateResult(
             gate_id="phase-review",
-            verdict=_blocked_after_cap(capped_attempt, max_attempts),
-            summary=_summary(summary, capped_attempt, max_attempts),
+            verdict=verdict,
+            summary=summary,
             p0=[finding.message for finding in findings],
             p2=list(notes),
             findings=findings,

@@ -22,7 +22,9 @@ from goals.models import (
     ArchitectureCheckReport,
     CapabilityCheckReport,
     CheckpointStatus,
+    GateFactType,
     GateFindingCategory,
+    GateResult,
     GateVerdict,
     GoalIssue,
     GoalIssueReport,
@@ -290,8 +292,20 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
         if phase.reviews:
             latest = phase.reviews[-1]
             category = representative_category(latest.all_findings)
-            if latest.verdict == GateVerdict.NEEDS_HUMAN and not any(
-                checkpoint_waits_on_user(checkpoint) for checkpoint in phase.checkpoints
+            unasked = _unasked_not_rechecked(phase, latest)
+            if unasked:
+                issues.append(
+                    GoalIssue(
+                        severity="p1",
+                        area="gate",
+                        summary=f"{phase.phase_id} latest review needs a yes nobody asked for.",
+                        suggested_action=unasked,
+                        evidence_refs=refs,
+                        category=category,
+                    )
+                )
+            elif latest.verdict == GateVerdict.NEEDS_HUMAN and not _still_waits(
+                snapshot, phase, latest
             ):
                 # The gate only says needs_human while a checkpoint waits on the
                 # user. Once they've answered, that verdict is stale: don't keep
@@ -342,6 +356,34 @@ def _phase_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:
                     )
                 )
     return issues
+
+
+def _still_waits(snapshot: GoalSnapshot, phase: Phase, review: GateResult) -> bool:
+    """Whether a question that a needs_human review waited on is still open: one of the
+    phase's own, or one of another phase that the review names."""
+    named = {f.ref for f in review.all_findings if f.fact_type == GateFactType.OPEN_CHECKPOINT}
+    return any(
+        checkpoint_waits_on_user(checkpoint)
+        for other in snapshot.phases
+        for checkpoint in other.checkpoints
+        if other.phase_id == phase.phase_id or checkpoint.checkpoint_id in named
+    )
+
+
+def _unasked_not_rechecked(phase: Phase, review: GateResult) -> str:
+    """What a needs_human review said of checks the rerun left out, while the user has not
+    been asked about them since: the agent's turn."""
+    if review.verdict != GateVerdict.NEEDS_HUMAN:
+        return ""
+    return " ".join(
+        f.message
+        for f in review.all_findings
+        if f.fact_type == GateFactType.NOT_RECHECKED
+        and not any(
+            c.checkpoint_id == f.ref and c.updated_at >= review.created_at
+            for c in phase.checkpoints
+        )
+    )
 
 
 def _revision_issues(snapshot: GoalSnapshot) -> list[GoalIssue]:

@@ -1657,6 +1657,105 @@ def test_an_optional_open_checkpoint_does_not_block_the_finish(repo: Path) -> No
     assert load_active_snapshot(repo).status == "complete"
 
 
+# --- a review that only the user can settle is not a failed attempt ---------------------- #
+@pytest.fixture(params=["attended", "unattended"])
+def last_review(repo: Path, monkeypatch, request):
+    """Reviews of the last phase, once every other phase is accepted."""
+
+    def review() -> str:
+        if request.param == "unattended":
+            monkeypatch.setenv("GOALS_UNATTENDED", "1")
+        out = _fails("phase", "review", "P4")
+        monkeypatch.delenv("GOALS_UNATTENDED", raising=False)
+        return out
+
+    return review
+
+
+def _the_last_reviews_issue() -> str:
+    return next(line for line in _ok("check").splitlines() if "P4 latest review" in line)
+
+
+def test_reviews_that_wait_on_another_phases_question_never_end_blocked(
+    repo: Path, last_review
+) -> None:
+    _ready_for_final_review(repo)
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+
+    for _ in range(4):
+        out = last_review()
+        assert out.startswith("needs_human:") and "cap reached" not in out
+
+    assert "is needs_human" in _the_last_reviews_issue()
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P2", "ask-first", "--status", "passed")
+    assert "no longer needs the user" in _the_last_reviews_issue()
+    (repo / "README.md").unlink()  # the first failure the agent can fix is attempt 1
+    assert last_review().startswith("fail:")
+
+
+def test_reviews_that_wait_on_checks_the_cap_cut_never_end_blocked(
+    repo: Path, monkeypatch, last_review
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+
+    for _ in range(4):
+        out = last_review()
+        assert out.startswith("needs_human:") and "cap reached" not in out
+        assert "`goals checkpoint record P4 not-rechecked --kind approval" in out
+        assert "give the rerun more time with GOALS_RERUN_CAP_SECONDS" in out
+
+    # Nobody was asked yet, so it is the agent's turn: to ask.
+    assert "not-rechecked --kind approval" in _the_last_reviews_issue()
+    assert load_active_snapshot(repo).current_phase == "P4"
+    _ask_to_skip()
+    _the_user_says_yes(repo)
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--status", "passed")
+    assert "no longer needs the user" in _the_last_reviews_issue()
+    _ok("phase", "review", "P4")
+
+
+MIXED = {
+    "a failed check": lambda repo: (repo / "data.csv").write_text("2\n"),
+    "an unproven assumption": lambda repo: _assume("P2", "--depends"),
+    "the agent's own open checkpoint": lambda repo: _ok(
+        "checkpoint", "record", "P3", "tidy", "--status", "pending"),
+    "a question not put to the user": lambda repo: _ok(
+        "checkpoint", "record", "P3", "ask-next", "--kind", "approval", "--status", "pending"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("fixable", MIXED)
+def test_a_review_with_something_the_agent_can_fix_still_counts(
+    repo: Path, last_review, fixable: str
+) -> None:
+    _ready_for_final_review(repo, P2=ON_DATA)
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+    MIXED[fixable](repo)
+
+    verdicts = [last_review().split(":")[0] for _ in range(3)]
+
+    assert verdicts == ["fail", "fail", "blocked"]
+
+
+def test_a_changed_input_beside_a_question_still_counts(repo: Path, last_review) -> None:
+    _ready_with_p2_on_data(repo)
+    _open_on_p2("--kind", "approval", "--status", "needs_user")
+    (repo / "data.csv").write_text("2\n")
+
+    assert [last_review().split(":")[0] for _ in range(3)] == ["fail", "fail", "blocked"]
+
+
+def test_a_refused_check_beside_ones_the_cap_cut_still_counts(repo: Path, monkeypatch) -> None:
+    # The agent can replace a check that an unattended run refuses.
+    _ready_for_final_review(repo, P2=REFUSED)
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+    assert _fails("phase", "review", "P4").startswith("fail:")
+
+
 # --- the goal's preconditions run again in the finishing rerun (round-4 task 4) ------- #
 def test_a_precondition_that_no_longer_holds_blocks_the_finishing_accept(repo: Path) -> None:
     (repo / "sales.csv").write_text("1\n")

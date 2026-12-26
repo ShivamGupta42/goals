@@ -408,6 +408,8 @@ class GateFinding(BaseModel):
     fact_type: GateFactType
     message: str
     ref: str = ""
+    #: Only the user can settle it, no fix by the agent. For the verdict; never saved.
+    waits_on_user: bool = Field(default=False, exclude=True)
 
     @model_validator(mode="after")
     def _ref_present_for_ref_bearing_facts(self) -> GateFinding:
