@@ -370,13 +370,12 @@ def _budget_warning(
 ) -> str:
     """"Still worth it?", once per session at each mark of the budget, else "".
 
+    The session's tokens count from the first stop that sees this budget: what the
+    session spent before (on other work, or before the goal existed) is not the goal's.
     Never raises: a warning that cannot be worked out must not cost the block decision.
     """
     budget = snapshot.budget
     if budget is None or used is None or not transcript_path:
-        return ""
-    reached = [mark for mark in BUDGET_MARKS if used >= mark * budget.tokens]
-    if not reached:
         return ""
     try:
         worktree = Path(snapshot.topology.worktree_path)
@@ -385,17 +384,30 @@ def _budget_warning(
             said = dict(json.loads(said_file.read_text(encoding="utf-8")))
         except (OSError, ValueError, TypeError):
             said = {}
-        # A new budget warns again.
+        # A new budget counts again, from where it is first seen.
         key = f"{budget.recorded_at} {Path(transcript_path).stem}"
-        if said.get(key, 0) >= reached[-1]:
+        entry = said.get(key)
+        if isinstance(entry, dict):
+            start, warned = int(entry.get("start", 0)), float(entry.get("mark", 0))
+        elif isinstance(entry, (int, float)):  # written before the start was kept
+            start, warned = 0, float(entry)
+        else:
+            start, warned = used, 0.0
+        spent = max(0, used - start)
+        reached = [mark for mark in BUDGET_MARKS if spent >= mark * budget.tokens]
+        mark = reached[-1] if reached else 0.0
+        if entry is not None and mark <= warned:
             return ""
-        said[key] = reached[-1]
+        said[key] = {"start": start, "mark": max(mark, warned)}
         atomic_write_text(said_file, json.dumps(said))
     except Exception:  # noqa: BLE001 - better no warning than one at every stop
         return ""
+    if mark <= warned:
+        return ""
     return (
-        f"Goals budget: this session has used {used:,} of {budget.tokens:,} tokens, past "
-        f"{reached[-1]:.0%}. Still worth it? The goal ends when: {budget.finish}"
+        f"Goals budget: this session has used {spent:,} of {budget.tokens:,} tokens since it "
+        f"first saw this budget, past {mark:.0%}. Still worth it? The goal ends when: "
+        f"{budget.finish}"
     )
 
 

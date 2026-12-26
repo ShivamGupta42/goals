@@ -171,9 +171,12 @@ The checks run in exactly that order. Details:
   unreadable transcript, or a `GOALS_MAX_TOKENS` that is not a positive whole
   number, means no ceiling.
 - **Budget warning** (`_budget_warning`): at 25% and 50% of the goal's budget,
-  once each per session; which were said is kept in `budget-warned.json` beside
-  the goal's log. A new budget warns again. The count is this session's
-  transcript, not the sum of all sessions, and hours are not measured.
+  once each per session; which were said, and where the count started, are kept
+  in `budget-warned.json` beside the goal's log. The count is this session's
+  transcript from the first stop that saw the budget (tokens spent before, on
+  other work or before the goal existed, do not count), not the sum of all
+  sessions, and hours are not measured. A new budget counts again from where it
+  is first seen.
 - **Review breaker** (`GOALS_MAX_PHASE_ATTEMPTS`, default 3): trips when the
   latest review is `BLOCKED`, or the latest is `FAIL` and the attempt count has
   reached the cap. See [goal lifecycle](goal-lifecycle.md#the-failed-review-cap).

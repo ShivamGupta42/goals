@@ -308,9 +308,21 @@ def _stop(repo: Path, tmp_path: Path, tokens: int, **kwargs) -> dict:
     return json.loads(out) if out else {}
 
 
+def test_tokens_spent_before_the_budget_do_not_count(repo: Path, tmp_path: Path) -> None:
+    # G7: a session already at 5M tokens takes on a goal with a 1M budget.
+    _budget("1000000")
+
+    assert _stop(repo, tmp_path, 5_000_000) == {}  # counted from here
+    assert _stop(repo, tmp_path, 5_200_000) == {}
+    quarter = _stop(repo, tmp_path, 5_250_000)["systemMessage"]
+    assert "25%" in quarter and "250,000 of 1,000,000" in quarter
+    assert "50%" in _stop(repo, tmp_path, 5_500_000)["systemMessage"]
+
+
 def test_hook_warns_once_at_a_quarter_and_once_at_half(repo: Path, tmp_path: Path) -> None:
     _budget("1000")
 
+    assert _stop(repo, tmp_path, 0) == {}  # the first stop that sees the budget
     assert _stop(repo, tmp_path, 100) == {}
     quarter = _stop(repo, tmp_path, 300)
     assert "25%" in quarter["systemMessage"] and "Still worth it?" in quarter["systemMessage"]
@@ -323,6 +335,7 @@ def test_hook_warns_once_at_a_quarter_and_once_at_half(repo: Path, tmp_path: Pat
 
 def test_hook_that_jumps_past_both_marks_warns_once(repo: Path, tmp_path: Path) -> None:
     _budget("1000")
+    _stop(repo, tmp_path, 0)
 
     assert "50%" in _stop(repo, tmp_path, 800)["systemMessage"]
     assert _stop(repo, tmp_path, 900) == {}
@@ -330,14 +343,17 @@ def test_hook_that_jumps_past_both_marks_warns_once(repo: Path, tmp_path: Path) 
 
 def test_a_new_budget_warns_again(repo: Path, tmp_path: Path) -> None:
     _budget("1000")
+    _stop(repo, tmp_path, 0)
     _stop(repo, tmp_path, 300)
     _budget("2000")
+    assert _stop(repo, tmp_path, 600) == {}  # a new budget counts from where it is first seen
 
-    assert "25%" in _stop(repo, tmp_path, 600)["systemMessage"]
+    assert "25%" in _stop(repo, tmp_path, 1100)["systemMessage"]
 
 
 def test_enforced_stop_blocks_and_carries_the_warning(repo: Path, tmp_path: Path) -> None:
     _budget("1000")
+    _stop(repo, tmp_path, 0)
 
     payload = _stop(repo, tmp_path, 300, enforce=True)
 
@@ -376,7 +392,8 @@ def test_hook_survives_a_damaged_warning_file(repo: Path, tmp_path: Path) -> Non
     goal_dir = next(repo.glob(".agent-workflow/goals/*"))
     (goal_dir / "budget-warned.json").write_text("not json")
 
-    assert "25%" in _stop(repo, tmp_path, 300)["systemMessage"]
+    assert _stop(repo, tmp_path, 300) == {}  # counted again from here
+    assert "25%" in _stop(repo, tmp_path, 600)["systemMessage"]
 
 
 # --- 3. preconditions: can the question be decided here? -------------------- #
