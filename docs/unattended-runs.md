@@ -580,6 +580,10 @@ Also:
   puts the questions closed or answered since then to you again. It does not undo anything
   else the session did, such as its changes to your files. It has been tested with stand-in
   sessions only, and not yet seen catching a reply live.
+- **A forged reply is refused only in its simplest form.** A question does not close on a
+  reply that Claude Code's transcript of the session does not hold. An agent that starts
+  `claude -p --resume` with its own session, types through a pseudo-terminal, or appends to
+  the transcript still gets a reply on record that Goals accepts. It is a guard, not a lock.
 - **It has been tested live only on tiny goals,** with one model, and not on Linux.
   Some parts have only been tested with stand-ins (see below).
 

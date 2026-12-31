@@ -121,6 +121,26 @@ removes it from each run's environment (`DROP_ENV` in `bench/run.py`), because
 the bench's scripted "yes" must be recorded like a real reply. See
 [runner and bench](runner-and-bench.md).
 
+### A recorded reply is checked when it closes a question
+
+The hook takes any caller: a shell can pipe it the same JSON. So when a question
+closes on a recorded reply, Goals looks for that reply in the transcript Claude
+Code writes for the session (`look_for_reply` in `src/goals/reply_transcript.py`):
+
+| The transcript | What Goals does |
+|---|---|
+| holds the reply, dated since the question | closes the question |
+| holds prompts, but not this one after 2 seconds | refuses, and puts the question to you again, so the refused reply stops counting |
+| is missing, unreadable or in a form Goals does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)" |
+
+It finds the file by the session id, under `CLAUDE_CONFIG_DIR` and `~/.claude`, and
+not by the path in the hook's JSON, which a forger writes too. The format is Claude
+Code's own and undocumented (measured on 2.1.358).
+
+This is a guard against a one-line forgery, not a lock. An agent that starts
+`claude -p --resume` with its own session, types through a pseudo-terminal, or
+appends to the transcript still gets a reply on record that Goals accepts.
+
 ## 3. Stop: keep the agent working, within limits
 
 Runs when the agent is about to end its turn. It does two things. **Blocking is
@@ -196,6 +216,7 @@ The checks run in exactly that order. Details:
 | Reply recording | `src/goals/agent_hooks.py` | `record_user_prompt`, `_candidate_goal_dirs`, `_might_be_waiting` |
 | Stop gate and budget warning | `src/goals/agent_hooks.py` | `stop_payload`, `_goal_to_guard`, `_block_reason`, `_max_tokens`, `_budget_warning`, `_circuit_breaker_tripped` |
 | Token count | `src/goals/token_budget.py` | `transcript_token_usage` |
+| Reply check | `src/goals/reply_transcript.py` | `look_for_reply` |
 | Codex reply hook | `src/goals/setup.py` | `_install_codex_user_prompt_hook` |
 
 ## Environment settings

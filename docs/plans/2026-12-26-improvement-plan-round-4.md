@@ -126,9 +126,12 @@ Known gaps after the merge with `main` (PR #93) and the second review of #92:
   holds). It is frozen as of this PR. The real fix is an allowlist: argv-only commands from a short list, run
   with no shell. `((` and `$((` stay read as arithmetic, as `main` reads them; bash also evaluates a variable's
   contents there, which no text screen can see.
-- **The reply hook takes any caller (review G5, older than #92).** A shell with `CLAUDECODE` set can pipe a
-  `UserPromptSubmit` JSON into `goals hooks user-prompt`, and the next `--status passed` closes on that
-  "reply". The approvals that lift a rule (gate 5) rest on that hook, so they are only as strong as it is.
+- **The reply hook takes any caller (review G5, older than #92). Narrowed for #94:** a shell can still pipe a
+  `UserPromptSubmit` JSON into `goals hooks user-prompt`, but a question no longer closes on that "reply" when
+  Claude Code's transcript of the session does not hold it. This is a guard against a one-line forgery, not a
+  lock. An agent that starts `claude -p --resume` with its own session, types through a pseudo-terminal, or
+  appends to the transcript still gets a reply on record that Goals accepts. With no transcript Goals can read,
+  the question closes with a mark. The approvals that lift a rule (gate 5) are only as strong as this.
 - **A Codex shell is known by two names.** `CODEX_THREAD_ID` and `CODEX_SANDBOX` mark an agent's shell; they
   were found in the Codex CLI binary, not checked in a live Codex session.
 - **The rerun cuts the same checks each time.** A pass that meets its cap stops at the same place in the same
