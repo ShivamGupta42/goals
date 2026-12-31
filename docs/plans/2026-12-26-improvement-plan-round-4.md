@@ -128,10 +128,12 @@ Known gaps after the merge with `main` (PR #93) and the second review of #92:
   contents there, which no text screen can see.
 - **The reply hook takes any caller (review G5, older than #92). Narrowed for #94:** a shell can still pipe a
   `UserPromptSubmit` JSON into `goals hooks user-prompt`, but a question no longer closes on that "reply" when
-  Claude Code's transcript of the session does not hold it. This is a guard against a one-line forgery, not a
-  lock. An agent that starts `claude -p --resume` with its own session, types through a pseudo-terminal, or
-  appends to the transcript still gets a reply on record that Goals accepts. With no transcript Goals can read,
-  the question closes with a mark. The approvals that lift a rule (gate 5) are only as strong as this.
+  Claude Code's transcript of the session should hold it and does not. This is a guard against a one-line
+  forgery, not a lock. An agent that starts `claude -p --resume` with its own session, types through a
+  pseudo-terminal, or appends to the transcript still gets a reply on record that Goals accepts. When the
+  transcript cannot tell (none, a new format, a session that is not saved, or `CLAUDE_CONFIG_DIR` set to another
+  folder), an ordinary question closes with a mark, and the approvals that lift a rule (gate 5) stay open on a
+  goal a Claude Code session has touched.
 - **A Codex shell is known by two names.** `CODEX_THREAD_ID` and `CODEX_SANDBOX` mark an agent's shell; they
   were found in the Codex CLI binary, not checked in a live Codex session.
 - **The rerun cuts the same checks each time.** A pass that meets its cap stops at the same place in the same
