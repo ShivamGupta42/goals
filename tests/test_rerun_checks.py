@@ -21,7 +21,7 @@ from typer.testing import CliRunner
 from goals import cli, runtime
 from goals.audit import build_audit_report
 from goals.cli import app
-from goals.gates import SkippedCheck, rerun_findings
+from goals.gates import SkippedCheck, check_names, rerun_findings
 from goals.models import Event, EventType, GateResult, GateVerdict, UserMessage
 from goals.proof_inputs import READ_ONLY_COMMANDS, reads_goal_state
 from goals.runner.lock import hold_lock
@@ -878,6 +878,63 @@ def test_an_accepted_check_that_is_refused_and_never_ran_is_told_what_works(
     assert "Run `goals phase verify P2`, then" not in finding
     monkeypatch.delenv("GOALS_UNATTENDED")  # watched, a verify does work
     assert "Run `goals phase verify P2`, then" in _fails("phase", "review", "P4")
+
+
+def test_a_waiting_not_rechecked_question_names_its_checks_wherever_it_is_shown(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    _fails("phase", "review", "P4")
+    ask = ("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+           "needs_user", "--title", "Finish without them?", "--summary", "The tests are slow.")
+    skipped = sorted(
+        (c["phase_id"], c["verification_id"])
+        for c in _events(EventType.CHECKS_RERUN)[-1].payload["not_rechecked"]
+    )
+    line = f"would finish without running these checks again: {check_names(skipped)}."
+
+    def shown() -> dict[str, int]:
+        _ok("dashboard")
+        page = (active_goal_dir(repo) / "dashboard.html").read_text()
+        out = {c: _ok(*c.split()) for c in ("check", "brief", "checkpoint current")}
+        return {where: text.count(line) for where, text in {**out, "dashboard": page}.items()}
+
+    once = {"check": 1, "brief": 1, "checkpoint current": 1, "dashboard": 1}
+    for _ in range(2):  # asked again in the same words, the list is not there twice
+        _ok(*ask)
+        assert shown() == once
+    checkpoint = _phase("P4").checkpoints[0]  # the list is built to be shown, never stored
+    assert (checkpoint.title, checkpoint.summary) == ("Finish without them?", "The tests are slow.")
+
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
+    assert set(shown().values()) == {0}  # answered: nothing waits
+
+
+def test_the_waiting_question_shows_the_ids_an_agent_chose_as_escapes(
+    repo: Path, monkeypatch
+) -> None:
+    for phase_id in ("P1", "P2", "P3"):
+        _accept(repo, phase_id)
+    checks = [
+        {"covers": f"P4.C{n}", "kind": "auto", "command": PLAIN,
+         "verification_id": f"V{n}\x1b[2K\r"}
+        for n in (1, 2, 3)
+    ]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", "P4", "--file", str(path))
+    _ok("phase", "verify", "P4")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    _fails("phase", "review", "P4")
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+        "needs_user")
+
+    out = _ok("check")
+
+    assert "\x1b" not in out and "\r" not in out
+    (note,) = [line for line in out.split("\n") if "without running these checks" in line]
+    assert r"P4/V1\x1b[2K\r" in note
 
 
 # --- the user's yes is about the proof they were asked about ---------------- #

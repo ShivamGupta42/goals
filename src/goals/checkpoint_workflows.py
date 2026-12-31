@@ -32,7 +32,10 @@ from goals.gates import (
     GATE_APPROVALS,
     NOT_RECHECKED_CHECKPOINT,
     TERMINAL_CONFIRMATION,
+    SkippedCheck,
     auto_check_proves,
+    check_names,
+    not_rechecked_phase_id,
     unattended_run,
 )
 from goals.proof_inputs import text_sha256
@@ -538,6 +541,35 @@ def _shown(value: str) -> str:
     return " ".join(visible.split())
 
 
+def _left_out_when_asked(
+    events: list[Event], phase_id: str, asked: PhaseCheckpoint
+) -> list[SkippedCheck]:
+    """The checks the latest rerun had left out when this question was put to the user."""
+    return sorted(unrechecked_by_question(events, phase_id).get(asked.asked_at, set()))
+
+
+def not_rechecked_note(events: list[Event], snapshot: GoalSnapshot) -> str:
+    """The checks a waiting not-rechecked question is about, by name, or "" without one.
+
+    Built where the question is shown and never stored with it: a question can be asked
+    again in its recorded words (the undo of a run), which would then hold the list twice.
+    """
+    if not snapshot.phases:
+        return ""
+    phase = _phase_or_error(snapshot, not_rechecked_phase_id(snapshot))
+    asked = _checkpoint_or_none(phase, NOT_RECHECKED_CHECKPOINT)
+    if asked is None or not checkpoint_is_asked(asked):
+        return ""
+    skipped = _left_out_when_asked(events, phase.phase_id, asked)
+    if not skipped:
+        return ""
+    names = check_names([(_shown(c.phase_id), _shown(c.verification_id)) for c in skipped])
+    return (
+        f"{_shown(phase.phase_id)} {NOT_RECHECKED_CHECKPOINT} question: the goal would finish "
+        f"without running these checks again: {names}."
+    )
+
+
 def _question(events: list[Event], phase_id: str, asked: PhaseCheckpoint) -> str:
     """What the person is shown: the question as it was put, and exactly what it lifts."""
     lines = [
@@ -552,8 +584,8 @@ def _question(events: list[Event], phase_id: str, asked: PhaseCheckpoint) -> str
             for v in phase.evidence.verifications
         }
         lines.append("The goal would finish without running these checks again:")
-        skipped = unrechecked_by_question(events, phase_id).get(asked.asked_at, set())
-        for check in sorted(skipped):
+        skipped = _left_out_when_asked(events, phase_id, asked)
+        for check in skipped:
             command = commands.get((check.phase_id, check.verification_id), "")
             if text_sha256(command) != check.command_sha256:
                 command = "(its command has changed since)"

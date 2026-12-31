@@ -77,8 +77,9 @@ def build_goal_brief(snapshot: GoalSnapshot) -> GoalBrief:
     )
 
 
-def render_goal_brief(brief: GoalBrief, notes: Sequence[str] = ()) -> str:
-    """``notes``: more lines for Progress and Proof, read from the log by the caller."""
+def render_goal_brief(brief: GoalBrief, notes: Sequence[str] = (), question_note: str = "") -> str:
+    """The caller reads two things from the log: ``notes``, more lines for Progress and
+    Proof, and ``question_note``, more about a question that waits for the user."""
     lines = [
         "# Goal Brief",
         "",
@@ -95,6 +96,7 @@ def render_goal_brief(brief: GoalBrief, notes: Sequence[str] = ()) -> str:
         "",
         "## What Needs Your Answer",
         _render_actions(brief.user_actions, empty="Nothing important is waiting on you."),
+        *(["", question_note] if question_note else []),
         "",
         "## What the Agent Can Do Next",
         _render_actions(

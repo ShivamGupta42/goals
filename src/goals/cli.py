@@ -32,6 +32,7 @@ from goals.checkpoints import checkpoint_is_asked, render_current_checkpoint_bri
 from goals.checkpoint_workflows import (
     current_checkpoint,
     checkpoint_provenance,
+    not_rechecked_note,
     record_checkpoint as record_checkpoint_workflow,
     unverified_closes,
     render_checkpoint_list,
@@ -39,6 +40,7 @@ from goals.checkpoint_workflows import (
 )
 from goals.decisions import render_decision_brief
 from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check
+from goals.gates import NOT_RECHECKED_CHECKPOINT
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,
@@ -286,6 +288,11 @@ def _parse_subproblem(spec: str) -> Subproblem:
     tasks = [t.strip() for t in parts[1].split(";") if t.strip()] if len(parts) > 1 else []
     questions = [q.strip() for q in parts[2].split(";") if q.strip()] if len(parts) > 2 else []
     return Subproblem(statement=statement, tasks=tasks, open_questions=questions)
+
+
+def _not_rechecked_note(snapshot: GoalSnapshot) -> str:
+    events = EventStore(active_goal_dir(Path.cwd())).read_events()
+    return not_rechecked_note(events, snapshot)
 
 
 def _handle(fn):
@@ -787,7 +794,13 @@ def brief(
         if json_output:
             typer.echo(goal_brief.model_dump_json(indent=2))
         else:
-            typer.echo(render_goal_brief(goal_brief, replaced_precondition_notes(Path.cwd())))
+            typer.echo(
+                render_goal_brief(
+                    goal_brief,
+                    replaced_precondition_notes(Path.cwd()),
+                    _not_rechecked_note(snapshot),
+                )
+            )
 
     _handle(run)
 
@@ -852,6 +865,10 @@ def checkpoint_current(
             typer.echo(brief.model_dump_json(indent=2))
         else:
             typer.echo(render_current_checkpoint_brief(brief))
+            if brief.checkpoint_id == NOT_RECHECKED_CHECKPOINT:
+                note = _not_rechecked_note(load_active_snapshot(Path.cwd()))
+                if note:
+                    typer.echo(f"\n{note}")
 
     _handle(run)
 

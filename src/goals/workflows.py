@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from goals.checkpoint_workflows import confirmation_lines
+from goals.checkpoint_workflows import confirmation_lines, not_rechecked_note
 from goals.discovery_notes import render_wants_offer
 from goals.handoff import left_off_lines
 from goals.health import GoalHealthReport, build_goal_health
@@ -11,7 +11,7 @@ from goals.loop_builder import load_design, profile_root_for_loop_path, to_snaps
 from goals.mode_a import ModeAAdapter, build_mode_a_plan
 from goals.projections import emit_dashboard, export_goal, refresh_goal_outputs
 from goals.proof_summary import render_proof_line
-from goals.storage import GoalsError
+from goals.storage import EventStore, GoalsError
 from goals.models import (
     ArchitectureCheckReport,
     CapabilityCheckReport,
@@ -29,6 +29,7 @@ from goals.models import (
 from goals.gates import check_names, precondition_findings, rerun_findings
 from goals.git_ops import GIT_ALONE, NO_CARRY_OVER, git_in, goals_in, untracked_paths
 from goals.runtime import (
+    active_goal_dir,
     GOALS_METADATA_PREFIXES,
     RerunReport,
     accepted_unrechecked,
@@ -73,6 +74,7 @@ class WorkflowCheck:
     rerun: RerunReport | None = None  # only when the recorded checks were run again
     rerun_open: tuple[GateFinding, ...] = ()  # what the rerun leaves against finishing
     replaced_preconditions: tuple[str, ...] = ()  # information, never a problem
+    not_rechecked_note: str = ""  # the checks a waiting not-rechecked question is about
 
     @property
     def passed(self) -> bool:
@@ -197,6 +199,9 @@ def check_workflow(
         rerun=ran,
         rerun_open=_rerun_open(cwd, snapshot, ran, finishing) if ran is not None else (),
         replaced_preconditions=tuple(replaced_precondition_notes(cwd)),
+        not_rechecked_note=not_rechecked_note(
+            EventStore(active_goal_dir(cwd)).read_events(), snapshot
+        ),
     )
 
 
@@ -382,9 +387,12 @@ def render_check_workflow(report: WorkflowCheck) -> str:
         "## Needs The User",
         _bullets(
             [
-                f"{action.title}: {action.plain_summary} "
-                f"Suggested reply: {action.suggested_reply}"
-                for action in brief.user_actions
+                *(
+                    f"{action.title}: {action.plain_summary} "
+                    f"Suggested reply: {action.suggested_reply}"
+                    for action in brief.user_actions
+                ),
+                *([report.not_rechecked_note] if report.not_rechecked_note else []),
             ],
             empty="Nothing important is waiting on the user.",
         ),
