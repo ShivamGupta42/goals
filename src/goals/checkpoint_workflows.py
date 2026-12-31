@@ -33,6 +33,7 @@ from goals.gates import (
     NOT_RECHECKED_CHECKPOINT,
     TERMINAL_CONFIRMATION,
     SkippedCheck,
+    _shown,
     auto_check_proves,
     check_names,
     not_rechecked_phase_id,
@@ -529,16 +530,6 @@ def _confirm_at_terminal(
     if confirm_person is None or not confirm_person(_question(events, phase_id, asked)):
         raise GoalsError(f"{label} needs a yes typed at an interactive terminal.")
     return still_as_asked
-
-
-def _shown(value: str) -> str:
-    """A recorded value as one line of the prompt a person answers. What can't be printed is
-    shown as its escape (``\\x1b``, ``\\r``), not sent to the terminal, where it could repaint
-    what they are approving."""
-    visible = "".join(
-        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in value
-    )
-    return " ".join(visible.split())
 
 
 def _left_out_when_asked(

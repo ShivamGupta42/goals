@@ -291,13 +291,16 @@ def _artifact_mismatches(snapshot: GoalSnapshot, worktree: Path) -> list[Artifac
                     )
                 )
                 continue
-            path = _artifact_path(worktree, artifact.path)
+            try:
+                path, reason = _artifact_path(worktree, artifact.path), "path escapes worktree"
+            except (OSError, RuntimeError):  # below Python 3.13, a symlink loop raises here
+                path, reason = None, "cannot be read"
             if path is None:
                 mismatches.append(
                     ArtifactMismatch(
                         phase_id=phase.phase_id,
                         path=artifact.path,
-                        reason="path escapes worktree",
+                        reason=reason,
                         expected_sha256=artifact.sha256,
                     )
                 )

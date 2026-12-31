@@ -324,3 +324,56 @@ def test_verify_keeps_its_results_when_a_changed_file_cannot_be_read(
     (artifact,) = evidence.artifacts
     assert (artifact.sha256, artifact.missing, artifact.error) == ("", False, "cannot be read")
     _no_command_crashes()
+
+
+def _ok(*args: str) -> str:
+    result = runner.invoke(app, list(args))
+    assert result.exit_code == 0, f"goals {' '.join(args)}: {result.output}{result.exception!r}"
+    return result.output
+
+
+def _record_map(repo: Path) -> None:
+    node = {"node_id": "n", "label": "l", "plain_summary": "p", "status": "built",
+            "evidence_refs": ["README.md"]}
+    (repo / "map.json").write_text(json.dumps({"title": "m", "overview": "o", "nodes": [node]}))
+    _ok("architecture", "update", "--file", "map.json")
+
+
+def _complete_goal(repo: Path, *changed: str) -> None:
+    for phase in load_active_snapshot(repo).phases:
+        checks = [
+            {"covers": f"{phase.phase_id}.C{n}", "kind": "auto", "command": "test -f README.md"}
+            for n in range(1, len(phase.acceptance_criteria) + 1)
+        ]
+        evidence = {"changed_files": list(changed), "verifications": checks}
+        (repo / "ev.json").write_text(json.dumps(evidence))
+        _ok("phase", "evidence", phase.phase_id, "--file", "ev.json")
+        for action in ("verify", "review", "accept"):
+            _ok("phase", action, phase.phase_id)
+
+
+@pytest.mark.parametrize("how", ["locked folder", "symlink loop"])
+def test_a_changed_file_that_cannot_be_read_does_not_fail_a_finish_on_the_map(
+    cli_repo: Path, how: str
+) -> None:
+    _record_map(cli_repo)  # it names neither changed file below
+    (cli_repo / "locked" / "loop.py").symlink_to("loop.py")
+    changed = "locked/mod.py" if how == "locked folder" else "locked/loop.py"
+    _complete_goal(cli_repo, changed)
+    if how == "locked folder":
+        _lock(cli_repo / "locked")
+
+    _ok("finish")
+    _ok("architecture", "check", "--strict")
+
+
+def test_a_source_root_that_links_into_a_locked_folder_is_not_a_crash(cli_repo: Path) -> None:
+    """Without its guard the scan of the source roots fails below Python 3.14 only, where
+    exists() raises on a path it may not look at. CI runs both."""
+    _record_map(cli_repo)
+    (cli_repo / "src").rename(cli_repo / "locked" / "src")
+    (cli_repo / "src").symlink_to("locked/src")
+    _changed(cli_repo, "src/pkg/a.py")
+    _lock(cli_repo / "locked")
+
+    _no_command_crashes()

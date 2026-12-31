@@ -182,16 +182,17 @@ def analyze_code_architecture(
     findings: list[ArchitectureCheckFinding] = []
 
     for path_text in changed_files:
-        if not _is_code_path(path_text) or path_text.lower() in architecture_text:
-            continue
-        problem = path_problem(worktree / path_text)
-        if problem != "missing":
-            unread = f" (the file {problem})" if problem else ""
+        path = worktree / path_text
+        if (
+            _is_code_path(path_text)
+            and not path_problem(path)
+            and path_text.lower() not in architecture_text
+        ):
             findings.append(
                 ArchitectureCheckFinding(
                     severity="p1",
                     area="coverage",
-                    summary=f"Changed code file is missing from the architecture map: {path_text}{unread}",
+                    summary=f"Changed code file is missing from the architecture map: {path_text}",
                     detail="The goal recorded this changed file as evidence, but no architecture node references it.",
                     suggested_action="Update the architecture map or node evidence before accepting the phase.",
                     evidence_refs=[path_text],
@@ -443,15 +444,17 @@ def _architecture_search_text(architecture: GoalArchitectureMap) -> str:
 def _source_code_paths(worktree: Path) -> list[str]:
     if not worktree.exists():
         return []
+    # os.path's tests are False, never an error, for a path that can't be looked at.
     roots = [
-        path for path in [worktree / "src", worktree / "app", worktree / "apps"] if path.exists()
+        path
+        for path in [worktree / "src", worktree / "app", worktree / "apps"]
+        if os.path.exists(path)
     ]
     if not roots:
         roots = [worktree]
     paths: list[str] = []
     for root in roots:
         for path in root.rglob("*"):
-            # os.path.isfile is False, never an error, for a path that can't be looked at.
             if not os.path.isfile(path) or _is_skipped(path, worktree):
                 continue
             if path.suffix.lower() in CODE_EXTENSIONS:

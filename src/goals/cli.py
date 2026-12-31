@@ -35,14 +35,13 @@ from goals.checkpoint_workflows import (
     checkpoint_provenance,
     not_rechecked_note,
     record_checkpoint as record_checkpoint_workflow,
-    _shown,
     unverified_closes,
     render_checkpoint_list,
     waive_checkpoint as waive_checkpoint_workflow,
 )
 from goals.decisions import render_decision_brief
 from goals.empty_checks import empty_check_warnings, empty_checks, is_empty_check
-from goals.gates import NOT_RECHECKED_CHECKPOINT
+from goals.gates import NOT_RECHECKED_CHECKPOINT, _shown
 from goals.decision_workflows import (
     decision_brief_workflow,
     explain_decision_workflow,

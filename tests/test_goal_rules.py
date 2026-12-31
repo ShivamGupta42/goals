@@ -826,6 +826,22 @@ def test_a_replaced_precondition_is_shown_by_goals_check_and_brief(repo: Path) -
     assert log.read_events() == before  # nothing is run or recorded to show it
 
 
+def test_a_replaced_question_is_shown_as_escapes(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "old\x1b[2K question")
+    _prove(repo, "P2")
+    _fails("phase", "review", "P2")  # runs it, so the note quotes its question
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    _ok("assess", "precondition", "test -d .", "--for", "new\x1b[2K question", "--id", pid)
+
+    for command in ("check", "brief"):
+        out = runner.invoke(app, [command], color=True).output  # keep what a terminal gets
+        (line,) = [line for line in out.split("\n") if "was replaced" in line]
+        assert "\x1b" not in line
+        assert r'(now for "new\x1b[2K question")' in line
+        assert r'(for "old\x1b[2K question"; ' in line
+
+
 def _say(repo: Path, text: str) -> None:
     """A reply of the user's, as the host's hook records one."""
     message = UserMessage(text=text, session_id="s")
