@@ -144,11 +144,18 @@ Code's own and undocumented (measured on 2.1.358).
 This is a guard against a one-line forgery, not a lock. These still get past it:
 
 - An agent that starts `claude -p --resume` with its own session, types through a
-  pseudo-terminal, or appends to the transcript gets a reply on record that Goals accepts.
-- An agent that points Goals at another config folder (`CLAUDE_CONFIG_DIR=/x goals ...`),
+  pseudo-terminal, appends to the transcript, or points Goals at a folder with a transcript
+  it wrote itself (`CLAUDE_CONFIG_DIR`) gets a reply on record that Goals accepts.
+- An agent that points Goals at an empty config folder (`HOME=/x CLAUDE_CONFIG_DIR=/x goals ...`),
   or that pipes and closes from a background command while no line is added, makes the
-  transcript say nothing. An ordinary question then closes with the mark.
+  transcript say nothing. An ordinary question then closes with the mark. A close with the
+  mark uses up no prompt, so a real "yes" given then can still back one more reply.
 - A "yes" you queue and take back before the agent gets it still counts.
+
+On a goal that a Claude Code session worked on, the two approvals that lift a rule
+(`change-kind`, `not-rechecked`) can be given only in Claude Code. An answer in Codex, or one
+under an origin Goals does not know, leaves them open: ask the question again in a Claude
+Code session. Ordinary questions close there, with the mark.
 
 It can also refuse a real reply that you give in a session you resumed without saving it
 (`--no-session-persistence`): when the saved part ends in a tool call a crash cut off, or

@@ -649,7 +649,7 @@ def test_an_approval_that_lifts_a_rule_needs_a_reply_goals_can_find(
     _pipe(repo, "yes")
     asked = _checkpoint(repo, name)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(repo / "elsewhere"))
-    with pytest.raises(GoalsError, match="in a session that Claude Code saves"):
+    with pytest.raises(GoalsError, match="typed in Claude Code, not in Codex or another program"):
         _closed(repo, name)
     assert _checkpoint(repo, name) == asked  # open, and not asked again
 

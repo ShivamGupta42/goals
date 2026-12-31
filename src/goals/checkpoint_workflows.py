@@ -553,10 +553,12 @@ def _reply_not_found(
         if marked and name in GATE_APPROVALS:
             raise GoalsError(
                 f"{phase_id} checkpoint {name} was not closed: it lifts a rule of this goal, and "
-                f'Goals could not find the reply "{_clip(reply.text)}" in Claude Code\'s record of '
-                "the session. The question stays open. It needs an answer typed in a session that "
-                "Claude Code saves (not with --no-session-persistence, and with CLAUDE_CONFIG_DIR "
-                "as that session has it): ask the user to answer there, then end your turn."
+                f'Goals could not confirm the reply "{_clip(reply.text)}" in Claude Code\'s record '
+                "of the session. The question stays open. A Claude Code session worked on this goal, "
+                "so this answer must be typed in Claude Code, not in Codex or another program, in a "
+                "session that it saves (not with --no-session-persistence, and with "
+                "CLAUDE_CONFIG_DIR as that session has it). Ask the question again there, then end "
+                "your turn."
             )
         return marked
     # Asking again would also set aside a real reply that came in during the look.
