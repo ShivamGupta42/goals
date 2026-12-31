@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from goals.models import (
     PhaseStatus,
     utc_now,
 )
+from goals.proof_inputs import path_problem
 from goals.storage import atomic_write_text
 
 CODE_EXTENSIONS = {
@@ -180,17 +182,16 @@ def analyze_code_architecture(
     findings: list[ArchitectureCheckFinding] = []
 
     for path_text in changed_files:
-        path = worktree / path_text
-        if (
-            _is_code_path(path_text)
-            and path.exists()
-            and path_text.lower() not in architecture_text
-        ):
+        if not _is_code_path(path_text) or path_text.lower() in architecture_text:
+            continue
+        problem = path_problem(worktree / path_text)
+        if problem != "missing":
+            unread = f" (the file {problem})" if problem else ""
             findings.append(
                 ArchitectureCheckFinding(
                     severity="p1",
                     area="coverage",
-                    summary=f"Changed code file is missing from the architecture map: {path_text}",
+                    summary=f"Changed code file is missing from the architecture map: {path_text}{unread}",
                     detail="The goal recorded this changed file as evidence, but no architecture node references it.",
                     suggested_action="Update the architecture map or node evidence before accepting the phase.",
                     evidence_refs=[path_text],
@@ -200,15 +201,20 @@ def analyze_code_architecture(
     for ref in _architecture_evidence_refs(architecture):
         if not _looks_like_path_ref(ref):
             continue
-        path = worktree / ref
-        if not path.exists():
+        problem = path_problem(worktree / ref)
+        if problem:
+            gone = problem == "missing"
             findings.append(
                 ArchitectureCheckFinding(
                     severity="p1",
                     area="evidence",
-                    summary=f"Architecture evidence path does not exist: {ref}",
-                    detail="A map node points at a file path that is not present in the worktree.",
-                    suggested_action="Fix the evidence reference, add the missing file, or replace it with a check/source reference.",
+                    summary=f"Architecture evidence path {'does not exist' if gone else problem}: {ref}",
+                    detail="A map node points at a file path that is not present in the worktree."
+                    if gone
+                    else "A map node points at a file path that Goals cannot look at.",
+                    suggested_action="Fix the evidence reference, add the missing file, or replace it with a check/source reference."
+                    if gone
+                    else "Make the file readable, or fix the evidence reference.",
                     evidence_refs=[ref],
                 )
             )
@@ -445,7 +451,8 @@ def _source_code_paths(worktree: Path) -> list[str]:
     paths: list[str] = []
     for root in roots:
         for path in root.rglob("*"):
-            if not path.is_file() or _is_skipped(path, worktree):
+            # os.path.isfile is False, never an error, for a path that can't be looked at.
+            if not os.path.isfile(path) or _is_skipped(path, worktree):
                 continue
             if path.suffix.lower() in CODE_EXTENSIONS:
                 paths.append(path.relative_to(worktree).as_posix())

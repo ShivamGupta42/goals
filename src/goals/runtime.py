@@ -1851,12 +1851,11 @@ def _hash_evidence_artifact(worktree: Path, raw: str) -> EvidenceArtifact | None
     resolved, why = resolve_input(worktree, raw)
     if resolved is None:
         return EvidenceArtifact(path=raw, missing=why == "missing", error=why)
-    return EvidenceArtifact(
-        path=raw,
-        sha256=file_sha256(resolved),
-        size_bytes=resolved.stat().st_size,
-        hashed_at=utc_now(),
-    )
+    try:
+        sha256, size_bytes = file_sha256(resolved), resolved.stat().st_size
+    except OSError:
+        return EvidenceArtifact(path=raw, error="cannot be read")
+    return EvidenceArtifact(path=raw, sha256=sha256, size_bytes=size_bytes, hashed_at=utc_now())
 
 
 def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:

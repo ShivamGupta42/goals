@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from goals.models import Event, EventType, GoalSnapshot
+from goals.proof_inputs import path_problem
 from goals.storage import EventStore, GoalsError
 
 
@@ -301,12 +302,13 @@ def _artifact_mismatches(snapshot: GoalSnapshot, worktree: Path) -> list[Artifac
                     )
                 )
                 continue
-            if artifact.missing or not path.exists():
+            problem = "missing" if artifact.missing else path_problem(path)
+            if problem:
                 mismatches.append(
                     ArtifactMismatch(
                         phase_id=phase.phase_id,
                         path=artifact.path,
-                        reason="missing",
+                        reason=problem,
                         expected_sha256=artifact.sha256,
                     )
                 )
@@ -321,7 +323,18 @@ def _artifact_mismatches(snapshot: GoalSnapshot, worktree: Path) -> list[Artifac
                     )
                 )
                 continue
-            actual = _sha256(path)
+            try:
+                actual = _sha256(path)
+            except OSError:  # a file we can't open never counts as unchanged
+                mismatches.append(
+                    ArtifactMismatch(
+                        phase_id=phase.phase_id,
+                        path=artifact.path,
+                        reason="cannot be read",
+                        expected_sha256=artifact.sha256,
+                    )
+                )
+                continue
             if actual != artifact.sha256:
                 mismatches.append(
                     ArtifactMismatch(

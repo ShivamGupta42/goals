@@ -788,6 +788,32 @@ def test_a_refused_check_keeps_no_result_when_what_it_rests_on_changed(
     assert "has no automated check that ran and passed" in out
 
 
+@pytest.mark.parametrize("locked", ["out", "out/a.txt"], ids=["folder", "file"])
+def test_a_refused_check_keeps_no_result_when_a_changed_file_cannot_be_read(
+    repo: Path, monkeypatch, locked: str
+) -> None:
+    (repo / "out").mkdir()
+    (repo / "out" / "a.txt").write_text("1\n")
+    _accept_refused_with(repo, changed_files=["out/a.txt"])
+    target = repo / locked
+    opens = os.X_OK if target.is_dir() else os.R_OK
+    target.chmod(0o000)
+    try:
+        if os.access(target, opens):
+            pytest.skip("this user can open a path without permission")
+        assert _mismatches(repo) == ["P2 out/a.txt: cannot be read"]
+        monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+        out = _fails("phase", "verify", "P2")
+
+        assert out.count("[FAIL]") == 2 and "earlier result stays" not in out
+        assert "`out/a.txt` does not match its record (cannot be read)" in out
+        assert not any(v.ran or v.passed for v in _phase("P2").evidence.verifications)
+        assert _mismatches(repo) == ["P2 out/a.txt: cannot be read"]
+    finally:
+        target.chmod(0o700)
+
+
 def test_a_refused_verify_says_why_an_earlier_result_was_dropped(
     repo: Path, monkeypatch
 ) -> None:

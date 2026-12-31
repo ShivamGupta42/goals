@@ -1,4 +1,10 @@
+import json
+import os
+import subprocess
 from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
 
 from goals.architecture import (
     analyze_code_architecture,
@@ -9,6 +15,7 @@ from goals.architecture import (
     render_architecture_brief,
     render_mermaid,
 )
+from goals.cli import app
 from goals.models import (
     ArchitectureNode,
     Evidence,
@@ -17,7 +24,9 @@ from goals.models import (
     PhaseStatus,
     WorktreeLease,
 )
-from goals.runtime import default_phases
+from goals.runtime import create_goal, default_phases, load_active_snapshot
+
+runner = CliRunner()
 
 
 def test_architecture_defaults_to_phase_map(tmp_path: Path) -> None:
@@ -201,3 +210,117 @@ def test_mermaid_sanitizes_node_ids_and_labels() -> None:
 
     assert 'n_P1["Confirm outcome and plan' in diagram
     assert '"quoted"' not in diagram
+
+
+@pytest.fixture
+def cli_repo(tmp_path: Path, monkeypatch):
+    """A goal in a git folder, with folders a test may lock; they are unlocked after it."""
+    repo = tmp_path / "repo"
+    (repo / "locked").mkdir(parents=True)
+    (repo / "src" / "pkg").mkdir(parents=True)
+    for name in ("README.md", "locked/notes.txt", "locked/mod.py", "src/pkg/a.py"):
+        (repo / name).write_text("x = 1\n")
+    for cmd in (
+        ["git", "init", "-q", "-b", "feature"],
+        ["git", "config", "user.email", "t@e.com"],
+        ["git", "config", "user.name", "T"],
+        ["git", "add", "-A"],
+        ["git", "commit", "-q", "-m", "init"],
+    ):
+        subprocess.run(cmd, cwd=repo, check=True)
+    create_goal("answer it", repo, workspace="in_place")
+    monkeypatch.chdir(repo)
+    yield repo
+    for path in (repo / "locked", repo / "src" / "pkg", repo / "locked" / "notes.txt"):
+        path.chmod(0o700)
+
+
+def _lock(path: Path, mode: int = 0o000) -> None:
+    opens = os.X_OK if path.is_dir() else os.R_OK
+    path.chmod(mode)
+    if os.access(path, opens):
+        pytest.skip("this user can open a path without permission")
+
+
+def _changed(repo: Path, *paths: str) -> None:
+    check = {"covers": "P1.C1", "kind": "auto", "command": "test -f README.md"}
+    evidence = {"changed_files": list(paths), "verifications": [check]}
+    (repo / "ev.json").write_text(json.dumps(evidence))
+    result = runner.invoke(app, ["phase", "evidence", "P1", "--file", "ev.json"])
+    assert result.exit_code == 0, result.output
+
+
+def _no_command_crashes() -> None:
+    for command in (
+        "check", "brief", "finish", "next --agent claude", "view", "dashboard",
+        "validate", "validate --strict", "phase verify P1",
+    ):
+        result = runner.invoke(app, command.split())
+        assert result.exception is None or isinstance(result.exception, SystemExit), (
+            f"goals {command}: {result.exception!r}"
+        )
+
+
+def test_an_unreadable_changed_file_is_said_not_a_crash(cli_repo: Path) -> None:
+    _changed(cli_repo, "locked/notes.txt", "locked/mod.py", "gone/x.txt")
+    _lock(cli_repo / "locked")
+
+    _no_command_crashes()
+
+    assert "cannot be read: locked/" in runner.invoke(app, ["check"]).output
+    out = runner.invoke(app, ["architecture", "check"]).output  # every finding, none cut
+    assert "path cannot be read: locked/notes.txt" in out
+    assert "path cannot be read: locked/mod.py" in out
+    assert "path does not exist: locked/" not in out
+    assert "path does not exist: gone/x.txt" in out
+
+
+def test_a_source_folder_that_cannot_be_entered_is_not_a_crash(cli_repo: Path) -> None:
+    mapped = {
+        "title": "m",
+        "overview": "o",
+        "nodes": [
+            {"node_id": "n", "label": "l", "plain_summary": "p", "status": "built",
+             "evidence_refs": ["README.md"]}
+        ],
+    }
+    (cli_repo / "map.json").write_text(json.dumps(mapped))
+    assert runner.invoke(app, ["architecture", "update", "--file", "map.json"]).exit_code == 0
+    # Its names can be listed, and nothing in it can be looked at.
+    _lock(cli_repo / "src" / "pkg", 0o600)
+
+    _no_command_crashes()
+
+
+#: The changed file sits in a folder without permission, or is without it itself.
+_LOCKED = pytest.mark.parametrize("locked", ["locked", "locked/notes.txt"], ids=["folder", "file"])
+
+
+@_LOCKED
+def test_the_audit_says_a_hashed_file_cannot_be_read(cli_repo: Path, locked: str) -> None:
+    _changed(cli_repo, "locked/notes.txt")
+    assert runner.invoke(app, ["phase", "verify", "P1"]).exit_code == 0  # hashed while readable
+    _lock(cli_repo / locked)
+
+    result = runner.invoke(app, ["validate", "--strict"])
+
+    assert result.exit_code == 1, repr(result.exception)  # a mismatch, never "unchanged"
+    assert "locked/notes.txt (cannot be read)" in result.output
+    _no_command_crashes()
+
+
+@_LOCKED
+def test_verify_keeps_its_results_when_a_changed_file_cannot_be_read(
+    cli_repo: Path, locked: str
+) -> None:
+    _changed(cli_repo, "locked/notes.txt")
+    _lock(cli_repo / locked)
+
+    result = runner.invoke(app, ["phase", "verify", "P1"])
+
+    assert result.exit_code == 0, repr(result.exception)
+    evidence = load_active_snapshot(cli_repo).phases[0].evidence
+    assert evidence.verifications[0].ran and evidence.verifications[0].passed
+    (artifact,) = evidence.artifacts
+    assert (artifact.sha256, artifact.missing, artifact.error) == ("", False, "cannot be read")
+    _no_command_crashes()
