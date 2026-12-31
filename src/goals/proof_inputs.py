@@ -187,6 +187,18 @@ def _has_bare_special(command: str) -> bool:
     return False
 
 
+def path_problem(path: Path) -> str:
+    """"" when there is something at ``path``, else "missing" or "cannot be read"."""
+    try:
+        if not path.exists():
+            path.stat()  # from Python 3.14, exists() is False for a path it may not look at
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except (OSError, ValueError):
+        return "cannot be read"
+    return ""
+
+
 def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
     """The path inside ``worktree`` that ``raw`` names, or (None, why it can't be hashed).
 
@@ -202,8 +214,9 @@ def resolve_input(worktree: Path, raw: str) -> tuple[Path | None, str]:
             resolved.relative_to(worktree.resolve())
         except ValueError:
             return None, "path escapes worktree"
-        if not resolved.exists():
-            return None, "missing"
+        problem = path_problem(resolved)
+        if problem:
+            return None, problem
         if not resolved.is_file():
             return None, "not a file"
     except (OSError, RuntimeError, ValueError):

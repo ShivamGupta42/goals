@@ -6,7 +6,7 @@ from pathlib import Path
 
 from goals.discovery_notes import render_wants_offer
 from goals.models import Evidence, Event, EventType, GateResult, GoalSnapshot, GoalStatus
-from goals.proof_inputs import goals_record_refusal, resolve_input
+from goals.proof_inputs import goals_record_refusal, resolve_input, stale_reason
 from goals.runtime import (
     append_event,
     last_state_checks,
@@ -28,6 +28,8 @@ from goals.user_memory import (
 @dataclass(frozen=True)
 class PhaseVerifyReport:
     results: list[dict]
+    #: ``(verification id, why)`` for each check run here that passed and will not count.
+    uncounted: tuple[tuple[str, str], ...] = ()
 
     @property
     def passed_count(self) -> int:
@@ -93,7 +95,17 @@ def record_phase_evidence(cwd: Path, phase_id: str, evidence: Evidence) -> GoalS
 def verify_phase_workflow(
     cwd: Path, phase_id: str, inputs: Sequence[str] = ()
 ) -> PhaseVerifyReport:
-    return PhaseVerifyReport(results=verify_phase(cwd, phase_id, inputs=inputs))
+    results = verify_phase(cwd, phase_id, inputs=inputs)
+    snapshot = load_active_snapshot(cwd)
+    worktree = Path(snapshot.topology.worktree_path)
+    ran = {result["verification_id"] for result in results if "refused" not in result}
+    phase = next(p for p in snapshot.phases if p.phase_id == phase_id)
+    uncounted = tuple(
+        (check.verification_id, why)
+        for check in phase.evidence.verifications
+        if check.verification_id in ran and (why := stale_reason(check, worktree))
+    )
+    return PhaseVerifyReport(results=results, uncounted=uncounted)
 
 
 def review_phase_workflow(cwd: Path, phase_id: str) -> GateResult:

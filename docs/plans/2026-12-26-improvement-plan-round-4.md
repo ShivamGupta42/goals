@@ -147,6 +147,5 @@ Known gaps after the merge with `main` (PR #93) and the second review of #92:
   `goals next` never names `assess kind` or `assess budget` (P2 5); a review can pass P4 that the accept
   refuses, for an extra auto check that never ran (P2 6); checks trust the caller's PATH, so a fake `pytest`
   in the worktree passes (P2 7); hashing an input has no time limit (P2 8); U+2800 and U+3164 print as
-  blanks in the approval prompt (P2 9); an unreadable `changed_files` entry crashes verify after all checks
-  ran, older than #92 (P2 10); usage lines with one message id now count once, so an existing
+  blanks in the approval prompt (P2 9); usage lines with one message id now count once, so an existing
   `GOALS_MAX_TOKENS` trips later and needs a release note (P2 12). P2 11 (the event table) is fixed.

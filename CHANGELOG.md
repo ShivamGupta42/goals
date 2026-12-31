@@ -12,7 +12,7 @@ All notable changes to Goals are recorded here. The format follows
 - `goals note` leaves a handoff for the next session, `goals metrics` counts how past goals went, and `goals check` shows how checks were proven (#47, #50, #69).
 - `GOAL.md` shows the goal's known gaps and open questions (#63).
 - `goals --version` prints the installed version.
-- CI lints the shell scripts with shellcheck.
+- CI lints the shell scripts with shellcheck, and runs the tests on Python 3.11 to 3.14.
 
 ### Changed
 
@@ -28,6 +28,8 @@ All notable changes to Goals are recorded here. The format follows
 - A repeated check id can no longer pass a failed check, the committable export drops raw check output, and an installed copy now has the permission policies (#93).
 - An open required checkpoint or unproven load-bearing assumption on an accepted phase now holds the finish, and a review that only waits on you uses up no attempt (#96).
 - `goals start` accepts a folder whose only changes are untracked files, and a new session names the goal that is really in progress (#51, #53).
+- A changed file that Goals may not read is reported as "cannot be read"; before, `goals check`, `next`, `verify` and others could end with a traceback.
+- `goals phase verify` warns when the review will not count a check because its input is missing, unreadable or changed; `goals check` and `goals brief` show a replaced precondition, and a waiting question about skipped checks names them in `goals check`, `goals brief`, `goals checkpoint current` and the dashboard.
 - Host notices no longer count as your reply, the Stop gate finds a goal in another worktree, and failed reviews count across fix rounds (#55, #57, #58).
 
 ## [0.2.0] - 2026-09-26

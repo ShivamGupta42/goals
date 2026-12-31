@@ -20,6 +20,7 @@ from goals.cli import app
 from goals.models import CheckpointStatus, Event, EventType, UserMessage
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
+from goals.storage import EventStore
 
 runner = CliRunner()
 
@@ -808,6 +809,37 @@ def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
     old = runtime.text_sha256("test -f missing.csv")[:12]
     (line,) = [line for line in out.splitlines() if "was replaced" in line]
     assert pid in line and old in line and "failed with exit code 1" in line
+
+
+def test_a_replaced_precondition_is_shown_by_goals_check_and_brief(repo: Path) -> None:
+    _budget()
+    pid = _replace_a_failing_precondition(repo)
+    log = EventStore(active_goal_dir(repo))
+    before = log.read_events()
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    for command in ("check", "brief"):
+        out = _ok(command)
+        (line,) = [line for line in out.splitlines() if "was replaced" in line]
+        assert line.startswith("- Note: ") and pid in line and old in line
+        assert "failed with exit code 1 in P2" in line
+    assert log.read_events() == before  # nothing is run or recorded to show it
+
+
+def test_a_replaced_question_is_shown_as_escapes(repo: Path) -> None:
+    _budget()
+    _ok("assess", "precondition", "test -f missing.csv", "--for", "old\x1b[2K question")
+    _prove(repo, "P2")
+    _fails("phase", "review", "P2")  # runs it, so the note quotes its question
+    pid = load_active_snapshot(repo).preconditions[0].precondition_id
+    _ok("assess", "precondition", "test -d .", "--for", "new\x1b[2K question", "--id", pid)
+
+    for command in ("check", "brief"):
+        out = runner.invoke(app, [command], color=True).output  # keep what a terminal gets
+        (line,) = [line for line in out.split("\n") if "was replaced" in line]
+        assert "\x1b" not in line
+        assert r'(now for "new\x1b[2K question")' in line
+        assert r'(for "old\x1b[2K question"; ' in line
 
 
 def _say(repo: Path, text: str) -> None:
