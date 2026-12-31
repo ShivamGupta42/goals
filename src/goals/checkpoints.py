@@ -111,12 +111,7 @@ def replies_since_asked(
     if checkpoint is None or not checkpoint_is_asked(checkpoint):
         return []
     asked_at = asked_time(checkpoint)
-    cited = set(snapshot.cited_message_ids) | {
-        other.user_message_id
-        for phase in snapshot.phases
-        for other in phase.checkpoints
-        if other.user_message_id and other is not checkpoint
-    }
+    cited = _cited_elsewhere(snapshot, checkpoint)
     return [
         m
         for m in snapshot.user_messages[checkpoint.messages_before_ask :]
@@ -125,6 +120,28 @@ def replies_since_asked(
         and not is_automatic_notice(m.text)
         and (not checkpoint.asked_session or m.session_id == checkpoint.asked_session)
     ]
+
+
+def times_used_since_asked(
+    snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint, reply: UserMessage
+) -> int:
+    """How many replies in the same words, from the same session and recorded since this
+    checkpoint was put to the user, already closed another question."""
+    cited = _cited_elsewhere(snapshot, checkpoint)
+    return sum(
+        m.message_id in cited and (m.text, m.session_id) == (reply.text, reply.session_id)
+        for m in snapshot.user_messages[checkpoint.messages_before_ask :]
+    )
+
+
+def _cited_elsewhere(snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint) -> set[str]:
+    """The replies that closed a question, but for the one this checkpoint cites now."""
+    return set(snapshot.cited_message_ids) | {
+        other.user_message_id
+        for phase in snapshot.phases
+        for other in phase.checkpoints
+        if other.user_message_id and other is not checkpoint
+    }
 
 
 def user_message_by_id(snapshot: GoalSnapshot, message_id: str) -> UserMessage | None:

@@ -18,8 +18,10 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -31,61 +33,114 @@ _LOOK_EVERY = 0.1
 #: A transcript keeps whole milliseconds. No more than that: with a wider margin, the prompt
 #: that answered one question would also answer the next, asked right after it.
 _TOLERANCE = timedelta(milliseconds=1)
-#: One of these is in every line that can hold a prompt; the rest is not parsed.
-_MAY_HOLD_A_PROMPT = (b'"user"', b'"queued_command"', b'"enqueue"')
+#: A session with no line since this long before the question is taken as not being saved. Not
+#: "since the question": one command can ask, pipe a reply and close, and its line is older.
+_STILL_SAVED = timedelta(seconds=30)
 #: The `origin.kind` of a turn nobody typed: a finished task, another agent session, the
 #: host itself, a plugin. A person's is "human", or there is none.
 _AUTOMATIC = frozenset({"task-notification", "peer", "auto-continuation", "plugin"})
+#: The `promptSource` of a `user` line that also has an `enqueue` line: typed while the agent
+#: worked, and every prompt of `claude -p`.
+_QUEUED_SOURCES = frozenset({"queued", "sdk"})
+_LONG_AGO = datetime.min.replace(tzinfo=timezone.utc)
 
 Found = Literal["found", "contradicted", "cannot_tell"]
 
 
 def look_for_reply(
-    session_id: str, reply: str, asked_at: str, *, wait: float = WAIT_SECONDS
+    session_id: str, reply: str, asked_at: str, *, used: int = 0, wait: float = WAIT_SECONDS
 ) -> Found:
-    """Whether the session's transcript holds `reply` as a prompt dated since `asked_at`.
+    """Whether the session's transcript holds `reply` as a prompt dated since `asked_at`, more
+    often than the `used` times it already closed another question.
 
     - "found": it does. Looks again for up to `wait` seconds while it does not.
-    - "contradicted": the transcript holds prompts, and none of them is this reply.
-    - "cannot_tell": there is no transcript, it can't be read, no line in it is one this code
-      recognises as a prompt, or the reply stands under an origin this code does not know.
+    - "contradicted": it does not, though the session was still being saved and its newest
+      lines are in a form this code reads.
+    - "cannot_tell": anything else. There is no transcript, it can't be read, it stopped before
+      the question, its form is new, or the reply stands under an origin this code does not know.
     """
     since = _moment(asked_at)
     paths = _transcripts(session_id)
     if since is None or not paths:
         return "cannot_tell"
-    wanted, read_to = reply_as_recorded(reply), dict.fromkeys(paths, 0)
-    recognised = unsure = False
+    seen, read_to = _Seen(reply_as_recorded(reply), since), dict.fromkeys(paths, 0)
     give_up = time.monotonic() + wait
     while True:
         last_look = time.monotonic() >= give_up
         for path in paths:
-            for texts, sent, known in _new_prompts(path, read_to):
-                recognised = recognised or known
-                if sent >= since - _TOLERANCE and wanted in map(reply_as_recorded, texts):
-                    if known:
-                        return "found"
-                    unsure = True
+            for line in _new_lines(path, read_to):
+                seen.add(line)
+        if seen.prompts > used:
+            return "found"
         if last_look:
-            return "contradicted" if recognised and not unsure else "cannot_tell"
+            return "contradicted" if seen.speaks_for_the_session else "cannot_tell"
         time.sleep(_LOOK_EVERY)
+
+
+@dataclass
+class _Seen:
+    """What the lines read so far say about one reply."""
+
+    wanted: str
+    since: datetime
+    #: Lines that hold the reply since the question: "plain", "delivered" (from the queue),
+    #: "enqueued", "automatic" (nobody typed it) or "unknown" (an origin not known here).
+    holding: Counter[str] = field(default_factory=Counter)
+    latest: datetime = _LONG_AGO
+    #: The version on the latest line that has one, and those whose prompts are recognised.
+    version: tuple[datetime, str] = (_LONG_AGO, "")
+    read: set[str] = field(default_factory=set)
+
+    @property
+    def prompts(self) -> int:
+        """How often the person sent it. A queued prompt has an `enqueue` line at once and
+        another when it is delivered, so the two are one; so has a scheduled one."""
+        queued = max(self.holding["enqueued"] - self.holding["automatic"], self.holding["delivered"])
+        return self.holding["plain"] + queued
+
+    @property
+    def speaks_for_the_session(self) -> bool:
+        readable = self.version[1] in self.read if self.version[1] else bool(self.read)
+        saved = self.latest > self.since - _STILL_SAVED
+        return readable and saved and not self.holding["unknown"]
+
+    def add(self, line: dict) -> None:
+        written = _moment(line.get("timestamp"))
+        if written is None:
+            return
+        self.latest = max(self.latest, written)
+        version = line.get("version") if isinstance(line.get("version"), str) else ""
+        if version:
+            self.version = max(self.version, (written, version))
+        kind, origin, content = _prompt(line)
+        texts = _texts(content)
+        if not texts or line.get("isSidechain"):
+            return
+        if line.get("isMeta") or origin in _AUTOMATIC:
+            kind = "automatic"
+        elif origin != "human":
+            kind = "unknown"
+        else:
+            self.read.add(version)
+        sent = _typed_at(line) or written
+        if sent >= self.since - _TOLERANCE and self.wanted in map(reply_as_recorded, texts):
+            self.holding[kind] += 1
 
 
 def _transcripts(session_id: str) -> list[Path]:
     """The session's files, found by its id: whoever writes the hook's payload also writes the
-    path in it, so that path is not used."""
+    path in it, so that path is not used. A file two paths lead to is there once."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         return []
     folders = {Path.home() / ".claude"}
     if configured := os.environ.get("CLAUDE_CONFIG_DIR"):
         folders.add(Path(configured))
-    return [path for folder in folders for path in folder.glob(f"projects/*/{session_id}.jsonl")]
+    found = (path for folder in folders for path in folder.glob(f"projects/*/{session_id}.jsonl"))
+    return list({path.resolve() for path in found})
 
 
-def _new_prompts(
-    path: Path, read_to: dict[Path, int]
-) -> Iterator[tuple[list[str], datetime, bool]]:
-    """The prompts in the whole lines added to `path` since the last look."""
+def _new_lines(path: Path, read_to: dict[Path, int]) -> Iterator[dict]:
+    """The whole lines added to `path` since the last look, those that are JSON objects."""
     try:
         with path.open("rb") as handle:
             handle.seek(read_to[path])
@@ -93,35 +148,39 @@ def _new_prompts(
                 if not raw.endswith(b"\n"):
                     return  # still being written: read it whole at the next look
                 read_to[path] += len(raw)
-                if any(word in raw for word in _MAY_HOLD_A_PROMPT):
-                    if prompt := _prompt(raw):
-                        yield prompt
+                try:
+                    line = json.loads(raw)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(line, dict):
+                    yield line
     except OSError:
         return
 
 
-def _prompt(raw: bytes) -> tuple[list[str], datetime, bool] | None:
-    """The words of a line that is a prompt (whole, and each text block), its time, and
-    whether this code knows its origin."""
-    try:
-        line = json.loads(raw)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(line, dict) or line.get("isMeta") or line.get("isSidechain"):
-        return None
+def _prompt(line: dict) -> tuple[str, object, object]:
+    """Which kind of prompt line this is, its origin ("human" when it names none) and what it
+    holds; the last is None for any other line."""
     message, attachment = line.get("message"), line.get("attachment")
-    origin, content = line.get("origin"), None
+    kind, origin, content = "", line.get("origin"), None
     if line.get("type") == "user" and isinstance(message, dict):
+        kind = "delivered" if line.get("promptSource") in _QUEUED_SOURCES else "plain"
         content = message.get("content")
     elif line.get("type") == "queue-operation" and line.get("operation") == "enqueue":
-        content = line.get("content")
+        kind, content = "enqueued", line.get("content")
     elif isinstance(attachment, dict) and attachment.get("type") == "queued_command":
-        origin, content = attachment.get("origin"), attachment.get("prompt")
-    kind = origin.get("kind") if isinstance(origin, dict) else "human"
-    if kind in _AUTOMATIC:
+        kind, content = "delivered", attachment.get("prompt")
+        origin = attachment.get("origin")
+    return kind, origin.get("kind") if isinstance(origin, dict) else "human", content
+
+
+def _typed_at(line: dict) -> datetime | None:
+    """When a queued prompt was sent: its own line is dated when it was delivered."""
+    sent = line.get("sentAtMs")
+    try:
+        return datetime.fromtimestamp(sent / 1000, timezone.utc) if isinstance(sent, int) else None
+    except (OverflowError, OSError, ValueError):
         return None
-    sent, texts = _moment(line.get("timestamp")), _texts(content)
-    return (texts, sent, kind == "human") if sent is not None and texts else None
 
 
 def _texts(content: object) -> list[str]:

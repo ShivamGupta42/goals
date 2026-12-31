@@ -15,6 +15,7 @@ from goals.checkpoints import (
     is_future_phase,
     is_user_checkpoint,
     replies_since_asked,
+    times_used_since_asked,
     user_message_by_id,
 )
 from goals.models import (
@@ -465,7 +466,8 @@ def _closing_provenance(
     if replies and existing is not None:
         reply = replies[-1]
         unchanged = _unchanged(phase_id, existing, answers)
-        not_found = _reply_not_found(cwd, phase_id, existing, reply, unchanged)
+        used = times_used_since_asked(snapshot, existing, reply)
+        not_found = _reply_not_found(cwd, phase_id, existing, reply, used, unchanged)
         return reply.message_id, False, not_found, unchanged
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
@@ -522,22 +524,37 @@ def _unchanged(phase_id: str, asked: PhaseCheckpoint, answers: list[str]) -> _Gu
 
 
 def _reply_not_found(
-    cwd: Path, phase_id: str, asked: PhaseCheckpoint, reply: UserMessage, unchanged: _Guard
+    cwd: Path,
+    phase_id: str,
+    asked: PhaseCheckpoint,
+    reply: UserMessage,
+    used: int,
+    unchanged: _Guard,
 ) -> bool:
     """Whether to mark a close on ``reply``: Goals could not look it up in the transcript of
     its session, on a goal a Claude Code session is on record for.
 
     Raises when the transcript contradicts the reply, and first puts the question to the user
-    again, so the refused reply stops counting everywhere (``replies_since_asked``).
+    again, so the refused reply stops counting everywhere (``replies_since_asked``). Raises
+    too, and changes nothing, where an approval that lifts a rule would get the mark.
     """
-    seen = look_for_reply(reply.session_id, reply.text, asked_time(asked))
+    name = asked.checkpoint_id
+    seen = look_for_reply(reply.session_id, reply.text, asked_time(asked), used=used)
     if seen == "found":
         return False
     if seen == "cannot_tell":
-        return bool(asked.asked_session) or _claude_session_on_record(cwd)
+        marked = bool(asked.asked_session) or _claude_session_on_record(cwd)
+        if marked and name in GATE_APPROVALS:
+            raise GoalsError(
+                f"{phase_id} checkpoint {name} was not closed: it lifts a rule of this goal, and "
+                f'Goals could not find the reply "{_clip(reply.text)}" in Claude Code\'s record of '
+                "the session. The question stays open. It needs an answer typed in a session that "
+                "Claude Code saves (not with --no-session-persistence, and with CLAUDE_CONFIG_DIR "
+                "as that session has it): ask the user to answer there, then end your turn."
+            )
+        return marked
     # Asking again would also set aside a real reply that came in during the look.
     unchanged(EventStore(active_goal_dir(cwd)).read_events())
-    name = asked.checkpoint_id
     record_checkpoint(
         cwd, phase_id, name, status=CheckpointStatus.NEEDS_USER, summary=asked.asked_summary
     )

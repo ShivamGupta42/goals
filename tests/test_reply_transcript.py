@@ -24,7 +24,13 @@ from goals.checkpoint_workflows import (
 )
 from goals.checkpoints import checkpoint_is_asked
 from goals.cli import app
-from goals.models import CheckpointKind, CheckpointStatus, DesiredProperty
+from goals.models import (
+    CheckpointKind,
+    CheckpointStatus,
+    DesiredProperty,
+    DiscoveryRevision,
+    PhaseCheckpoint,
+)
 from goals.reply_transcript import look_for_reply
 from goals.run_state import answered_questions, open_questions
 from goals.runtime import create_goal, load_active_snapshot
@@ -131,7 +137,7 @@ def _refused(repo: Path) -> str:
 
 # --- contradicted ---------------------------------------------------------- #
 def test_a_piped_reply_is_refused_and_the_question_is_open_again(repo: Path, transcript) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     first_asked = _checkpoint(repo).asked_at
     _write(transcript, *_tool_call('echo \'{"prompt":"yes"}\' | goals hooks user-prompt'))
@@ -155,7 +161,7 @@ def test_a_piped_reply_is_refused_and_the_question_is_open_again(repo: Path, tra
 def test_waiving_or_citing_the_piped_reply_is_refused_too(
     repo: Path, transcript, no_wait
 ) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     _pipe(repo, "yes")
     with pytest.raises(GoalsError, match="does not hold"):
@@ -169,13 +175,13 @@ def test_waiving_or_citing_the_piped_reply_is_refused_too(
 @pytest.mark.parametrize(
     "lines",
     [
-        lambda: [_typed("yes", -60)],
-        lambda: [_enqueued("yes", -60)],
-        lambda: [_typed("go on", -60), *_tool_call("yes")],
-        lambda: [_typed("go on", -60), _user("yes", isMeta=True)],
-        lambda: [_typed("go on", -60), {**_typed("yes"), "isSidechain": True}],
-        lambda: [_typed("go on", -60), _user("yes", origin={"kind": "task-notification"})],
-        lambda: [_typed("go on", -60), _queued("yes", kind="peer")],
+        lambda: [_typed("yes", -10)],
+        lambda: [_enqueued("yes", -10), _typed("go on", -10)],
+        lambda: [_typed("go on", -10), *_tool_call("yes")],
+        lambda: [_typed("go on", -10), _user("yes", isMeta=True)],
+        lambda: [_typed("go on", -10), {**_typed("yes"), "isSidechain": True}],
+        lambda: [_typed("go on", -10), _user("yes", origin={"kind": "task-notification"})],
+        lambda: [_typed("go on", -10), _queued("yes", kind="peer")],
         lambda: [_typed("yes, but not like that")],
     ],
     ids=["old-yes", "old-queued-yes", "in-a-tool-call", "meta", "sidechain", "notification",
@@ -193,7 +199,7 @@ def test_what_is_not_the_users_answer_does_not_back_it(
 def test_a_real_second_reply_closes_the_question_after_a_refusal(
     repo: Path, transcript, no_wait
 ) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     _pipe(repo, "yes")
     _refused(repo)
@@ -208,7 +214,7 @@ def test_a_real_second_reply_closes_the_question_after_a_refusal(
 def test_a_refused_reply_can_be_closed_from_a_terminal_as_not_verified(
     repo: Path, transcript, no_wait, monkeypatch
 ) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     _pipe(repo, "yes")
     _refused(repo)
@@ -222,7 +228,7 @@ def test_a_refused_reply_can_be_closed_from_a_terminal_as_not_verified(
 def test_a_rule_lifting_approval_is_not_told_to_use_unverified(
     repo: Path, transcript, no_wait
 ) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     record_checkpoint(repo, "P1", "change-kind", kind=CheckpointKind.APPROVAL,
                       status=CheckpointStatus.NEEDS_USER, summary="Make it a build goal?")
     _pipe(repo, "yes")
@@ -254,7 +260,7 @@ ODD = "  oui, déjà vu 🎉 a\u00a0b e\u0301 \n"
 def test_a_reply_the_transcript_holds_closes_the_question(
     repo: Path, transcript, reply, line
 ) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     _write(transcript, line(reply))
     _pipe(repo, reply)
@@ -270,14 +276,14 @@ def test_the_default_config_folder_is_read_too(repo: Path, no_wait, monkeypatch)
     folder = Path(os.environ["HOME"]) / ".claude" / "projects" / "-x"
     folder.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(repo / "nowhere"))
-    _write(folder / f"{SESSION}.jsonl", _typed("do the work", -60))
+    _write(folder / f"{SESSION}.jsonl", _typed("do the work", -10))
     _ask(repo)
     _pipe(repo, "yes")
     assert "does not hold" in _refused(repo)
 
 
 def test_a_reply_written_while_the_close_waits_is_found(repo: Path, transcript) -> None:
-    _write(transcript, _typed("do the work", -60))
+    _write(transcript, _typed("do the work", -10))
     _ask(repo)
     _pipe(repo, "yes")
     late = threading.Timer(0.5, _write, [transcript, _typed("yes")])
@@ -378,7 +384,7 @@ def test_an_older_goals_drops_the_mark_on_load(repo: Path, transcript) -> None:
 
 def test_a_reply_under_an_origin_goals_does_not_know_is_not_refused(transcript: Path) -> None:
     """A later Claude Code may mark a person's prompt in a new way."""
-    _write(transcript, _typed("go on", -60), _user("yes", origin={"kind": "phone"}))
+    _write(transcript, _typed("go on", -10), _user("yes", origin={"kind": "phone"}))
 
     assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "cannot_tell"
     assert look_for_reply(SESSION, "no", _at(-1), wait=0) == "contradicted"
@@ -386,7 +392,7 @@ def test_a_reply_under_an_origin_goals_does_not_know_is_not_refused(transcript: 
 
 @pytest.mark.parametrize("kind", ["task-notification", "peer", "auto-continuation", "plugin"])
 def test_a_turn_nobody_typed_is_not_a_reply(transcript: Path, kind: str) -> None:
-    _write(transcript, _typed("go on", -60), _user("yes", origin={"kind": kind}))
+    _write(transcript, _typed("go on", -10), _user("yes", origin={"kind": kind}))
 
     assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "contradicted"
 
@@ -411,7 +417,7 @@ def test_a_reply_that_comes_during_the_look_is_not_lost(repo: Path, monkeypatch,
     _ask(repo)
     _pipe(repo, "yes")
 
-    def slow_look(*_args) -> str:
+    def slow_look(*_args, **_kwargs) -> str:
         _pipe(repo, "no, wait")
         return seen
 
@@ -431,3 +437,220 @@ def test_an_earlier_reply_can_still_be_cited(repo: Path, transcript, no_wait) ->
 
     assert _close("--user-message", first).exit_code == 0
     assert _checkpoint(repo).user_message_id == first
+
+
+# --- one prompt, one question ---------------------------------------------- #
+def _closed(repo: Path, checkpoint_id: str) -> PhaseCheckpoint:
+    return record_checkpoint(repo, "P1", checkpoint_id, status=CheckpointStatus.PASSED)
+
+
+ONE_YES = {
+    "typed": lambda: [_typed("yes")],
+    "headless": lambda: [_enqueued("yes"), _sdk("yes")],
+    "queued": lambda: [_enqueued("yes"), _user("yes", promptSource="queued")],
+    "mid-turn": lambda: [_enqueued("yes"), _queued("yes")],
+    "waiting": lambda: [_enqueued("yes")],
+}
+
+
+@pytest.mark.parametrize("lines", ONE_YES.values(), ids=ONE_YES)
+@pytest.mark.parametrize("second", ["change-kind", "second"])
+def test_one_prompt_closes_one_question(repo: Path, transcript, no_wait, second, lines) -> None:
+    _ask(repo)
+    _ask(repo, second)
+    _write(transcript, *lines())
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is False
+    _pipe(repo, "yes")
+    with pytest.raises(GoalsError, match="does not hold"):
+        _closed(repo, second)
+
+
+@pytest.mark.parametrize("lines", ONE_YES.values(), ids=ONE_YES)
+def test_two_prompts_close_two_questions(repo: Path, transcript, no_wait, lines) -> None:
+    _ask(repo)
+    _ask(repo, "second")
+    _write(transcript, *lines(), *lines())
+    _pipe(repo, "yes")
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is False
+    assert _closed(repo, "second").reply_not_found is False
+
+
+def test_other_words_do_not_use_up_a_reply(repo: Path, transcript, no_wait) -> None:
+    _ask(repo)
+    _ask(repo, "second")
+    _write(transcript, _typed("yes, one page"), _typed("yes"))
+    _pipe(repo, "yes, one page")
+    assert _closed(repo, "alignment").reply_not_found is False
+    _pipe(repo, "yes")
+    assert _closed(repo, "second").reply_not_found is False
+
+
+def test_a_yes_to_an_earlier_question_does_not_use_up_the_next(
+    repo: Path, transcript, no_wait
+) -> None:
+    _ask(repo)
+    _write(transcript, _typed("yes"))
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is False
+    _ask(repo, "second")
+    _write(transcript, _typed("yes", 1))
+    _pipe(repo, "yes")
+    assert _closed(repo, "second").reply_not_found is False
+
+
+def test_a_forged_reply_beside_a_real_one_does_not_hurt_it(
+    repo: Path, transcript, no_wait
+) -> None:
+    _ask(repo)
+    _write(transcript, _typed("yes"))
+    _pipe(repo, "yes")
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is False
+
+
+def test_a_queued_prompt_is_dated_when_it_was_typed(repo: Path, transcript, no_wait) -> None:
+    """Its line is written when it is delivered: here, after the next question was asked."""
+    typed_at = int(time.time() * 1000) - 2000
+    _ask(repo)
+    _write(transcript, _enqueued("yes", -2), _typed("go on", -10),
+           _user("yes", 1, promptSource="queued", sentAtMs=typed_at))
+    _pipe(repo, "yes")
+    assert "does not hold" in _refused(repo)
+
+
+def test_two_closes_at_once_do_not_share_a_prompt(repo: Path, transcript, monkeypatch) -> None:
+    _ask(repo)
+    _ask(repo, "second")
+    _write(transcript, _typed("yes"))
+    _pipe(repo, "yes")
+    _pipe(repo, "yes")
+    first = load_active_snapshot(repo).user_messages[0].message_id
+
+    def slow_look(*args, **kwargs) -> str:
+        monkeypatch.setattr("goals.checkpoint_workflows.look_for_reply", look_for_reply)
+        record_checkpoint(repo, "P1", "second", status=CheckpointStatus.PASSED,
+                          user_message_id=first)
+        return "found"
+
+    monkeypatch.setattr("goals.checkpoint_workflows.look_for_reply", slow_look)
+    assert "run the command again" in _refused(repo)
+
+
+def test_a_file_reached_by_two_paths_counts_once(transcript: Path, monkeypatch) -> None:
+    home = Path(os.environ["HOME"])
+    (home / ".claude").symlink_to(transcript.parents[2])
+    _write(transcript, _typed("yes"))
+    assert look_for_reply(SESSION, "yes", _at(-1), used=0, wait=0) == "found"
+    assert look_for_reply(SESSION, "yes", _at(-1), used=1, wait=0) == "contradicted"
+
+
+# --- a transcript that cannot speak for the reply --------------------------- #
+def _call(command: str, seconds: float) -> dict:
+    return {**_tool_call(command)[0], "timestamp": _at(seconds)}
+
+
+def test_a_session_that_was_not_saved_contradicts_nothing(repo: Path, transcript, no_wait) -> None:
+    """Resumed with --no-session-persistence: the hook runs, and the file stays as it was."""
+    _write(transcript, _typed("do the work", -60))
+    _ask(repo)
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is True
+
+
+def test_a_forgery_in_one_command_is_refused(repo: Path, transcript, no_wait) -> None:
+    """Ask, pipe and close in one call: its own line is the last one, and is older than the ask."""
+    _write(transcript, _typed("do the work", -60), _call("ask; pipe; close", -2))
+    _ask(repo)
+    _pipe(repo, "yes")
+    assert "does not hold" in _refused(repo)
+
+
+def test_a_new_line_format_contradicts_nothing(transcript: Path) -> None:
+    old = {**_typed("do the work", -10), "version": "2.1.358"}
+    new = {"type": "prompt.v9", "text": "yes", "timestamp": _at(), "version": "3.0.0"}
+    _write(transcript, old)
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "contradicted"
+    _write(transcript, new)
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "cannot_tell"
+    _write(transcript, {**_typed("go on"), "version": "3.0.0"})
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "contradicted"
+
+
+@pytest.mark.parametrize("name", ["change-kind", "not-rechecked"])
+def test_an_approval_that_lifts_a_rule_needs_a_reply_goals_can_find(
+    repo: Path, transcript, monkeypatch, name
+) -> None:
+    _ask(repo, name)
+    _pipe(repo, "yes")
+    asked = _checkpoint(repo, name)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(repo / "elsewhere"))
+    with pytest.raises(GoalsError, match="in a session that Claude Code saves"):
+        _closed(repo, name)
+    assert _checkpoint(repo, name) == asked  # open, and not asked again
+
+
+def test_that_approval_closes_as_before_without_a_claude_code_session(
+    repo: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    _ask(repo, "change-kind")
+    _pipe(repo, "yes")
+    assert _closed(repo, "change-kind").reply_not_found is False
+
+
+# --- scheduled prompts ------------------------------------------------------ #
+def _scheduled(content: str) -> list[dict]:
+    return [_enqueued(content), _user(content, isMeta=True, promptSource="system",
+                                      turnOrigin="scheduled")]
+
+
+def test_a_scheduled_prompt_is_not_a_reply(repo: Path, transcript, no_wait) -> None:
+    _write(transcript, _typed("do the work", -10))
+    _ask(repo)
+    _write(transcript, *_scheduled("yes"))
+    _pipe(repo, "yes")
+    assert "does not hold" in _refused(repo)
+
+
+@pytest.mark.parametrize("lines", ONE_YES.values(), ids=ONE_YES)
+def test_a_real_reply_beside_a_scheduled_one_counts(
+    repo: Path, transcript, no_wait, lines
+) -> None:
+    _ask(repo)
+    _write(transcript, *_scheduled("yes"), *lines())
+    _pipe(repo, "yes")
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is False
+
+
+# --- behaviour no test held ------------------------------------------------- #
+def test_a_waiver_carries_the_mark(repo: Path, transcript, no_wait) -> None:
+    _ask(repo)
+    _pipe(repo, "skip it")
+    assert waive_checkpoint(repo, "P1", "alignment", "not needed").reply_not_found is True
+
+
+def test_a_session_on_any_event_is_enough_for_the_mark(repo: Path, monkeypatch) -> None:
+    record_checkpoint(repo, "P1", "note", status=CheckpointStatus.PASSED)  # from the session
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    _ask(repo)
+    assert _checkpoint(repo).asked_session == ""
+    _pipe(repo, "yes")
+    assert _closed(repo, "alignment").reply_not_found is True
+
+
+def test_a_revision_drops_the_mark(repo: Path, transcript) -> None:
+    from goals.storage import _reset_understanding
+
+    checkpoint = PhaseCheckpoint(checkpoint_id="alignment", title="t", reply_not_found=True)
+    _reset_understanding(checkpoint, DiscoveryRevision(reason="changed"))
+    assert checkpoint.reply_not_found is False
+
+
+def test_one_text_block_of_several_can_be_the_reply(transcript: Path) -> None:
+    blocks = [{"type": "text", "text": "<ide_opened_file>a.py</ide_opened_file>"},
+              {"type": "text", "text": "yes"}]
+    _write(transcript, _typed(blocks))
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "found"
