@@ -131,7 +131,7 @@ Code writes for the session (`look_for_reply` in `src/goals/reply_transcript.py`
 |---|---|
 | holds the reply, dated since the question | closes the question |
 | holds prompts, but not this one after 2 seconds | refuses, and puts the question to you again, so the refused reply stops counting |
-| is missing, unreadable or in a form Goals does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)" |
+| is missing, unreadable or in a form Goals does not know, or holds the reply under an origin it does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)" |
 
 It finds the file by the session id, under `CLAUDE_CONFIG_DIR` and `~/.claude`, and
 not by the path in the hook's JSON, which a forger writes too. The format is Claude

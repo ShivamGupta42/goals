@@ -32,6 +32,9 @@ _LOOK_EVERY = 0.1
 _TOLERANCE = timedelta(seconds=5)
 #: One of these is in every line that can hold a prompt; the rest is not parsed.
 _MAY_HOLD_A_PROMPT = (b'"user"', b'"queued_command"', b'"enqueue"')
+#: The `origin.kind` of a turn nobody typed: a finished task, another agent session, the
+#: host itself, a plugin. A person's is "human", or there is none.
+_AUTOMATIC = frozenset({"task-notification", "peer", "auto-continuation", "plugin"})
 
 Found = Literal["found", "contradicted", "cannot_tell"]
 
@@ -43,24 +46,27 @@ def look_for_reply(
 
     - "found": it does. Looks again for up to `wait` seconds while it does not.
     - "contradicted": the transcript holds prompts, and none of them is this reply.
-    - "cannot_tell": there is no transcript, it can't be read, or no line in it is one this
-      code recognises as a prompt.
+    - "cannot_tell": there is no transcript, it can't be read, no line in it is one this code
+      recognises as a prompt, or the reply stands under an origin this code does not know.
     """
     since = _moment(asked_at)
     paths = _transcripts(session_id)
     if since is None or not paths:
         return "cannot_tell"
-    wanted, read_to, recognised = reply_as_recorded(reply), dict.fromkeys(paths, 0), False
+    wanted, read_to = reply_as_recorded(reply), dict.fromkeys(paths, 0)
+    recognised = unsure = False
     give_up = time.monotonic() + wait
     while True:
         last_look = time.monotonic() >= give_up
         for path in paths:
-            for texts, sent in _new_prompts(path, read_to):
-                recognised = True
+            for texts, sent, known in _new_prompts(path, read_to):
+                recognised = recognised or known
                 if sent >= since - _TOLERANCE and wanted in map(reply_as_recorded, texts):
-                    return "found"
+                    if known:
+                        return "found"
+                    unsure = True
         if last_look:
-            return "contradicted" if recognised else "cannot_tell"
+            return "contradicted" if recognised and not unsure else "cannot_tell"
         time.sleep(_LOOK_EVERY)
 
 
@@ -75,7 +81,9 @@ def _transcripts(session_id: str) -> list[Path]:
     return [path for folder in folders for path in folder.glob(f"projects/*/{session_id}.jsonl")]
 
 
-def _new_prompts(path: Path, read_to: dict[Path, int]) -> Iterator[tuple[list[str], datetime]]:
+def _new_prompts(
+    path: Path, read_to: dict[Path, int]
+) -> Iterator[tuple[list[str], datetime, bool]]:
     """The prompts in the whole lines added to `path` since the last look."""
     try:
         with path.open("rb") as handle:
@@ -91,8 +99,9 @@ def _new_prompts(path: Path, read_to: dict[Path, int]) -> Iterator[tuple[list[st
         return
 
 
-def _prompt(raw: bytes) -> tuple[list[str], datetime] | None:
-    """The words of a line that is a prompt (whole, and each text block), and its time."""
+def _prompt(raw: bytes) -> tuple[list[str], datetime, bool] | None:
+    """The words of a line that is a prompt (whole, and each text block), its time, and
+    whether this code knows its origin."""
     try:
         line = json.loads(raw)
     except (ValueError, RecursionError):
@@ -107,10 +116,11 @@ def _prompt(raw: bytes) -> tuple[list[str], datetime] | None:
         content = line.get("content")
     elif isinstance(attachment, dict) and attachment.get("type") == "queued_command":
         origin, content = attachment.get("origin"), attachment.get("prompt")
-    if isinstance(origin, dict) and origin.get("kind") != "human":
-        return None  # a finished task, another agent session: a turn nobody typed
+    kind = origin.get("kind") if isinstance(origin, dict) else "human"
+    if kind in _AUTOMATIC:
+        return None
     sent, texts = _moment(line.get("timestamp")), _texts(content)
-    return (texts, sent) if sent is not None and texts else None
+    return (texts, sent, kind == "human") if sent is not None and texts else None
 
 
 def _texts(content: object) -> list[str]:

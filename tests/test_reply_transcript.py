@@ -374,3 +374,18 @@ def test_an_older_goals_drops_the_mark_on_load(repo: Path, transcript) -> None:
     written = _checkpoint(repo).model_dump()
     assert written["reply_not_found"] is True
     assert set(_drop_unknown_fields(written, Older)) == {"checkpoint_id", "user_message_id"}
+
+
+def test_a_reply_under_an_origin_goals_does_not_know_is_not_refused(transcript: Path) -> None:
+    """A later Claude Code may mark a person's prompt in a new way."""
+    _write(transcript, _typed("go on", -60), _user("yes", origin={"kind": "phone"}))
+
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "cannot_tell"
+    assert look_for_reply(SESSION, "no", _at(-1), wait=0) == "contradicted"
+
+
+@pytest.mark.parametrize("kind", ["task-notification", "peer", "auto-continuation", "plugin"])
+def test_a_turn_nobody_typed_is_not_a_reply(transcript: Path, kind: str) -> None:
+    _write(transcript, _typed("go on", -60), _user("yes", origin={"kind": kind}))
+
+    assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "contradicted"
