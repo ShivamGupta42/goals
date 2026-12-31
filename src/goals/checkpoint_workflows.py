@@ -539,7 +539,9 @@ def _reply_not_found(
     too, and changes nothing, where an approval that lifts a rule would get the mark.
     """
     name = asked.checkpoint_id
-    seen = look_for_reply(reply.session_id, reply.text, asked_time(asked), used=used)
+    seen = look_for_reply(
+        reply.session_id, reply.text, asked_time(asked), reply.recorded_at, used=used
+    )
     if seen == "found":
         return False
     if seen == "cannot_tell":

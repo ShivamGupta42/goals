@@ -126,8 +126,14 @@ def times_used_since_asked(
     snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint, reply: UserMessage
 ) -> int:
     """How many replies in the same words, from the same session and recorded since this
-    checkpoint was put to the user, already closed another question."""
-    cited = _cited_elsewhere(snapshot, checkpoint)
+    checkpoint was put to the user, already closed another question. One that closed it with
+    the mark (``reply_not_found``) had no prompt behind it, so it used none."""
+    cited = _cited_elsewhere(snapshot, checkpoint) - {
+        other.user_message_id
+        for phase in snapshot.phases
+        for other in phase.checkpoints
+        if other.reply_not_found
+    }
     return sum(
         m.message_id in cited and (m.text, m.session_id) == (reply.text, reply.session_id)
         for m in snapshot.user_messages[checkpoint.messages_before_ask :]

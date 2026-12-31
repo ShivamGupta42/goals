@@ -33,9 +33,6 @@ _LOOK_EVERY = 0.1
 #: A transcript keeps whole milliseconds. No more than that: with a wider margin, the prompt
 #: that answered one question would also answer the next, asked right after it.
 _TOLERANCE = timedelta(milliseconds=1)
-#: A session with no line since this long before the question is taken as not being saved. Not
-#: "since the question": one command can ask, pipe a reply and close, and its line is older.
-_STILL_SAVED = timedelta(seconds=30)
 #: The `origin.kind` of a turn nobody typed: a finished task, another agent session, the
 #: host itself, a plugin. A person's is "human", or there is none.
 _AUTOMATIC = frozenset({"task-notification", "peer", "auto-continuation", "plugin"})
@@ -48,22 +45,29 @@ Found = Literal["found", "contradicted", "cannot_tell"]
 
 
 def look_for_reply(
-    session_id: str, reply: str, asked_at: str, *, used: int = 0, wait: float = WAIT_SECONDS
+    session_id: str,
+    reply: str,
+    asked_at: str,
+    recorded_at: str,
+    *,
+    used: int = 0,
+    wait: float = WAIT_SECONDS,
 ) -> Found:
     """Whether the session's transcript holds `reply` as a prompt dated since `asked_at`, more
     often than the `used` times it already closed another question.
 
     - "found": it does. Looks again for up to `wait` seconds while it does not.
-    - "contradicted": it does not, though the session was still being saved and its newest
-      lines are in a form this code reads.
+    - "contradicted": it does not, though the session is being saved (a line is dated after
+      `recorded_at`, when the hook recorded the reply, or a tool call is still running, as the
+      one that closes the question is) and its newest lines are in a form this code reads.
     - "cannot_tell": anything else. There is no transcript, it can't be read, it stopped before
-      the question, its form is new, or the reply stands under an origin this code does not know.
+      the reply, its form is new, or the reply stands under an origin this code does not know.
     """
-    since = _moment(asked_at)
+    since, recorded = _moment(asked_at), _moment(recorded_at)
     paths = _transcripts(session_id)
-    if since is None or not paths:
+    if since is None or recorded is None or not paths:
         return "cannot_tell"
-    seen, read_to = _Seen(reply_as_recorded(reply), since), dict.fromkeys(paths, 0)
+    seen, read_to = _Seen(reply_as_recorded(reply), since, recorded), dict.fromkeys(paths, 0)
     give_up = time.monotonic() + wait
     while True:
         last_look = time.monotonic() >= give_up
@@ -83,10 +87,15 @@ class _Seen:
 
     wanted: str
     since: datetime
+    recorded: datetime
     #: Lines that hold the reply since the question: "plain", "delivered" (from the queue),
     #: "enqueued", "automatic" (nobody typed it) or "unknown" (an origin not known here).
     holding: Counter[str] = field(default_factory=Counter)
-    latest: datetime = _LONG_AGO
+    line_after: bool = False
+    #: The newest message of the agent (its time and id), and its tool calls with no result yet.
+    #: Not those of an older one: a crash leaves a call open for good.
+    turn: tuple[datetime, object] = (_LONG_AGO, None)
+    running: set[object] = field(default_factory=set)
     #: The version on the latest line that has one, and those whose prompts are recognised.
     version: tuple[datetime, str] = (_LONG_AGO, "")
     read: set[str] = field(default_factory=set)
@@ -101,17 +110,19 @@ class _Seen:
     @property
     def speaks_for_the_session(self) -> bool:
         readable = self.version[1] in self.read if self.version[1] else bool(self.read)
-        saved = self.latest > self.since - _STILL_SAVED
+        saved = self.line_after or bool(self.running)
         return readable and saved and not self.holding["unknown"]
 
     def add(self, line: dict) -> None:
         written = _moment(line.get("timestamp"))
         if written is None:
             return
-        self.latest = max(self.latest, written)
+        self.line_after = self.line_after or written > self.recorded
         version = line.get("version") if isinstance(line.get("version"), str) else ""
         if version:
             self.version = max(self.version, (written, version))
+        if not line.get("isSidechain"):
+            self._follow_calls(line, written)
         kind, origin, content = _prompt(line)
         texts = _texts(content)
         if not texts or line.get("isSidechain"):
@@ -125,6 +136,24 @@ class _Seen:
         sent = _typed_at(line) or written
         if sent >= self.since - _TOLERANCE and self.wanted in map(reply_as_recorded, texts):
             self.holding[kind] += 1
+
+
+    def _follow_calls(self, line: dict, written: datetime) -> None:
+        message = line.get("message")
+        if not isinstance(message, dict):
+            return
+        if line.get("type") == "assistant" and written >= self.turn[0]:
+            if message.get("id") != self.turn[1]:
+                self.running.clear()
+            self.turn = (written, message.get("id"))
+            self.running |= {b.get("id") for b in _blocks(message, "tool_use")}
+        self.running -= {b.get("tool_use_id") for b in _blocks(message, "tool_result")}
+
+
+def _blocks(message: dict, kind: str) -> list[dict]:
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else []
+    return [b for b in blocks if isinstance(b, dict) and b.get("type") == kind]
 
 
 def _transcripts(session_id: str) -> list[Path]:
