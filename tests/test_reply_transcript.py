@@ -418,10 +418,8 @@ def test_a_reply_that_comes_during_the_look_is_not_lost(repo: Path, monkeypatch,
     monkeypatch.setattr("goals.checkpoint_workflows.look_for_reply", slow_look)
     assert "run the command again" in _refused(repo)
 
-    snapshot = load_active_snapshot(repo)
-    assert snapshot.user_messages[-1].text == "no, wait"
-    assert [answer.message_id for answer in answered_questions(snapshot)] == [
-        snapshot.user_messages[-1].message_id]
+    answered = answered_questions(load_active_snapshot(repo))
+    assert [answer.reply_text for answer in answered] == ["no, wait"]
 
 
 def test_an_earlier_reply_can_still_be_cited(repo: Path, transcript, no_wait) -> None:
