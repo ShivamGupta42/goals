@@ -25,6 +25,7 @@ All notable changes to Goals are recorded here. The format follows
 
 ### Fixed
 
+- A guard against a reply piped into the reply hook: when Claude Code's transcript should hold your reply and does not, the question stays open and is put to you again. It does not stop an agent that resumes its own session (#94).
 - A repeated check id can no longer pass a failed check, the committable export drops raw check output, and an installed copy now has the permission policies (#93).
 - An open required checkpoint or unproven load-bearing assumption on an accepted phase now holds the finish, and a review that only waits on you uses up no attempt (#96).
 - `goals start` accepts a folder whose only changes are untracked files, and a new session names the goal that is really in progress (#51, #53).

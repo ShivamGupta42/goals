@@ -798,6 +798,7 @@ def _reset_understanding(checkpoint: PhaseCheckpoint, revision: DiscoveryRevisio
     checkpoint.needs_user = False
     checkpoint.user_message_id = ""
     checkpoint.unverified = False
+    checkpoint.reply_not_found = False
     checkpoint.asked_at = ""
     checkpoint.asked_session = ""
     checkpoint.asked_summary = ""

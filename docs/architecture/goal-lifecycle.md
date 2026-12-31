@@ -234,7 +234,9 @@ The first phase is where you confirm that the goal is the right one.
 - The agent asks you by recording it with `--status needs_user`. That stamps
   when (and, in Claude Code, in which session) it was asked.
 - To close it, the UserPromptSubmit hook must have saved one of your replies
-  after the question went out (`_closing_provenance` in `src/goals/checkpoint_workflows.py`). On a
+  after the question went out (`_closing_provenance` in `src/goals/checkpoint_workflows.py`), and
+  Claude Code's own transcript must not contradict it (see
+  [hooks](hooks.md#a-recorded-reply-is-checked-when-it-closes-a-question)). On a
   host with no reply hook, `--unverified` closes it, and it is labelled "not
   verified" everywhere it is shown. A session the hook has saved a reply from
   (it must report its id, as Claude Code does) is refused the flag

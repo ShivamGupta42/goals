@@ -7,6 +7,7 @@ from pathlib import Path
 from goals.checkpoints import (
     COMPLETE_CHECKPOINT_STATUSES,
     USER_CHECKPOINT_KINDS,
+    asked_time,
     asks_the_user,
     build_current_checkpoint_brief,
     checkpoint_is_asked,
@@ -14,6 +15,7 @@ from goals.checkpoints import (
     is_future_phase,
     is_user_checkpoint,
     replies_since_asked,
+    times_used_since_asked,
     user_message_by_id,
 )
 from goals.models import (
@@ -26,6 +28,7 @@ from goals.models import (
     GoalSnapshot,
     Phase,
     PhaseCheckpoint,
+    UserMessage,
     utc_now,
 )
 from goals.gates import (
@@ -40,6 +43,7 @@ from goals.gates import (
     unattended_run,
 )
 from goals.proof_inputs import text_sha256
+from goals.reply_transcript import look_for_reply
 from goals.runtime import (
     active_goal_dir,
     append_event,
@@ -53,6 +57,10 @@ from goals.storage import (
     GoalsError,
     derive_snapshot,
 )
+
+
+#: Said wherever a reply that `reply_not_found` marks is shown.
+NOT_FOUND_MARK = " (Goals could not find it in Claude Code's record)"
 
 
 def current_checkpoint(cwd: Path) -> CurrentCheckpointBrief:
@@ -111,12 +119,16 @@ def checkpoint_provenance(snapshot: GoalSnapshot, checkpoint: PhaseCheckpoint) -
             return f"Cites reply {checkpoint.user_message_id}, not found on this machine."
         if is_automatic_notice(message.text):
             return "Not verified: closed on an automatic notice, not a reply from the user."
-        return f'Closed on the user\'s reply: "{_clip(message.text)}"'
+        return f'Closed on the user\'s reply: "{_clip(message.text)}"{_mark(checkpoint)}'
     if checkpoint.unverified:
         if checkpoint.checkpoint_id in GATE_APPROVALS:
             return f"Closed, {TERMINAL_CONFIRMATION}."
         return "Not verified: closed without a recorded reply from the user."
     return ""
+
+
+def _mark(checkpoint: PhaseCheckpoint) -> str:
+    return NOT_FOUND_MARK if checkpoint.reply_not_found else ""
 
 
 def property_state(snapshot: GoalSnapshot, wanted: DesiredProperty) -> str:
@@ -149,7 +161,7 @@ def property_state(snapshot: GoalSnapshot, wanted: DesiredProperty) -> str:
         if is_automatic_notice(message.text):
             return "closed on an automatic notice, not a reply from you (not verified)"
         verb = "you said yes" if check.status == CheckpointStatus.PASSED else "you skipped this"
-        return f'{verb}: "{_clip(message.text)}"'
+        return f'{verb}: "{_clip(message.text)}"{_mark(check)}'
 
     if checkpoint_is_asked(check):
         return "waiting on your answer"
@@ -254,7 +266,7 @@ def record_checkpoint(
         or kind in USER_CHECKPOINT_KINDS
         or needs_user
     )
-    cited, unverified, guard = _closing_provenance(
+    cited, unverified, not_found, guard = _closing_provenance(
         cwd,
         snapshot,
         phase_id,
@@ -308,6 +320,7 @@ def record_checkpoint(
         notes=notes or (existing.notes if existing else ""),
         user_message_id=cited,
         unverified=unverified,
+        reply_not_found=not_found,
         user_owned=user_owned,
         asked_at=asked_at,
         asked_session=asked_session,
@@ -362,7 +375,7 @@ def waive_checkpoint(
         raise GoalsError(f"Unknown checkpoint id for {phase_id}: {checkpoint_id}")
     user_owned = is_user_checkpoint(existing)
     _refuse_early_property_check(snapshot, phase_id, checkpoint_id, asking=False, closing=True)
-    cited, unverified, guard = _closing_provenance(
+    cited, unverified, not_found, guard = _closing_provenance(
         cwd,
         snapshot,
         phase_id,
@@ -382,6 +395,7 @@ def waive_checkpoint(
             "notes": reason,
             "user_message_id": cited,
             "unverified": unverified,
+            "reply_not_found": not_found,
             "user_owned": user_owned,
             # A closed question is no longer asked, as record_checkpoint has it on a close.
             "asked_at": "",
@@ -425,40 +439,46 @@ def _closing_provenance(
     user_message_id: str | None,
     unverified: bool,
     confirm_person: Callable[[str], bool] | None = None,
-) -> tuple[str, bool, _Guard | None]:
-    """Decide how a checkpoint may be closed; return (cited message id, unverified, what
-    must still hold when the close is written).
+) -> tuple[str, bool, bool, _Guard | None]:
+    """Decide how a checkpoint may be closed; return (cited message id, unverified, whether
+    the reply could not be looked up, what must still hold when the close is written).
 
     A user-owned checkpoint can only be passed or waived with a reply the host
     recorded after it was asked (and not already used to close another
-    checkpoint) — or an explicit ``unverified`` claim, shown as not verified.
+    checkpoint) — or an explicit ``unverified`` claim, shown as not verified. A
+    reply that Claude Code's own transcript contradicts closes nothing.
     A checkpoint that was already a closed user checkpoint keeps its provenance;
     relabelling a closed agent checkpoint as a user one counts as a new closing.
     """
     if not closing or not user_owned:
-        return "", False, None
+        return "", False, False, None
     if (
         existing is not None
         and existing.status in COMPLETE_CHECKPOINT_STATUSES
         and is_user_checkpoint(existing)
     ):
-        return existing.user_message_id, existing.unverified, None
+        return existing.user_message_id, existing.unverified, existing.reply_not_found, None
     replies = replies_since_asked(snapshot, existing)
+    answers = [m.message_id for m in replies]
     if user_message_id:
-        if not any(m.message_id == user_message_id for m in replies):
+        replies = [m for m in replies if m.message_id == user_message_id]
+        if not replies:
             raise GoalsError(
                 f"{user_message_id} isn't an unused reply recorded after {phase_id} checkpoint "
                 f"{checkpoint_id} was put to the user."
             )
-        return user_message_id, False, None
-    if replies:
-        return replies[-1].message_id, False, None
+    if replies and existing is not None:
+        reply = replies[-1]
+        unchanged = _unchanged(phase_id, existing, answers)
+        used = times_used_since_asked(snapshot, existing, reply)
+        not_found = _reply_not_found(cwd, phase_id, existing, reply, used, unchanged)
+        return reply.message_id, False, not_found, unchanged
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
         guard = None
         if checkpoint_id in GATE_APPROVALS:
             guard = _confirm_at_terminal(cwd, phase_id, existing, confirm_person)
-        return "", True, guard  # asked, but this host can't record the answer: labelled
+        return "", True, False, guard  # asked, but this host can't record the answer: labelled
     if existing is None or not checkpoint_is_asked(existing):
         otherwise = (
             "."
@@ -489,6 +509,84 @@ def _closing_provenance(
         "been recorded since it was asked. Ask them and wait for their answer — Goals records "
         f"it when they reply. {otherwise}"
     )
+
+
+def _unchanged(phase_id: str, asked: PhaseCheckpoint, answers: list[str]) -> _Guard:
+    """What must still hold after a reply was looked up, which can take seconds: the question
+    stands as it was put, and has the same replies."""
+
+    def check(events: list[Event]) -> None:
+        snapshot = derive_snapshot(events)
+        now = _checkpoint_or_none(_phase_or_error(snapshot, phase_id), asked.checkpoint_id)
+        if now != asked or [m.message_id for m in replies_since_asked(snapshot, now)] != answers:
+            raise GoalsError(
+                f"{phase_id} checkpoint {asked.checkpoint_id} changed, or got another reply, "
+                "while Goals looked up the first one. Nothing was recorded: run the command again."
+            )
+
+    return check
+
+
+def _reply_not_found(
+    cwd: Path,
+    phase_id: str,
+    asked: PhaseCheckpoint,
+    reply: UserMessage,
+    used: int,
+    unchanged: _Guard,
+) -> bool:
+    """Whether to mark a close on ``reply``: Goals could not look it up in the transcript of
+    its session, on a goal a Claude Code session is on record for.
+
+    Raises when the transcript contradicts the reply, and first puts the question to the user
+    again, so the refused reply stops counting everywhere (``replies_since_asked``). Raises
+    too, and changes nothing, where an approval that lifts a rule would get the mark.
+    """
+    name = asked.checkpoint_id
+    seen = look_for_reply(
+        reply.session_id, reply.text, asked_time(asked), reply.recorded_at, used=used
+    )
+    if seen == "found":
+        return False
+    if seen == "cannot_tell":
+        marked = bool(asked.asked_session) or _claude_session_on_record(cwd)
+        if marked and name in GATE_APPROVALS:
+            raise GoalsError(
+                f"{phase_id} checkpoint {name} was not closed: it lifts a rule of this goal, and "
+                f'Goals could not confirm the reply "{_clip(reply.text)}" in Claude Code\'s record '
+                "of the session. The question stays open. A Claude Code session worked on this goal, "
+                "so this answer must be typed in Claude Code, not in Codex or another program, in a "
+                "session that it saves (not with --no-session-persistence, and with "
+                "CLAUDE_CONFIG_DIR as that session has it). Ask the question again there, then end "
+                "your turn."
+            )
+        return marked
+    # Asking again would also set aside a real reply that came in during the look.
+    unchanged(EventStore(active_goal_dir(cwd)).read_events())
+    record_checkpoint(
+        cwd, phase_id, name, status=CheckpointStatus.NEEDS_USER, summary=asked.asked_summary
+    )
+    way_out = (
+        "It lifts a rule of this goal, so --unverified is not accepted: only a reply the Goals "
+        "hook records closes it."
+        if name in GATE_APPROVALS
+        else "If their real reply is refused, they can close it themselves in a terminal outside "
+        f"the agent, shown as not verified: `goals checkpoint record {phase_id} {name} --status "
+        "passed --unverified`."
+    )
+    raise GoalsError(
+        f"{phase_id} checkpoint {name} was not closed: Claude Code's record of this session does "
+        f'not hold the reply "{_clip(reply.text)}" since the question was asked, so it does not '
+        "count as the user's words. The question is open again: ask the user to answer again, "
+        f"then end your turn. {way_out}"
+    )
+
+
+def _claude_session_on_record(cwd: Path) -> bool:
+    """Whether a Claude Code session wrote to this goal (`host_stamp`: other agents are only
+    "agent"). A reply's own session id does not show it: a Codex hook sends one too."""
+    events = EventStore(active_goal_dir(cwd)).read_events()
+    return any(event.host_session not in ("", "agent") for event in events)
 
 
 def _confirm_at_terminal(

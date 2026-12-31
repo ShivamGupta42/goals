@@ -108,6 +108,7 @@ id in the diagram above (`entry`, `workflows`, `views`, `features`, `core`,
 | `workflows.py` | workflows | simple commands | `goals start`, `goals next`, `goals check`, `goals view` and `goals finish`, and the text each prints. |
 | `phase_workflows.py` | workflows | phase steps | Start a phase, record evidence, verify, review, accept; adds the memory digest when the last phase is accepted. |
 | `checkpoint_workflows.py` | workflows | checkpoints | Record, waive and list checkpoints. Decides which recorded user reply may close a checkpoint that is the user's to answer. |
+| `reply_transcript.py` | core | checkpoints | Looks for a recorded reply in the transcript Claude Code writes, so a reply piped into the hook closes nothing. |
 | `decision_workflows.py` | workflows | decisions | Record a decision (a user's own choice is also logged to private memory), explain one, build the decision brief. |
 | `source_workflows.py` | workflows | sources | Record a source and its claims, list sources, check their freshness. |
 | `skill_workflows.py` | workflows | skills | The `goals skills` subcommands: list, install, preflight, import. |

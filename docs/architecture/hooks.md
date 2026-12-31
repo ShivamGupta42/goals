@@ -121,6 +121,50 @@ removes it from each run's environment (`DROP_ENV` in `bench/run.py`), because
 the bench's scripted "yes" must be recorded like a real reply. See
 [runner and bench](runner-and-bench.md).
 
+### A recorded reply is checked when it closes a question
+
+The hook takes any caller: a shell can pipe it the same JSON. So when a question
+closes on a recorded reply, Goals looks for that reply in the transcript Claude
+Code writes for the session (`look_for_reply` in `src/goals/reply_transcript.py`):
+
+| The transcript | What Goals does |
+|---|---|
+| holds the reply, dated since the question, more often than it already closed other questions | closes the question |
+| does not, though the session is being saved (the file shows a tool call still running, or a line dated after the reply) and its newest lines are in a form Goals reads | looks again for 2 seconds, then refuses, and puts the question to you again, so the refused reply stops counting |
+| cannot tell: it is missing, unreadable or in a new form, the session is not being saved, or it holds the reply under an origin Goals does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)", and the two approvals that lift a rule (`change-kind`, `not-rechecked`) do not close at all: they stay open |
+
+One prompt closes one question. A prompt you send while the agent works has more than
+one line in the file, and counts once. A prompt the agent scheduled for itself does not
+count, nor does a message from another agent.
+
+It finds the file by the session id, under `CLAUDE_CONFIG_DIR` and `~/.claude`, and
+not by the path in the hook's JSON, which a forger writes too. The format is Claude
+Code's own and undocumented (measured on 2.1.358).
+
+This is a guard against a one-line forgery, not a lock. These still get past it:
+
+- An agent that starts `claude -p --resume` with its own session, types through a
+  pseudo-terminal, appends to the transcript, or points Goals at a folder with a transcript
+  it wrote itself (`CLAUDE_CONFIG_DIR`) gets a reply on record that Goals accepts.
+- An agent that points Goals at an empty config folder (`HOME=/x CLAUDE_CONFIG_DIR=/x goals ...`),
+  or that pipes and closes from a background command while no line is added, makes the
+  transcript say nothing. An ordinary question then closes with the mark. A close with the
+  mark uses up no prompt, so a real "yes" given then can still back one more reply, also
+  one that lifts a rule, and that close has no mark.
+- A "yes" you queue and take back before the agent gets it still counts.
+
+On a goal that a Claude Code session worked on, the two approvals that lift a rule
+(`change-kind`, `not-rechecked`) can be given only in Claude Code. An answer in Codex, or one
+under an origin Goals does not know, leaves them open: ask the question again in a Claude
+Code session. Ordinary questions close there, with the mark.
+
+It can also refuse a real reply that you give in a session you resumed without saving it
+(`--no-session-persistence`): when the saved part ends in a tool call a crash cut off, or
+when the session is resumed with saving before the question is closed. Answer in a saved
+session, or close an ordinary question yourself in a terminal with `--unverified`; the two
+approvals do not take that flag. When an agent pipes a reply after your real one, only the
+newest is looked up, so you have to answer again.
+
 ## 3. Stop: keep the agent working, within limits
 
 Runs when the agent is about to end its turn. It does two things. **Blocking is
@@ -196,6 +240,7 @@ The checks run in exactly that order. Details:
 | Reply recording | `src/goals/agent_hooks.py` | `record_user_prompt`, `_candidate_goal_dirs`, `_might_be_waiting` |
 | Stop gate and budget warning | `src/goals/agent_hooks.py` | `stop_payload`, `_goal_to_guard`, `_block_reason`, `_max_tokens`, `_budget_warning`, `_circuit_breaker_tripped` |
 | Token count | `src/goals/token_budget.py` | `transcript_token_usage` |
+| Reply check | `src/goals/reply_transcript.py` | `look_for_reply` |
 | Codex reply hook | `src/goals/setup.py` | `_install_codex_user_prompt_hook` |
 
 ## Environment settings
