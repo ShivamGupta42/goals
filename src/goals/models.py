@@ -182,6 +182,8 @@ class PhaseCheckpoint(BaseModel):
     # explicit agent claim with no recorded reply (shown as "not verified").
     user_message_id: str = ""
     unverified: bool = False
+    # The cited reply could not be looked up in Claude Code's own transcript.
+    reply_not_found: bool = False
     # Sticky: once a checkpoint is the user's to answer it stays that way, so no
     # later update (kind, status, needs_user) can turn it into an agent-closable one.
     user_owned: bool = False

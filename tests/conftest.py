@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 from goals.checkpoint_workflows import HOST_SESSION_ENV_VARS
@@ -55,3 +57,17 @@ def _private_goals_home(tmp_path_factory, monkeypatch) -> None:
     applies theirs after this one).
     """
     monkeypatch.setenv("GOALS_HOME", str(tmp_path_factory.mktemp("goals-home")))
+
+
+@pytest.fixture(autouse=True)
+def _private_home(tmp_path_factory, monkeypatch) -> None:
+    """Never read or write the real ~/.claude from a test.
+
+    Closing a question looks for the reply in Claude Code's transcripts, under
+    CLAUDE_CONFIG_DIR and ~/.claude. Git still finds the person's own settings.
+    """
+    real = os.path.expanduser("~")
+    if "GIT_CONFIG_GLOBAL" not in os.environ and os.path.exists(f"{real}/.gitconfig"):
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", f"{real}/.gitconfig")
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
