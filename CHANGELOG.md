@@ -31,6 +31,8 @@ All notable changes to Goals are recorded here. The format follows
 - `goals start` accepts a folder whose only changes are untracked files, and a new session names the goal that is really in progress (#51, #53).
 - A changed file that Goals may not read is reported as "cannot be read"; before, `goals check`, `next`, `verify` and others could end with a traceback.
 - `goals phase verify` warns when the review will not count a check because its input is missing, unreadable or changed; `goals check` and `goals brief` show a replaced precondition, and a waiting question about skipped checks names them in `goals check`, `goals brief`, `goals checkpoint current` and the dashboard.
+- A passing review no longer says "verified by executed checks" for criteria that rest only on a written reason (a manual, production or waived check): it names them.
+- The question and the command of a failed precondition are shown with control characters as visible escapes.
 - Host notices no longer count as your reply, the Stop gate finds a goal in another worktree, and failed reviews count across fix rounds (#55, #57, #58).
 
 ## [0.2.0] - 2026-09-26

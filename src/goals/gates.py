@@ -145,8 +145,8 @@ def goal_findings(
             GateFinding(
                 fact_type=GateFactType.PRECONDITION_FAILED,
                 message=(
-                    f"cannot decide here: {precondition.question} The precondition "
-                    f"`{' '.join(precondition.command.split())}` {why}."
+                    f"cannot decide here: {_shown(precondition.question)} The precondition "
+                    f"`{_shown(precondition.command)}` {why}."
                 ),
                 ref=precondition.precondition_id,
             )
@@ -649,9 +649,31 @@ def review_phase(
     return GateResult(
         gate_id="phase-review",
         verdict=GateVerdict.PASS,
-        summary="Evidence is verified by executed checks.",
+        summary=_proof_words(phase, evidence, unattended),
         p2=list(notes),
         attempts=capped_attempt,
+    )
+
+
+def _proof_words(phase: Phase, evidence: Evidence, unattended: bool) -> str:
+    """How the evidence of a passing review was proven: outside an unattended run a criterion
+    can also rest on a reason someone wrote (a manual, production or waived check)."""
+    refs = criterion_refs(phase)
+    counted = [v for v in evidence.verifications if _verification_counts_as_coverage(v, unattended)]
+    executed = {v.covers.strip() for v in counted if v.kind == "auto"}
+    written = [
+        ref.criterion_id for ref in refs if executed.isdisjoint(criterion_cover_aliases(phase, ref))
+    ]
+    if not refs and not executed:
+        return "No executed check counts: the evidence rests on a written reason."
+    if not written:
+        return "Evidence is verified by executed checks."
+    names = ", ".join(written)
+    if len(written) == len(refs):
+        return f"No criterion has an executed check: each rests on a written reason ({names})."
+    return (
+        "Evidence is verified by executed checks, except for criteria that rest on a written "
+        f"reason only ({names})."
     )
 
 
