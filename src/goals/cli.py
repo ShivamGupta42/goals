@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from importlib.metadata import version as package_version
 from pathlib import Path
 from typing import Optional, cast
 
@@ -212,6 +213,26 @@ skills_app = typer.Typer(help="Discover and install skills from agent dirs.")
 source_app = typer.Typer(help="Record and inspect source evidence.")
 tools_app = typer.Typer(help="Inspect local tool capability health.")
 user_app = typer.Typer(help="Record and inspect private global user memory.")
+
+
+def _print_version(value: bool) -> None:
+    if value:
+        typer.echo(f"goals {package_version('goals')}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_print_version,
+        is_eager=True,
+        help="Show the installed version and exit.",
+    ),
+) -> None:
+    # No docstring: it would replace the app's own help text.
+    pass
 
 
 def _load_json_model(inline: str | None, file: Optional[Path], model):
