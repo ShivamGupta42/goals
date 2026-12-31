@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from goals.checkpoints import build_current_checkpoint_brief, render_current_checkpoint_brief
 from goals.decisions import build_decision_brief
 from goals.empty_checks import empty_check_warnings, empty_checks
@@ -75,7 +77,8 @@ def build_goal_brief(snapshot: GoalSnapshot) -> GoalBrief:
     )
 
 
-def render_goal_brief(brief: GoalBrief) -> str:
+def render_goal_brief(brief: GoalBrief, notes: Sequence[str] = ()) -> str:
+    """``notes``: more lines for Progress and Proof, read from the log by the caller."""
     lines = [
         "# Goal Brief",
         "",
@@ -104,6 +107,7 @@ def render_goal_brief(brief: GoalBrief) -> str:
         f"- {brief.proof}",
         *([f"- {brief.proof_mix}"] if brief.proof_mix else []),
         *[f"- {warning}" for warning in brief.proof_warnings],
+        *[f"- {note}" for note in notes],
         "",
         "## Technical Details",
         _bullets(brief.technical_details),

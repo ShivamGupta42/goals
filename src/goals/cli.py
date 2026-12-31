@@ -136,6 +136,7 @@ from goals.runtime import (
     emit_architecture,
     emit_dashboard,
     load_active_snapshot,
+    replaced_precondition_notes,
     resolve_workspace,
 )
 from goals.skill_capabilities import render_skill_capability_report
@@ -786,7 +787,7 @@ def brief(
         if json_output:
             typer.echo(goal_brief.model_dump_json(indent=2))
         else:
-            typer.echo(render_goal_brief(goal_brief))
+            typer.echo(render_goal_brief(goal_brief, replaced_precondition_notes(Path.cwd())))
 
     _handle(run)
 

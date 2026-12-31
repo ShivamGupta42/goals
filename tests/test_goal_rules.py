@@ -20,6 +20,7 @@ from goals.cli import app
 from goals.models import CheckpointStatus, Event, EventType, UserMessage
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
+from goals.storage import EventStore
 
 runner = CliRunner()
 
@@ -808,6 +809,21 @@ def test_a_replaced_precondition_is_shown_by_goals_finish(repo: Path) -> None:
     old = runtime.text_sha256("test -f missing.csv")[:12]
     (line,) = [line for line in out.splitlines() if "was replaced" in line]
     assert pid in line and old in line and "failed with exit code 1" in line
+
+
+def test_a_replaced_precondition_is_shown_by_goals_check_and_brief(repo: Path) -> None:
+    _budget()
+    pid = _replace_a_failing_precondition(repo)
+    log = EventStore(active_goal_dir(repo))
+    before = log.read_events()
+
+    old = runtime.text_sha256("test -f missing.csv")[:12]
+    for command in ("check", "brief"):
+        out = _ok(command)
+        (line,) = [line for line in out.splitlines() if "was replaced" in line]
+        assert line.startswith("- Note: ") and pid in line and old in line
+        assert "failed with exit code 1 in P2" in line
+    assert log.read_events() == before  # nothing is run or recorded to show it
 
 
 def _say(repo: Path, text: str) -> None:

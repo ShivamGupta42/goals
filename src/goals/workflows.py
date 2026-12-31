@@ -72,6 +72,7 @@ class WorkflowCheck:
     portable_path: Path | None = None
     rerun: RerunReport | None = None  # only when the recorded checks were run again
     rerun_open: tuple[GateFinding, ...] = ()  # what the rerun leaves against finishing
+    replaced_preconditions: tuple[str, ...] = ()  # information, never a problem
 
     @property
     def passed(self) -> bool:
@@ -195,6 +196,7 @@ def check_workflow(
         portable_path=Path(export.markdown_path) if export is not None else None,
         rerun=ran,
         rerun_open=_rerun_open(cwd, snapshot, ran, finishing) if ran is not None else (),
+        replaced_preconditions=tuple(replaced_precondition_notes(cwd)),
     )
 
 
@@ -372,6 +374,7 @@ def render_check_workflow(report: WorkflowCheck) -> str:
         f"- Progress: {brief.progress}",
         f"- Proof: {brief.proof}",
         *([f"- {brief.proof_mix}"] if brief.proof_mix else []),
+        *(f"- {note}" for note in report.replaced_preconditions),
         "",
         "## Next Safe Step",
         checkpoint.next_safe_step,
