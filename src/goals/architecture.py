@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from goals.models import (
     PhaseStatus,
     utc_now,
 )
+from goals.proof_inputs import path_problem
 from goals.storage import atomic_write_text
 
 CODE_EXTENSIONS = {
@@ -183,7 +185,7 @@ def analyze_code_architecture(
         path = worktree / path_text
         if (
             _is_code_path(path_text)
-            and path.exists()
+            and not path_problem(path)
             and path_text.lower() not in architecture_text
         ):
             findings.append(
@@ -200,15 +202,20 @@ def analyze_code_architecture(
     for ref in _architecture_evidence_refs(architecture):
         if not _looks_like_path_ref(ref):
             continue
-        path = worktree / ref
-        if not path.exists():
+        problem = path_problem(worktree / ref)
+        if problem:
+            gone = problem == "missing"
             findings.append(
                 ArchitectureCheckFinding(
                     severity="p1",
                     area="evidence",
-                    summary=f"Architecture evidence path does not exist: {ref}",
-                    detail="A map node points at a file path that is not present in the worktree.",
-                    suggested_action="Fix the evidence reference, add the missing file, or replace it with a check/source reference.",
+                    summary=f"Architecture evidence path {'does not exist' if gone else problem}: {ref}",
+                    detail="A map node points at a file path that is not present in the worktree."
+                    if gone
+                    else "A map node points at a file path that Goals cannot look at.",
+                    suggested_action="Fix the evidence reference, add the missing file, or replace it with a check/source reference."
+                    if gone
+                    else "Make the file readable, or fix the evidence reference.",
                     evidence_refs=[ref],
                 )
             )
@@ -437,15 +444,18 @@ def _architecture_search_text(architecture: GoalArchitectureMap) -> str:
 def _source_code_paths(worktree: Path) -> list[str]:
     if not worktree.exists():
         return []
+    # os.path's tests are False, never an error, for a path that can't be looked at.
     roots = [
-        path for path in [worktree / "src", worktree / "app", worktree / "apps"] if path.exists()
+        path
+        for path in [worktree / "src", worktree / "app", worktree / "apps"]
+        if os.path.exists(path)
     ]
     if not roots:
         roots = [worktree]
     paths: list[str] = []
     for root in roots:
         for path in root.rglob("*"):
-            if not path.is_file() or _is_skipped(path, worktree):
+            if not os.path.isfile(path) or _is_skipped(path, worktree):
                 continue
             if path.suffix.lower() in CODE_EXTENSIONS:
                 paths.append(path.relative_to(worktree).as_posix())

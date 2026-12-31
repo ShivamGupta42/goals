@@ -27,6 +27,7 @@ from goals.git_ops import (
     slugify,
 )
 from goals.gates import (
+    _shown,
     APPROVAL_ROUTE,
     CHANGE_KIND_CHECKPOINT,
     IN_RUN_ENV,
@@ -1683,7 +1684,7 @@ def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
         passed = [version for version in ran if version["result"].get("passed")]
         listed = failed + passed[: max(0, limit - len(failed))]
         shown = [
-            f'sha256 {v["command_sha256"][:12]} (for "{v["question"]}"; {_last_result(v)})'
+            f'sha256 {v["command_sha256"][:12]} (for "{_shown(v["question"])}"; {_last_result(v)})'
             for v in listed
         ]
         if len(ran) > len(listed):
@@ -1692,7 +1693,7 @@ def replaced_precondition_notes(cwd: Path, limit: int = 5) -> list[str]:
         if len(earlier) > len(ran):
             shown.append(f"{len(earlier) - len(ran)} that never ran")
         notes.append(
-            f'Note: precondition {pid} (now for "{known[-1]["question"]}") was replaced; its '
+            f'Note: precondition {pid} (now for "{_shown(known[-1]["question"])}") was replaced; its '
             f"earlier version(s): {', '.join(shown)}."
         )
     return notes
@@ -1851,12 +1852,11 @@ def _hash_evidence_artifact(worktree: Path, raw: str) -> EvidenceArtifact | None
     resolved, why = resolve_input(worktree, raw)
     if resolved is None:
         return EvidenceArtifact(path=raw, missing=why == "missing", error=why)
-    return EvidenceArtifact(
-        path=raw,
-        sha256=file_sha256(resolved),
-        size_bytes=resolved.stat().st_size,
-        hashed_at=utc_now(),
-    )
+    try:
+        sha256, size_bytes = file_sha256(resolved), resolved.stat().st_size
+    except OSError:
+        return EvidenceArtifact(path=raw, error="cannot be read")
+    return EvidenceArtifact(path=raw, sha256=sha256, size_bytes=size_bytes, hashed_at=utc_now())
 
 
 def _ensure_repo(cwd: Path, new_project: Path | None) -> Path:

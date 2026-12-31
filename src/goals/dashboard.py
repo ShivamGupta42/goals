@@ -13,7 +13,7 @@ from goals.architecture import (
 from goals.audit import build_phase_lineage
 from goals.brief import build_goal_brief
 from goals.capabilities import analyze_capabilities
-from goals.checkpoint_workflows import confirmation_lines, property_state
+from goals.checkpoint_workflows import confirmation_lines, not_rechecked_note, property_state
 from goals.checkpoints import build_current_checkpoint_brief
 from goals.decisions import should_surface_decision
 from goals.git_ops import source_commit
@@ -101,7 +101,9 @@ def render_dashboard(
     full_goal = _full_goal_html(snapshot.objective)
     lifecycle_strip = _lifecycle_strip_html(snapshot)
     how_to_read = _how_to_read_html(snapshot)
-    status_banner = _status_banner_html(snapshot, brief, checkpoint, open_questions)
+    status_banner = _status_banner_html(
+        snapshot, brief, checkpoint, open_questions, not_rechecked_note(events or [], snapshot)
+    )
     produced = _produced_html(checkpoint)
     steps = _steps_html(snapshot)
     wants_section = _wants_html(snapshot)
@@ -402,7 +404,7 @@ def _open_questions(snapshot: GoalSnapshot, issue_report) -> list[str]:
     return titles
 
 
-def _needs_you_html(brief, open_questions: list[str]) -> str:
+def _needs_you_html(brief, open_questions: list[str], question_note: str) -> str:
     if str(brief.waiting_on).lower() != "you" and not open_questions:
         return ""
     if open_questions:
@@ -410,6 +412,8 @@ def _needs_you_html(brief, open_questions: list[str]) -> str:
         body = f"<ul>{items}</ul>"
     else:
         body = "<p>The agent is paused until you weigh in.</p>"
+    if question_note:
+        body += f"<p>{escape(question_note)}</p>"
     return (
         '<div class="note act"><h2>Waiting on you</h2>'
         f'<p class="ask">Open question(s) — answer in the conversation; the agent records the call here.</p>'
@@ -496,13 +500,15 @@ _STATUS_MESSAGES = {
 }
 
 
-def _status_banner_html(snapshot: GoalSnapshot, brief, checkpoint, open_questions: list[str]) -> str:
+def _status_banner_html(
+    snapshot: GoalSnapshot, brief, checkpoint, open_questions: list[str], question_note: str
+) -> str:
     """Always render one status sentence at the top.
 
     If the user needs to act, the amber "Waiting on you" note wins. Otherwise a
     calm banner states what's happening, keyed on the goal status.
     """
-    needs_you = _needs_you_html(brief, open_questions)
+    needs_you = _needs_you_html(brief, open_questions, question_note)
     if needs_you:
         return needs_you
     status = str(snapshot.status)

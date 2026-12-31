@@ -21,8 +21,15 @@ from typer.testing import CliRunner
 from goals import cli, runtime
 from goals.audit import build_audit_report
 from goals.cli import app
-from goals.gates import SkippedCheck, rerun_findings
-from goals.models import Event, EventType, GateResult, GateVerdict, UserMessage
+from goals.gates import SkippedCheck, check_names, rerun_findings
+from goals.models import (
+    CheckpointStatus,
+    Event,
+    EventType,
+    GateResult,
+    GateVerdict,
+    UserMessage,
+)
 from goals.proof_inputs import READ_ONLY_COMMANDS, reads_goal_state
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
@@ -788,6 +795,51 @@ def test_a_refused_check_keeps_no_result_when_what_it_rests_on_changed(
     assert "has no automated check that ran and passed" in out
 
 
+@pytest.mark.parametrize("locked", ["out", "out/a.txt"], ids=["folder", "file"])
+def test_a_refused_check_keeps_no_result_when_a_changed_file_cannot_be_read(
+    repo: Path, monkeypatch, locked: str
+) -> None:
+    (repo / "out").mkdir()
+    (repo / "out" / "a.txt").write_text("1\n")
+    _accept_refused_with(repo, changed_files=["out/a.txt"])
+    target = repo / locked
+    opens = os.X_OK if target.is_dir() else os.R_OK
+    target.chmod(0o000)
+    try:
+        if os.access(target, opens):
+            pytest.skip("this user can open a path without permission")
+        assert _mismatches(repo) == ["P2 out/a.txt: cannot be read"]
+        monkeypatch.setenv("GOALS_UNATTENDED", "1")
+
+        out = _fails("phase", "verify", "P2")
+
+        assert out.count("[FAIL]") == 2 and "earlier result stays" not in out
+        assert "`out/a.txt` does not match its record (cannot be read)" in out
+        assert not any(v.ran or v.passed for v in _phase("P2").evidence.verifications)
+        assert _mismatches(repo) == ["P2 out/a.txt: cannot be read"]
+    finally:
+        target.chmod(0o700)
+
+
+def test_a_hashed_file_turned_into_a_symlink_loop_cannot_be_read(
+    repo: Path, monkeypatch
+) -> None:
+    """Without the guard this fails below Python 3.13 only, where resolve() raises on a
+    symlink loop. CI runs both."""
+    _accept_refused_with(repo, changed_files=["data.csv"])
+    (repo / "data.csv").unlink()
+    (repo / "data.csv").symlink_to("data.csv")
+
+    result = _run("validate", "--strict")
+
+    assert "data.csv (cannot be read)" in result.output, repr(result.exception)
+    assert result.exit_code == 1
+    monkeypatch.setenv("GOALS_UNATTENDED", "1")
+    result = _run("phase", "verify", "P2")
+    assert result.output.count("[FAIL]") == 2, repr(result.exception)
+    assert "`data.csv` does not match its record (cannot be read)" in result.output
+
+
 def test_a_refused_verify_says_why_an_earlier_result_was_dropped(
     repo: Path, monkeypatch
 ) -> None:
@@ -852,6 +904,93 @@ def test_an_accepted_check_that_is_refused_and_never_ran_is_told_what_works(
     assert "Run `goals phase verify P2`, then" not in finding
     monkeypatch.delenv("GOALS_UNATTENDED")  # watched, a verify does work
     assert "Run `goals phase verify P2`, then" in _fails("phase", "review", "P4")
+
+
+def test_a_waiting_not_rechecked_question_names_its_checks_wherever_it_is_shown(
+    repo: Path, monkeypatch, at_a_terminal
+) -> None:
+    _ready_for_final_review(repo)
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    _fails("phase", "review", "P4")
+    ask = ("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+           "needs_user", "--title", "Finish without them?", "--summary", "The tests are slow.")
+    skipped = sorted(
+        (c["phase_id"], c["verification_id"])
+        for c in _events(EventType.CHECKS_RERUN)[-1].payload["not_rechecked"]
+    )
+    line = f"would finish without running these checks again: {check_names(skipped)}."
+
+    def shown() -> dict[str, int]:
+        _ok("dashboard")
+        page = (active_goal_dir(repo) / "dashboard.html").read_text()
+        out = {c: _ok(*c.split()) for c in ("check", "brief", "checkpoint current")}
+        return {where: text.count(line) for where, text in {**out, "dashboard": page}.items()}
+
+    once = {"check": 1, "brief": 1, "checkpoint current": 1, "dashboard": 1}
+    for _ in range(2):  # asked again in the same words, the list is not there twice
+        _ok(*ask)
+        assert shown() == once
+    checkpoint = _phase("P4").checkpoints[0]  # the list is built to be shown, never stored
+    assert (checkpoint.title, checkpoint.summary) == ("Finish without them?", "The tests are slow.")
+
+    assert _close_unverified("P4", "not-rechecked").exit_code == 0
+    assert set(shown().values()) == {0}  # answered: nothing waits
+
+
+def _ask_about_p4_checks_with_ids(repo: Path, monkeypatch, suffix: str) -> None:
+    """P4's checks, named ``V1<suffix>`` and so on, are cut, and the user is asked."""
+    for phase_id in ("P1", "P2", "P3"):
+        _accept(repo, phase_id)
+    checks = [
+        {"covers": f"P4.C{n}", "kind": "auto", "command": PLAIN,
+         "verification_id": f"V{n}{suffix}"}
+        for n in (1, 2, 3)
+    ]
+    path = repo / "evidence.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", "P4", "--file", str(path))
+    _ok("phase", "verify", "P4")
+    monkeypatch.setattr(runtime, "DEFAULT_RERUN_CAP_SECONDS", 0.0)
+    _fails("phase", "review", "P4")
+    _ok("checkpoint", "record", "P4", "not-rechecked", "--kind", "approval", "--status",
+        "needs_user")
+
+
+def test_the_waiting_question_shows_the_ids_an_agent_chose_as_escapes(
+    repo: Path, monkeypatch
+) -> None:
+    _ask_about_p4_checks_with_ids(repo, monkeypatch, "\x1b[2K\r")
+
+    out = _ok("check")
+
+    assert "\x1b" not in out and "\r" not in out
+    (note,) = [line for line in out.split("\n") if "without running these checks" in line]
+    assert r"P4/V1\x1b[2K\r" in note
+
+
+def test_the_dashboard_shows_the_ids_an_agent_chose_as_text(repo: Path, monkeypatch) -> None:
+    _ask_about_p4_checks_with_ids(repo, monkeypatch, "<b>x</b>")
+
+    _ok("dashboard")
+
+    page = (active_goal_dir(repo) / "dashboard.html").read_text()
+    (note,) = [line for line in page.split("\n") if "without running these checks" in line]
+    assert "P4/V1&lt;b&gt;x&lt;/b&gt;" in note and "<b>x</b>" not in note
+
+
+def test_a_waive_that_kept_the_asking_time_shows_no_note(repo: Path, monkeypatch) -> None:
+    """An older Goals closed a question on a waive and left its ``asked_at`` in place."""
+    _ask_about_p4_checks_with_ids(repo, monkeypatch, "")
+    assert "without running these checks" in _ok("check")
+    asked = _phase("P4").checkpoints[0]
+    waived = asked.model_copy(update={"status": CheckpointStatus.WAIVED, "needs_user": False})
+    assert waived.asked_at
+    append_event(repo, Event(
+        goal_id=load_active_snapshot(repo).goal_id,
+        event_type=EventType.PHASE_CHECKPOINT_RECORDED,
+        payload={"phase_id": "P4", "checkpoint": waived.model_dump()}))
+
+    assert "without running these checks" not in _ok("check")
 
 
 # --- the user's yes is about the proof they were asked about ---------------- #

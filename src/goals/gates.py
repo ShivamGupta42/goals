@@ -313,6 +313,16 @@ def check_names(checks: Sequence[tuple[str, ...]], limit: int = 12) -> str:
     return ", ".join(f"{check[0]}/{check[1]}" for check in checks[:limit]) + more
 
 
+def _shown(value: str) -> str:
+    """A recorded value as one line of the prompt a person answers. What can't be printed is
+    shown as its escape (``\\x1b``, ``\\r``), not sent to the terminal, where it could repaint
+    what they are approving."""
+    visible = "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in value
+    )
+    return " ".join(visible.split())
+
+
 def _last_run(v: Verification) -> str:
     if v.ran:
         return "failed the last time it ran"
