@@ -149,7 +149,8 @@ This is a guard against a one-line forgery, not a lock. These still get past it:
 - An agent that points Goals at an empty config folder (`HOME=/x CLAUDE_CONFIG_DIR=/x goals ...`),
   or that pipes and closes from a background command while no line is added, makes the
   transcript say nothing. An ordinary question then closes with the mark. A close with the
-  mark uses up no prompt, so a real "yes" given then can still back one more reply.
+  mark uses up no prompt, so a real "yes" given then can still back one more reply, also
+  one that lifts a rule, and that close has no mark.
 - A "yes" you queue and take back before the agent gets it still counts.
 
 On a goal that a Claude Code session worked on, the two approvals that lift a rule
@@ -160,7 +161,9 @@ Code session. Ordinary questions close there, with the mark.
 It can also refuse a real reply that you give in a session you resumed without saving it
 (`--no-session-persistence`): when the saved part ends in a tool call a crash cut off, or
 when the session is resumed with saving before the question is closed. Answer in a saved
-session, or close the question yourself in a terminal with `--unverified`.
+session, or close an ordinary question yourself in a terminal with `--unverified`; the two
+approvals do not take that flag. When an agent pipes a reply after your real one, only the
+newest is looked up, so you have to answer again.
 
 ## 3. Stop: keep the agent working, within limits
 
