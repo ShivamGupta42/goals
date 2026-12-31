@@ -1103,8 +1103,8 @@ def test_a_review_says_which_criteria_no_check_proved(repo: Path) -> None:
         # One that only asks Goals about the goal proves nothing.
         (["it runs"], [("auto", "P2.C1", "goals status"), ("manual", "P2.C1", "")],
          "No criterion has an executed check: each rests on a written reason (P2.C1)."),
-        ([], [("manual", "all of it", "")],
-         "No check was executed: the evidence rests on a written reason."),
+        ([], [("auto", "all of it", "goals status"), ("manual", "all of it", "")],
+         "No executed check counts: the evidence rests on a written reason."),
         ([], [("auto", "all of it", "test -f x")], "Evidence is verified by executed checks."),
     ],
 )
