@@ -1056,3 +1056,50 @@ def test_check_keeps_quiet_about_a_precondition_that_passed_earlier(repo: Path) 
 
 def test_check_says_nothing_of_these_in_the_first_phase(new_repo: Path) -> None:
     assert "goals assess budget" not in _ok("check")
+
+
+def _review_with(repo: Path, kinds: list[str]) -> str:
+    """The passing review of P1, whose criteria are covered by checks of these kinds in turn."""
+    checks = [
+        {"covers": f"P1.C{number}", "kind": kind,
+         **({"command": "test -f README.md"} if kind == "auto" else {"rationale": "looked at it"})}
+        for number, kind in enumerate(kinds, start=1)
+    ]
+    path = repo / "evidence-kinds.json"
+    path.write_text(json.dumps({"verifications": checks}))
+    _ok("phase", "evidence", "P1", "--file", str(path))
+    if "auto" in kinds:
+        _ok("phase", "verify", "P1")
+    return " ".join(_ok("phase", "review", "P1").split())
+
+
+def test_a_review_says_which_criteria_no_check_proved(repo: Path) -> None:
+    count = len(_phase(repo, "P1").acceptance_criteria)
+    assert count > 1
+    names = ", ".join(f"P1.C{number}" for number in range(1, count + 1))
+
+    by_hand = _review_with(repo, ["manual"] * count)
+    mixed = _review_with(repo, ["auto"] * (count - 1) + ["waived"])
+    executed = _review_with(repo, ["auto"] * count)
+
+    assert f"No executed check: every criterion rests on a written reason ({names})." in by_hand
+    assert (
+        "Evidence is verified by executed checks, but for what rests on a written reason "
+        f"(P1.C{count})." in mixed
+    )
+    assert "Evidence is verified by executed checks." in executed
+
+
+def test_a_failed_precondition_is_shown_as_escapes(repo: Path) -> None:
+    """An agent writes the question and the command; the person reads them in a terminal."""
+    _budget()
+    _ok("assess", "precondition", "test -f 'missing\x1b[2K.csv'", "--for", "here?\x1b[1A\x1b[2K")
+    _prove(repo, "P2")
+
+    review = _fails("phase", "review", "P2")
+    check = runner.invoke(app, ["check"]).output
+
+    for shown in (review, check):
+        assert "\x1b" not in shown
+        assert "cannot decide here: here?\\x1b[1A\\x1b[2K The precondition" in " ".join(shown.split())
+        assert "missing\\x1b[2K.csv" in shown
