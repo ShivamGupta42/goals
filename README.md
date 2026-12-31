@@ -343,6 +343,8 @@ Running a project with Goals? Add the badge to your README:
 Issues and PRs welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for dev setup, the
 checks to run, and the project conventions.
 
+What changed in each version: [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 [MIT](LICENSE)

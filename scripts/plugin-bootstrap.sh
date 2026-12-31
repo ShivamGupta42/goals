@@ -34,7 +34,7 @@ ensure_goals() {
     command -v uv >/dev/null 2>&1 || return 1
 
     # Install from the plugin's own bundled source (the cloned repo).
-    root="${CLAUDE_PLUGIN_ROOT:-$(CDPATH= cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd)}"
+    root="${CLAUDE_PLUGIN_ROOT:-$(CDPATH='' cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd)}"
     [ -n "$root" ] && [ -f "$root/pyproject.toml" ] || return 1
     uv tool install --force "$root" >&2 2>&1 || return 1
 
