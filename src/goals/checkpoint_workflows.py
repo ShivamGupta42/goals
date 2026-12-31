@@ -454,6 +454,7 @@ def _closing_provenance(
     ):
         return existing.user_message_id, existing.unverified, existing.reply_not_found, None
     replies = replies_since_asked(snapshot, existing)
+    answers = [m.message_id for m in replies]
     if user_message_id:
         replies = [m for m in replies if m.message_id == user_message_id]
         if not replies:
@@ -463,7 +464,9 @@ def _closing_provenance(
             )
     if replies and existing is not None:
         reply = replies[-1]
-        return reply.message_id, False, _reply_not_found(cwd, phase_id, existing, reply), None
+        unchanged = _unchanged(phase_id, existing, answers)
+        not_found = _reply_not_found(cwd, phase_id, existing, reply, unchanged)
+        return reply.message_id, False, not_found, unchanged
     recorded_here = replies_reach_goals(snapshot)
     if unverified and not recorded_here and existing is not None and checkpoint_is_asked(existing):
         guard = None
@@ -502,8 +505,24 @@ def _closing_provenance(
     )
 
 
+def _unchanged(phase_id: str, asked: PhaseCheckpoint, answers: list[str]) -> _Guard:
+    """What must still hold after a reply was looked up, which can take seconds: the question
+    stands as it was put, and has the same replies."""
+
+    def check(events: list[Event]) -> None:
+        snapshot = derive_snapshot(events)
+        now = _checkpoint_or_none(_phase_or_error(snapshot, phase_id), asked.checkpoint_id)
+        if now != asked or [m.message_id for m in replies_since_asked(snapshot, now)] != answers:
+            raise GoalsError(
+                f"{phase_id} checkpoint {asked.checkpoint_id} changed, or got another reply, "
+                "while Goals looked up the first one. Nothing was recorded: run the command again."
+            )
+
+    return check
+
+
 def _reply_not_found(
-    cwd: Path, phase_id: str, asked: PhaseCheckpoint, reply: UserMessage
+    cwd: Path, phase_id: str, asked: PhaseCheckpoint, reply: UserMessage, unchanged: _Guard
 ) -> bool:
     """Whether to mark a close on ``reply``: Goals could not look it up in the transcript of
     its session, on a goal a Claude Code session is on record for.
@@ -516,6 +535,8 @@ def _reply_not_found(
         return False
     if seen == "cannot_tell":
         return bool(asked.asked_session) or _claude_session_on_record(cwd)
+    # Asking again would also set aside a real reply that came in during the look.
+    unchanged(EventStore(active_goal_dir(cwd)).read_events())
     name = asked.checkpoint_id
     record_checkpoint(
         cwd, phase_id, name, status=CheckpointStatus.NEEDS_USER, summary=asked.asked_summary

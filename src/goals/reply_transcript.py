@@ -28,8 +28,9 @@ from goals.checkpoints import reply_as_recorded
 #: Claude Code writes in batches: 130 ms was the longest a prompt took to show in a file.
 WAIT_SECONDS = 2.0
 _LOOK_EVERY = 0.1
-#: How far before the question a prompt may be dated and still answer it.
-_TOLERANCE = timedelta(seconds=5)
+#: A transcript keeps whole milliseconds. No more than that: with a wider margin, the prompt
+#: that answered one question would also answer the next, asked right after it.
+_TOLERANCE = timedelta(milliseconds=1)
 #: One of these is in every line that can hold a prompt; the rest is not parsed.
 _MAY_HOLD_A_PROMPT = (b'"user"', b'"queued_command"', b'"enqueue"')
 #: The `origin.kind` of a turn nobody typed: a finished task, another agent session, the

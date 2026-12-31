@@ -389,3 +389,47 @@ def test_a_turn_nobody_typed_is_not_a_reply(transcript: Path, kind: str) -> None
     _write(transcript, _typed("go on", -60), _user("yes", origin={"kind": kind}))
 
     assert look_for_reply(SESSION, "yes", _at(-1), wait=0) == "contradicted"
+
+
+def test_the_prompt_that_answered_one_question_does_not_answer_the_next(
+    repo: Path, transcript, no_wait
+) -> None:
+    """The agent closes the first on a real "yes", asks a second at once, and pipes a "yes"."""
+    _ask(repo)
+    _pipe(repo, "yes")
+    _write(transcript, _typed("yes", 0))
+    assert _close().exit_code == 0
+
+    _ask(repo, "second")
+    _pipe(repo, "yes")
+    with pytest.raises(GoalsError, match="does not hold"):
+        record_checkpoint(repo, "P1", "second", status=CheckpointStatus.PASSED)
+
+
+@pytest.mark.parametrize("seen", ["found", "contradicted"])
+def test_a_reply_that_comes_during_the_look_is_not_lost(repo: Path, monkeypatch, seen) -> None:
+    _ask(repo)
+    _pipe(repo, "yes")
+
+    def slow_look(*_args) -> str:
+        _pipe(repo, "no, wait")
+        return seen
+
+    monkeypatch.setattr("goals.checkpoint_workflows.look_for_reply", slow_look)
+    assert "run the command again" in _refused(repo)
+
+    snapshot = load_active_snapshot(repo)
+    assert snapshot.user_messages[-1].text == "no, wait"
+    assert [answer.message_id for answer in answered_questions(snapshot)] == [
+        snapshot.user_messages[-1].message_id]
+
+
+def test_an_earlier_reply_can_still_be_cited(repo: Path, transcript, no_wait) -> None:
+    _ask(repo)
+    _pipe(repo, "yes, one page")
+    first = load_active_snapshot(repo).user_messages[-1].message_id
+    _pipe(repo, "and make it blue")
+    _write(transcript, _typed("yes, one page"), _typed("and make it blue"))
+
+    assert _close("--user-message", first).exit_code == 0
+    assert _checkpoint(repo).user_message_id == first
