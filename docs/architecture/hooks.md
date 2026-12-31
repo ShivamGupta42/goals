@@ -130,8 +130,8 @@ Code writes for the session (`look_for_reply` in `src/goals/reply_transcript.py`
 | The transcript | What Goals does |
 |---|---|
 | holds the reply, dated since the question, more often than it already closed other questions | closes the question |
-| does not, though the session was still being saved and its newest lines are in a form Goals reads | looks again for 2 seconds, then refuses, and puts the question to you again, so the refused reply stops counting |
-| cannot tell: it is missing, unreadable or in a new form, its last line is 30 seconds or more older than the question, or it holds the reply under an origin Goals does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)", and the two approvals that lift a rule (`change-kind`, `not-rechecked`) do not close at all: they stay open |
+| does not, though the session is being saved (the file shows a tool call still running, or a line dated after the reply) and its newest lines are in a form Goals reads | looks again for 2 seconds, then refuses, and puts the question to you again, so the refused reply stops counting |
+| cannot tell: it is missing, unreadable or in a new form, the session is not being saved, or it holds the reply under an origin Goals does not know | closes the question. If a Claude Code session is on the goal's record, every view that shows the reply adds "(Goals could not find it in Claude Code's record)", and the two approvals that lift a rule (`change-kind`, `not-rechecked`) do not close at all: they stay open |
 
 One prompt closes one question. A prompt you send while the agent works has more than
 one line in the file, and counts once. A prompt the agent scheduled for itself does not
@@ -146,13 +146,14 @@ This is a guard against a one-line forgery, not a lock. These still get past it:
 - An agent that starts `claude -p --resume` with its own session, types through a
   pseudo-terminal, or appends to the transcript gets a reply on record that Goals accepts.
 - An agent that points Goals at another config folder (`CLAUDE_CONFIG_DIR=/x goals ...`),
-  or waits more than 30 seconds in one command before it asks, pipes and closes, makes the
+  or that pipes and closes from a background command while no line is added, makes the
   transcript say nothing. An ordinary question then closes with the mark.
+- A "yes" you queue and take back before the agent gets it still counts.
 
-It can also refuse you once too often: if you resume a session without saving it
-(`--no-session-persistence`) and the file's last line is less than 30 seconds older than
-the question, or is newer, Goals takes the session as saved and refuses your reply. Answer
-in a saved session, or close the question yourself in a terminal with `--unverified`.
+It can also refuse a real reply that you give in a session you resumed without saving it
+(`--no-session-persistence`): when the saved part ends in a tool call a crash cut off, or
+when the session is resumed with saving before the question is closed. Answer in a saved
+session, or close the question yourself in a terminal with `--unverified`.
 
 ## 3. Stop: keep the agent working, within limits
 
