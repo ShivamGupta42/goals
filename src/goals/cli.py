@@ -34,6 +34,7 @@ from goals.checkpoint_workflows import (
     checkpoint_provenance,
     not_rechecked_note,
     record_checkpoint as record_checkpoint_workflow,
+    _shown,
     unverified_closes,
     render_checkpoint_list,
     waive_checkpoint as waive_checkpoint_workflow,
@@ -2684,6 +2685,16 @@ def phase_verify(
             f"Verified {phase_id}: {report.passed_count}/{len(report.results)} automated check(s) passed."
             + note
         )
+        for verification_id, why in report.uncounted:
+            typer.echo(
+                f"  {_shown(verification_id)}: {_shown(why)}, so the review will not count this "
+                "check."
+            )
+        if report.uncounted:
+            typer.echo(
+                "  Put each input in place and readable, or fix the check's `inputs` and record "
+                f"the evidence again; then run `goals phase verify {_shown(phase_id)}` again."
+            )
         if not report.passed:
             raise typer.Exit(1)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -204,6 +205,48 @@ def test_an_input_python_cannot_look_at_is_stale_not_a_crash(
 
     assert "data.csv" in out and "cannot be read" in out
     assert "cannot be read" in _fails("phase", "verify", "P2", "--input", "data.csv")
+
+
+def test_verify_warns_of_each_check_the_review_will_not_count(repo: Path) -> None:
+    good, missing = _checks()
+    _record(repo, [good, {**missing, "inputs": ["nope.csv"]}])
+
+    out = _ok("phase", "verify", "P2")  # both commands passed, so the exit code stays
+
+    first, second = _verifications(repo)
+    assert second.ran and second.passed  # recorded as before
+    (line,) = [line for line in out.splitlines() if "will not count" in line]
+    assert line.strip() == (
+        f"{second.verification_id}: input `nope.csv` is missing, "
+        "so the review will not count this check."
+    )
+    assert "then run `goals phase verify P2` again" in out
+
+
+def test_verify_warns_of_an_input_it_cannot_open(repo: Path) -> None:
+    _record(repo, _checks(inputs=["data.csv"]))
+    (repo / "data.csv").chmod(0o000)
+    try:
+        if os.access(repo / "data.csv", os.R_OK):
+            pytest.skip("this user can open a file without permission")
+
+        out = _ok("phase", "verify", "P2")
+
+        assert out.count("input `data.csv` could not be read, so the review will not count") == 2
+    finally:
+        (repo / "data.csv").chmod(0o600)
+
+
+def test_the_verify_warning_shows_what_an_agent_wrote_as_escapes(repo: Path) -> None:
+    first, second = _checks(inputs=["no\x1b[2K\r.csv"])
+    _record(repo, [first, {**second, "verification_id": "V\x1b[2K\r"}])
+
+    out = _ok("phase", "verify", "P2")
+
+    lines = [line for line in out.split("\n") if "will not count" in line]
+    assert len(lines) == 2 and not any("\x1b" in line or "\r" in line for line in lines)
+    assert all(r"input `no\x1b[2K\r.csv` is missing" in line for line in lines)
+    assert lines[1].strip().startswith(r"V\x1b[2K\r: ")
 
 
 def test_inputs_are_only_tracked_for_auto_checks(repo: Path) -> None:
