@@ -664,14 +664,16 @@ def _proof_words(phase: Phase, evidence: Evidence, unattended: bool) -> str:
     written = [
         ref.criterion_id for ref in refs if executed.isdisjoint(criterion_cover_aliases(phase, ref))
     ]
+    if not refs and not executed:
+        return "No check was executed: the evidence rests on a written reason."
     if not written:
         return "Evidence is verified by executed checks."
     names = ", ".join(written)
     if len(written) == len(refs):
-        return f"No executed check: every criterion rests on a written reason ({names})."
+        return f"No criterion has an executed check: each rests on a written reason ({names})."
     return (
-        "Evidence is verified by executed checks, but for what rests on a written reason "
-        f"({names})."
+        "Evidence is verified by executed checks, except for criteria that rest on a written "
+        f"reason only ({names})."
     )
 
 

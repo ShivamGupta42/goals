@@ -17,7 +17,8 @@ from typer.testing import CliRunner
 from goals import runtime
 from goals.agent_hooks import MAX_TOKENS_ENV, stop_payload
 from goals.cli import app
-from goals.models import CheckpointStatus, Event, EventType, UserMessage
+from goals.gates import _proof_words
+from goals.models import CheckpointStatus, Event, EventType, Evidence, Phase, UserMessage, Verification
 from goals.runner.lock import hold_lock
 from goals.runtime import active_goal_dir, append_event, create_goal, load_active_snapshot
 from goals.storage import EventStore
@@ -1076,18 +1077,46 @@ def _review_with(repo: Path, kinds: list[str]) -> str:
 def test_a_review_says_which_criteria_no_check_proved(repo: Path) -> None:
     count = len(_phase(repo, "P1").acceptance_criteria)
     assert count > 1
+    executed = _review_with(repo, ["auto"] * count)
     names = ", ".join(f"P1.C{number}" for number in range(1, count + 1))
 
     by_hand = _review_with(repo, ["manual"] * count)
     mixed = _review_with(repo, ["auto"] * (count - 1) + ["waived"])
-    executed = _review_with(repo, ["auto"] * count)
 
-    assert f"No executed check: every criterion rests on a written reason ({names})." in by_hand
-    assert (
-        "Evidence is verified by executed checks, but for what rests on a written reason "
-        f"(P1.C{count})." in mixed
-    )
     assert "Evidence is verified by executed checks." in executed
+    assert f"No criterion has an executed check: each rests on a written reason ({names})." in by_hand
+    assert (
+        "Evidence is verified by executed checks, except for criteria that rest on a written "
+        f"reason only (P1.C{count})." in mixed
+    )
+
+
+@pytest.mark.parametrize(
+    ("criteria", "checks", "words"),
+    [
+        # A check can name the criterion by its words, with blanks around them.
+        (["it runs"], [("auto", " it runs ", "test -f x")],
+         "Evidence is verified by executed checks."),
+        # One that proves an assumption was executed, but proves no criterion.
+        (["it runs"], [("auto", "A-1", "test -f x"), ("manual", "P2.C1", "")],
+         "No criterion has an executed check: each rests on a written reason (P2.C1)."),
+        # One that only asks Goals about the goal proves nothing.
+        (["it runs"], [("auto", "P2.C1", "goals status"), ("manual", "P2.C1", "")],
+         "No criterion has an executed check: each rests on a written reason (P2.C1)."),
+        ([], [("manual", "all of it", "")],
+         "No check was executed: the evidence rests on a written reason."),
+        ([], [("auto", "all of it", "test -f x")], "Evidence is verified by executed checks."),
+    ],
+)
+def test_the_words_of_a_passing_review_are_true(criteria, checks, words) -> None:
+    phase = Phase(phase_id="P2", title="Inspect", goal="look", acceptance_criteria=criteria)
+    evidence = Evidence(verifications=[
+        Verification(covers=covers, kind=kind, command=command, ran=True, passed=True)
+        if kind == "auto" else Verification(covers=covers, kind=kind, rationale="looked at it")
+        for kind, covers, command in checks
+    ])
+
+    assert _proof_words(phase, evidence, unattended=False) == words
 
 
 def test_a_failed_precondition_is_shown_as_escapes(repo: Path) -> None:
